@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint src && tsc -b",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "preview": "vite preview"
   },
   "dependencies": {
