@@ -1,0 +1,368 @@
+use std::path::{Path, PathBuf};
+
+use crc32fast::Hasher as Crc32;
+use flate2::{Compress, Compression, FlushCompress, Status};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::security::path::is_symlink_within_root;
+
+const UTF8_AND_DATA_DESCRIPTOR_FLAG: u16 = 0x0808;
+const UTF8_ONLY_FLAG: u16 = 0x0800;
+
+struct CentralDirEntry {
+    name: Vec<u8>,
+    method: u16,
+    flags: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+    external_attr: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZipSourceItem {
+    pub fs_path: PathBuf,
+    pub zip_name: String,
+    pub is_dir: bool,
+}
+
+/// Streams a valid UTF-8 ZIP archive directly into `writer` with constant memory per file.
+/// Uses Data Descriptors (flag bit 3) so files do not need to be buffered in memory or read twice.
+pub async fn write_zip_stream<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    root_canon: &Path,
+    sources: Vec<ZipSourceItem>,
+) -> std::io::Result<()> {
+    let mut offset: u64 = 0;
+    let mut entries: Vec<CentralDirEntry> = Vec::new();
+
+    for source in sources {
+        if source.is_dir {
+            write_directory_recursive(writer, root_canon, &source.fs_path, &source.zip_name, &mut offset, &mut entries).await?;
+        } else {
+            write_file_entry(writer, &source.fs_path, &source.zip_name, &mut offset, &mut entries).await?;
+        }
+    }
+
+    // Write Central Directory
+    let cd_start = offset;
+    for entry in &entries {
+        let mut hdr = Vec::with_capacity(46 + entry.name.len());
+        hdr.extend_from_slice(&0x0201_4b50u32.to_le_bytes()); // signature
+        hdr.extend_from_slice(&20u16.to_le_bytes()); // version made by (2.0)
+        hdr.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        hdr.extend_from_slice(&entry.flags.to_le_bytes());
+        hdr.extend_from_slice(&entry.method.to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        hdr.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
+        hdr.extend_from_slice(&entry.crc32.to_le_bytes());
+        hdr.extend_from_slice(&(entry.compressed_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&(entry.uncompressed_size as u32).to_le_bytes());
+        hdr.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // disk number start
+        hdr.extend_from_slice(&0u16.to_le_bytes()); // internal file attr
+        hdr.extend_from_slice(&entry.external_attr.to_le_bytes());
+        hdr.extend_from_slice(&(entry.local_header_offset as u32).to_le_bytes());
+        hdr.extend_from_slice(&entry.name);
+        writer.write_all(&hdr).await?;
+        offset += hdr.len() as u64;
+    }
+
+    let cd_size = offset - cd_start;
+    let mut eocd = Vec::with_capacity(22);
+    eocd.extend_from_slice(&0x0605_4b50u32.to_le_bytes()); // signature
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // disk number
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // disk with CD
+    eocd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    eocd.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    eocd.extend_from_slice(&(cd_size as u32).to_le_bytes());
+    eocd.extend_from_slice(&(cd_start as u32).to_le_bytes());
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    writer.write_all(&eocd).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn write_directory_recursive<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    root_canon: &Path,
+    dir_path: &Path,
+    zip_prefix: &str,
+    offset: &mut u64,
+    entries: &mut Vec<CentralDirEntry>,
+) -> std::io::Result<()> {
+    // Iterative stack avoids recursive async boxing
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir_path.to_path_buf(), zip_prefix.to_string())];
+
+    while let Some((cur_dir, cur_prefix)) = stack.pop() {
+        let dir_zip_name = if cur_prefix.ends_with('/') {
+            cur_prefix.clone()
+        } else {
+            format!("{cur_prefix}/")
+        };
+        if !dir_zip_name.is_empty() && dir_zip_name != "/" {
+            write_dir_entry(writer, &dir_zip_name, offset, entries).await?;
+        }
+
+        let mut rd = match tokio::fs::read_dir(&cur_dir).await {
+            Ok(rd) => rd,
+            Err(_) => continue,
+        };
+
+        while let Some(entry) = rd.next_entry().await? {
+            let entry_path = entry.path();
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            let sym_meta = match tokio::fs::symlink_metadata(&entry_path).await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+
+            let target_meta = if sym_meta.file_type().is_symlink() {
+                if !is_symlink_within_root(root_canon, &entry_path) {
+                    continue;
+                }
+                match tokio::fs::metadata(&entry_path).await {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                }
+            } else {
+                sym_meta
+            };
+
+            let child_zip_name = if cur_prefix.is_empty() {
+                file_name
+            } else {
+                format!("{}/{file_name}", cur_prefix.trim_end_matches('/'))
+            };
+
+            if target_meta.is_dir() {
+                // Don't recurse infinitely on symlinks to directories
+                if !entry.file_type().await.map(|t| t.is_symlink()).unwrap_or(false) {
+                    stack.push((entry_path, child_zip_name));
+                }
+            } else if target_meta.is_file() {
+                write_file_entry(writer, &entry_path, &child_zip_name, offset, entries).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn write_dir_entry<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    zip_name: &str,
+    offset: &mut u64,
+    entries: &mut Vec<CentralDirEntry>,
+) -> std::io::Result<()> {
+    let name_bytes = zip_name.as_bytes().to_vec();
+    let local_offset = *offset;
+
+    let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+    hdr.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    hdr.extend_from_slice(&20u16.to_le_bytes());
+    hdr.extend_from_slice(&UTF8_ONLY_FLAG.to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // store
+    hdr.extend_from_slice(&0u16.to_le_bytes());
+    hdr.extend_from_slice(&0x0021u16.to_le_bytes());
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // crc
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // comp
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // uncomp
+    hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    hdr.extend_from_slice(&name_bytes);
+    writer.write_all(&hdr).await?;
+    *offset += hdr.len() as u64;
+
+    entries.push(CentralDirEntry {
+        name: name_bytes,
+        method: 0,
+        flags: UTF8_ONLY_FLAG,
+        crc32: 0,
+        compressed_size: 0,
+        uncompressed_size: 0,
+        local_header_offset: local_offset,
+        external_attr: 0x10,
+    });
+    Ok(())
+}
+
+fn should_store_uncompressed(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif"
+            | "mp4" | "mkv" | "webm" | "mov" | "avi"
+            | "mp3" | "m4a" | "aac" | "ogg" | "flac" | "opus"
+            | "zip" | "gz" | "tar" | "bz2" | "xz" | "7z" | "rar" | "zst"
+            | "pdf" | "woff" | "woff2"
+    )
+}
+
+async fn write_file_entry<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    fs_path: &Path,
+    zip_name: &str,
+    offset: &mut u64,
+    entries: &mut Vec<CentralDirEntry>,
+) -> std::io::Result<()> {
+    let name_bytes = zip_name.as_bytes().to_vec();
+    let method: u16 = if should_store_uncompressed(zip_name) { 0 } else { 8 };
+    let local_offset = *offset;
+
+    // Local File Header with zeroed sizes & Data Descriptor flag
+    let mut hdr = Vec::with_capacity(30 + name_bytes.len());
+    hdr.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    hdr.extend_from_slice(&20u16.to_le_bytes());
+    hdr.extend_from_slice(&UTF8_AND_DATA_DESCRIPTOR_FLAG.to_le_bytes());
+    hdr.extend_from_slice(&method.to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes());
+    hdr.extend_from_slice(&0x0021u16.to_le_bytes());
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // crc placeholder
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // comp size placeholder
+    hdr.extend_from_slice(&0u32.to_le_bytes()); // uncomp size placeholder
+    hdr.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+    hdr.extend_from_slice(&0u16.to_le_bytes()); // extra len
+    hdr.extend_from_slice(&name_bytes);
+    writer.write_all(&hdr).await?;
+    *offset += hdr.len() as u64;
+
+    let mut file = tokio::fs::File::open(fs_path).await?;
+    let mut hasher = Crc32::new();
+    let mut in_buf = vec![0u8; 64 * 1024];
+    let mut uncompressed_size: u64 = 0;
+    let mut compressed_size: u64 = 0;
+
+    if method == 0 {
+        loop {
+            let n = file.read(&mut in_buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&in_buf[..n]);
+            writer.write_all(&in_buf[..n]).await?;
+            uncompressed_size += n as u64;
+            compressed_size += n as u64;
+        }
+    } else {
+        let mut compressor = Compress::new(Compression::fast(), false);
+        let mut out_buf = vec![0u8; 64 * 1024];
+
+        loop {
+            let n = file.read(&mut in_buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&in_buf[..n]);
+            uncompressed_size += n as u64;
+
+            let mut consumed = 0;
+            while consumed < n {
+                let before_in = compressor.total_in();
+                let before_out = compressor.total_out();
+                let _ = compressor
+                    .compress(&in_buf[consumed..n], &mut out_buf, FlushCompress::None)
+                    .map_err(|e| std::io::Error::other(format!("deflate error: {e}")))?;
+                let delta_in = (compressor.total_in() - before_in) as usize;
+                let delta_out = (compressor.total_out() - before_out) as usize;
+                consumed += delta_in;
+                if delta_out > 0 {
+                    writer.write_all(&out_buf[..delta_out]).await?;
+                    compressed_size += delta_out as u64;
+                }
+            }
+        }
+
+        // Finish deflate stream
+        loop {
+            let before_out = compressor.total_out();
+            let status = compressor
+                .compress(&[], &mut out_buf, FlushCompress::Finish)
+                .map_err(|e| std::io::Error::other(format!("deflate finish error: {e}")))?;
+            let delta_out = (compressor.total_out() - before_out) as usize;
+            if delta_out > 0 {
+                writer.write_all(&out_buf[..delta_out]).await?;
+                compressed_size += delta_out as u64;
+            }
+            if status == Status::StreamEnd {
+                break;
+            }
+        }
+    }
+
+    *offset += compressed_size;
+    let crc = hasher.finalize();
+
+    // Write 16-byte Data Descriptor
+    let mut dd = Vec::with_capacity(16);
+    dd.extend_from_slice(&0x0807_4b50u32.to_le_bytes());
+    dd.extend_from_slice(&crc.to_le_bytes());
+    dd.extend_from_slice(&(compressed_size as u32).to_le_bytes());
+    dd.extend_from_slice(&(uncompressed_size as u32).to_le_bytes());
+    writer.write_all(&dd).await?;
+    *offset += 16;
+
+    entries.push(CentralDirEntry {
+        name: name_bytes,
+        method,
+        flags: UTF8_AND_DATA_DESCRIPTOR_FLAG,
+        crc32: crc,
+        compressed_size,
+        uncompressed_size,
+        local_header_offset: local_offset,
+        external_attr: 0,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_zip_stream_valid_headers_and_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        let txt_path = dir.join("hello.txt");
+        let bin_path = tmp.path().join("photo.png");
+        std::fs::write(&txt_path, b"hello world hello world hello world!").unwrap();
+        std::fs::write(&bin_path, vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]).unwrap();
+
+        let mut buf = Vec::new();
+        write_zip_stream(
+            &mut buf,
+            tmp.path(),
+            vec![
+                ZipSourceItem {
+                    fs_path: dir,
+                    zip_name: "folder".to_string(),
+                    is_dir: true,
+                },
+                ZipSourceItem {
+                    fs_path: bin_path,
+                    zip_name: "photo.png".to_string(),
+                    is_dir: false,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        // Starts with Local File Header PK\x03\x04
+        assert_eq!(&buf[0..4], &[0x50, 0x4b, 0x03, 0x04]);
+        // Ends with EOCD signature at len - 22
+        let eocd_pos = buf.len() - 22;
+        assert_eq!(&buf[eocd_pos..eocd_pos + 4], &[0x50, 0x4b, 0x05, 0x06]);
+        // Entry count should be 3 (folder/, folder/hello.txt, photo.png)
+        let entry_count = u16::from_le_bytes([buf[eocd_pos + 10], buf[eocd_pos + 11]]);
+        assert_eq!(entry_count, 3);
+    }
+}

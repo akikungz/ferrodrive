@@ -1,0 +1,278 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::HeaderMap;
+use axum::response::IntoResponse;
+use axum::Json;
+use chrono::{Duration, Utc};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use uuid::Uuid;
+
+use crate::auth::{get_authenticated_user, user_root_dir};
+use crate::db::UploadSession;
+use crate::error::{AppError, AppResult};
+use crate::routes::files::is_cross_device_error;
+use crate::security::path::{
+    apply_ownership, ensure_root_canon, parse_safe_segments, resolve_existing,
+    resolve_parent_and_new_name, segments_to_virtual_path, validate_entry_name,
+};
+use crate::state::AppState;
+
+fn upload_temp_dir(temp_dir: &Path, upload_id: &str) -> PathBuf {
+    temp_dir.join("uploads").join(upload_id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitUploadPayload {
+    pub target_dir: String,
+    pub filename: String,
+    pub relative_path: Option<String>,
+    pub total_size: i64,
+    pub total_chunks: i64,
+}
+
+pub async fn init_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<InitUploadPayload>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let root = user_root_dir(&state.config, &user);
+    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+
+    if payload.total_size < 0 {
+        return Err(AppError::bad_request("totalSize must be non-negative"));
+    }
+    if payload.total_chunks <= 0 || payload.total_chunks > 100_000 {
+        return Err(AppError::bad_request("totalChunks out of allowed range"));
+    }
+
+    let valid_name = validate_entry_name(&payload.filename)?.to_string();
+    let (_, target_virtual_dir) = resolve_existing(&root_canon, &payload.target_dir)?;
+
+    // Validate optional relative path (for folder uploads)
+    let clean_rel = if let Some(ref rel) = payload.relative_path {
+        let segs = parse_safe_segments(rel)?;
+        if segs.is_empty() {
+            None
+        } else {
+            Some(segs.join("/"))
+        }
+    } else {
+        None
+    };
+
+    let upload_id = Uuid::new_v4().to_string();
+    let dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    tokio::fs::create_dir_all(&dir).await?;
+
+    let expires_at = (Utc::now() + Duration::hours(24)).to_rfc3339();
+    state
+        .db
+        .create_upload_session(&UploadSession {
+            id: upload_id.clone(),
+            user_id: user.id,
+            target_dir: target_virtual_dir,
+            relative_path: clean_rel,
+            filename: valid_name,
+            total_size: payload.total_size,
+            total_chunks: payload.total_chunks,
+            received_chunks_json: "[]".to_string(),
+            expires_at,
+        })
+        .await?;
+
+    Ok(Json(json!({
+        "uploadId": upload_id,
+        "receivedChunks": Vec::<usize>::new(),
+    })))
+}
+
+pub async fn upload_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((upload_id, index)): AxumPath<(String, usize)>,
+    body: Bytes,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let session = state
+        .db
+        .get_upload_session(&upload_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Upload session not found"))?;
+
+    if session.user_id != user.id {
+        return Err(AppError::forbidden("Not authorized for this upload session"));
+    }
+    if index as i64 >= session.total_chunks {
+        return Err(AppError::bad_request("Chunk index out of bounds"));
+    }
+
+    let dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    tokio::fs::create_dir_all(&dir).await?;
+    let chunk_path = dir.join(format!("chunk_{index}.part"));
+    tokio::fs::write(&chunk_path, &body).await?;
+
+    let mut received: BTreeSet<usize> = session.received_chunks().into_iter().collect();
+    received.insert(index);
+    let received_vec: Vec<usize> = received.into_iter().collect();
+    let json_str = serde_json::to_string(&received_vec)
+        .map_err(|e| AppError::internal(format!("Chunk tracking error: {e}")))?;
+    state.db.update_upload_chunks(&upload_id, &json_str).await?;
+
+    Ok(Json(json!({
+        "chunk": index,
+        "size": body.len(),
+    })))
+}
+
+pub async fn complete_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(upload_id): AxumPath<String>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let session = state
+        .db
+        .get_upload_session(&upload_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Upload session not found"))?;
+
+    if session.user_id != user.id {
+        return Err(AppError::forbidden("Not authorized for this upload session"));
+    }
+
+    let root = user_root_dir(&state.config, &user);
+    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+
+    // Determine final parent directory and filename (handling folder upload relativePath safely)
+    let (final_parent_virtual, final_name) = if let Some(ref rel) = session.relative_path {
+        let mut base_segs = parse_safe_segments(&session.target_dir)?;
+        let rel_segs = parse_safe_segments(rel)?;
+        if rel_segs.is_empty() {
+            (session.target_dir.clone(), session.filename.clone())
+        } else {
+            let file_seg = rel_segs[rel_segs.len() - 1].clone();
+            base_segs.extend(rel_segs[..rel_segs.len() - 1].iter().cloned());
+            // Create any intermediate subdirectories safely inside user root
+            let mut walk = root_canon.clone();
+            for seg in &base_segs {
+                walk.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&walk) {
+                    if meta.file_type().is_symlink() {
+                        let canon = std::fs::canonicalize(&walk)
+                            .map_err(|_| AppError::forbidden("Symlink escapes root"))?;
+                        if !canon.starts_with(&root_canon) {
+                            return Err(AppError::forbidden("Symlink escapes allowed root"));
+                        }
+                    }
+                } else {
+                    tokio::fs::create_dir(&walk).await?;
+                    apply_ownership(&walk, state.config.puid, state.config.pgid);
+                }
+            }
+            (segments_to_virtual_path(&base_segs), file_seg)
+        }
+    } else {
+        (session.target_dir.clone(), session.filename.clone())
+    };
+
+    let (parent_canon, final_target, final_virtual) =
+        resolve_parent_and_new_name(&root_canon, &final_parent_virtual, &final_name)?;
+
+    let temp_dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    let assembled_path = temp_dir.join("assembled.tmp");
+
+    // Verify all chunks exist and assemble sequentially into temp_dir
+    let mut out = tokio::fs::File::create(&assembled_path).await?;
+    let mut written_total: i64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    for i in 0..(session.total_chunks as usize) {
+        let chunk_path = temp_dir.join(format!("chunk_{i}.part"));
+        if !chunk_path.exists() {
+            let _ = tokio::fs::remove_file(&assembled_path).await;
+            return Err(AppError::bad_request(format!("Missing chunk {i}")));
+        }
+        let mut chunk_file = tokio::fs::File::open(&chunk_path).await?;
+        loop {
+            let n = chunk_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).await?;
+            written_total += n as i64;
+        }
+    }
+    out.flush().await?;
+    drop(out);
+
+    if written_total != session.total_size {
+        let _ = tokio::fs::remove_file(&assembled_path).await;
+        return Err(AppError::bad_request(format!(
+            "Assembled size mismatch: expected {}, got {written_total}",
+            session.total_size
+        )));
+    }
+
+    // Move atomically to destination. Handles cross-dataset ZFS EXDEV cleanly!
+    match tokio::fs::rename(&assembled_path, &final_target).await {
+        Ok(()) => {
+            apply_ownership(&final_target, state.config.puid, state.config.pgid);
+        }
+        Err(e) if is_cross_device_error(&e) => {
+            let staging_in_target = parent_canon.join(format!(".mydrive-tmp-{upload_id}"));
+            let copy_res = async {
+                let mut src = tokio::fs::File::open(&assembled_path).await?;
+                let mut dst = tokio::fs::File::create(&staging_in_target).await?;
+                tokio::io::copy(&mut src, &mut dst).await?;
+                dst.flush().await?;
+                dst.sync_all().await?;
+                drop(dst);
+                apply_ownership(&staging_in_target, state.config.puid, state.config.pgid);
+                tokio::fs::rename(&staging_in_target, &final_target).await?;
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+
+            if let Err(copy_err) = copy_res {
+                let _ = tokio::fs::remove_file(&staging_in_target).await;
+                return Err(AppError::from(copy_err));
+            }
+        }
+        Err(e) => return Err(AppError::from(e)),
+    }
+
+    // Cleanup temp upload chunks and DB session
+    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    let _ = state.db.delete_upload_session(&upload_id).await;
+
+    Ok(Json(json!({
+        "path": final_virtual,
+        "size": written_total,
+    })))
+}
+
+pub async fn cancel_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(upload_id): AxumPath<String>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    if let Some(session) = state.db.get_upload_session(&upload_id).await? {
+        if session.user_id != user.id {
+            return Err(AppError::forbidden("Not authorized for this upload session"));
+        }
+        let _ = state.db.delete_upload_session(&upload_id).await;
+    }
+    let temp_dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    if temp_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+    Ok(Json(json!({ "ok": true })))
+}
