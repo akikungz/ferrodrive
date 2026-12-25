@@ -18,4 +18,3 @@ temp/
 *.db-shm
 *.db-wal
 README.md
-request.md

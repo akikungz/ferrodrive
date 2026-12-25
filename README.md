@@ -1,55 +1,79 @@
-# Ferrodrive (Rust + React)
+# Ferrodrive
 
-A lightweight, minimalist, self-hosted Google Drive-like file manager built with a **Rust (Axum + SQLx + `ldap3` rustls)** backend and an embedded **React + Vite + TypeScript + Tailwind CSS** frontend.
+[![CI & Build](https://github.com/akikungz/ferrodrive/actions/workflows/ci.yml/badge.svg)](https://github.com/akikungz/ferrodrive/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Backend-Rust%20(Axum)-orange.svg)](backend/Cargo.toml)
+[![React](https://img.shields.io/badge/Frontend-React%20%2B%20Tailwind-38bdf8.svg)](frontend/package.json)
 
-All uploaded files are stored as **raw, normal files and folders** directly on disk (`/data/users/<user>/`) with no block storage or vendor lock-in. SQLite stores only metadata, runtime settings, encrypted IdP credentials, and access grants.
+**Ferrodrive** is a fast, lightweight, self-hosted Google Drive-like file manager written in **Rust (Axum + SQLx + `ldap3` rustls)** with an embedded **React + Vite + TypeScript + Tailwind CSS** web UI.
+
+All files are stored as **raw, normal files and directories on disk** (`/data/users/<user>/`) with zero block storage or vendor lock-in—making it directly compatible with ZFS datasets, SMB, Syncthing, and SSH. SQLite stores only lightweight metadata (runtime settings, encrypted IdP configs, users, sessions, share links, and internal access grants).
 
 ---
 
-## Key Features
+## Highlights
 
-- **Minimal `.env` & Zero-Restart Admin UI:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers, manage users & roles, set `Public Base URL`, toggle local login and public share links — all live in **Admin Settings** (persisted in SQLite with **AES-256-GCM** encrypted secrets; auto-persists `.master.key` next to `app.db` if `SESSION_SECRET` is omitted).
-- **Multi-IdP Login:** Use **multiple OIDC SSO providers** (Authentik, Keycloak, Pocket ID, etc.) **+ LDAP/AD** (LDAPS / StartTLS) **+ Local fallback admin** simultaneously on the same login screen.
+- **Single Binary & Tiny Footprint:** Frontend assets are embedded directly into the Rust binary via `rust-embed` (~41 MB Docker image, ~7–30 MiB idle RAM).
+- **Zero-Restart Admin UI & Minimal `.env`:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers (with live **Test Connection**), manage users & roles, and update system settings directly in the Web UI. Secrets are encrypted at rest in SQLite with **AES-256-GCM** (auto-persisting `.master.key` next to `app.db` if `SESSION_SECRET` is omitted).
+- **Multi-IdP Login:** Use multiple OIDC SSO providers (Authentik, Keycloak, Pocket ID, etc.), LDAP/AD (LDAPS & StartTLS), and local accounts side-by-side on the same login screen.
 - **Linux-Style Home Isolation + User-to-User Sharing:**
-  - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot browse or escape into another user's Home.
-  - Owners can share any file or folder with **other users** inside Ferrodrive (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
-  - Owners can also create **public share links** (`/s/{token}`) with optional expiry, password protection, and max download count.
-- **Raw Filesystem Operations & Chunked Uploads:**
-  - Browse, create folders, rename, move, copy (including copying shared items into your own Home), delete.
-  - **5 MB chunked / resumable uploads** (works reliably behind Cloudflare Tunnel and reverse proxies; handles cross-dataset ZFS `EXDEV` moves atomically).
-  - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 media seeking, plus constant-memory streaming **`.zip`** downloads.
-  - Inline preview modal for images (with zoom), video, audio, PDF, text, code, and Markdown.
+  - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot traverse into another user's Home.
+  - Share any file or folder internally with other Ferrodrive users (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
+  - Create external **public share links** (`/s/{token}`) with optional expiration date, password protection, and max download count.
+- **Google Drive-Like UX (No Heavy Sidebar):**
+  - Slim fixed top bar, interactive breadcrumbs, List / Grid view toggle (with lazy image thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
+  - **5 MB chunked / resumable uploads** (bypasses Cloudflare Tunnel / reverse proxy size limits; handles cross-dataset ZFS `EXDEV` moves atomically).
+  - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 video/audio seeking, constant-memory streaming **`.zip`** archives, and inline previews (Images with zoom, Video, Audio, PDF, Text/Code/Markdown).
+- **Security Built-In:** Canonical path & symlink escape prevention (`403 Forbidden`), reverse-proxy-aware CSRF validation, per-IP rate limiting, Argon2id/Bcrypt password verification, and RFC 4515 LDAP filter escaping.
 
 ---
 
 ## Quick Start (Docker Compose)
 
 ```bash
+git clone https://github.com/akikungz/ferrodrive.git
+cd ferrodrive
 cp .env.example .env
 mkdir -p /opt/mydrive/{config,db,temp,data}
 docker compose up -d --build
 docker compose logs ferrodrive
 ```
 
-On first startup without `ADMIN_PASSWORD_HASH`, Ferrodrive generates a random bootstrap password for `admin` and prints it in `docker compose logs ferrodrive`. Sign in, then:
+On first startup without `ADMIN_PASSWORD_HASH`, Ferrodrive generates a random bootstrap password for `admin` and prints it in `docker compose logs ferrodrive`.
+
+After signing in at `http://<host>:8080`:
 1. Open **Avatar Menu → Change Password** to set your preferred local admin password.
-2. Open **Avatar Menu → Admin Settings (IdP / Users)** to add OIDC / LDAP providers, manage users, and configure your public URL — **no restart needed**.
+2. Open **Avatar Menu → Admin Settings (IdP / Users)** to add OIDC / LDAP providers, manage users, and configure your public URL—**no server restart required**.
+
+### Proxmox VE Unprivileged LXC Storage Layout
+
+```text
+tank/app/mydrive  ->  /opt/mydrive
+  ├── config/         (optional config)
+  ├── db/app.db       (SQLite WAL database + auto-generated .master.key)
+  └── temp/           (chunked upload staging)
+
+tank/data         ->  /opt/mydrive/data  (mounted to /data inside container)
+  └── users/<user>/   (raw Linux-style Home directories)
+```
+
+Set `PUID` / `PGID` in `.env` if you share `tank/data` with SMB or Syncthing inside your LXC.
 
 ---
 
 ## Identity Provider (IdP) Setup in Web UI
 
 ### OpenID Connect (Authentik / Keycloak / Pocket ID)
-1. In **Admin Settings → Identity Providers → Add OIDC**, set a slug ID (e.g. `authentik`) and copy the displayed **Callback URL**:
+1. Go to **Admin Settings → Identity Providers → Add OIDC**, pick a slug ID (e.g. `authentik`), and copy the displayed **Callback URL**:
    ```text
    https://drive.example.com/api/auth/oidc/<provider-id>/callback
    ```
-2. Fill in **Issuer URL**, **Client ID**, **Client Secret** (encrypted at rest in SQLite), optional **Groups Claim** (`groups`), **Allowed Group**, and **Admin Group**.
-3. Click **Test Connection** to verify discovery & JWKS immediately, then **Save Provider**.
+2. Enter **Issuer URL**, **Client ID**, **Client Secret**, optional **Groups Claim** (`groups`), **Allowed Group**, and **Admin Group**.
+3. Click **Test Connection** to verify discovery & JWKS live, then **Save Provider**.
 
 ### LDAP / Active Directory (OpenLDAP / Authentik LDAP Outpost / Samba AD)
-1. In **Admin Settings → Identity Providers → Add LDAP**.
-2. Click the **OpenLDAP / Authentik** or **Active Directory** quick preset button to populate standard filters & attribute mappings.
+1. Go to **Admin Settings → Identity Providers → Add LDAP**.
+2. Use the **OpenLDAP / Authentik** or **Active Directory** preset button for standard filters & attribute mappings.
 3. Configure **Server URL** (`ldaps://ldap.example.com:636` or `ldap://...:389` with StartTLS), **Service Bind DN / Password** (or Direct Bind DN Template), **User Base DN**, and optional **Allowed Group** / **Admin Group** (matches full DN or `CN=...`).
 4. Click **Test Connection** and **Save Provider**.
 
@@ -77,20 +101,53 @@ server {
 }
 ```
 
+### Caddy
+```caddyfile
+drive.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
 ### Cloudflare Tunnel
 Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically, and Ferrodrive honors `X-Forwarded-Proto`, `X-Forwarded-Host`, and `CF-Connecting-IP`.
 
 ---
 
-## Local Development
+## Local Development & Testing
 
 ```bash
-# Build embedded frontend first
-cd frontend && npm install && npm run build
+# Frontend lint, unit tests (Vitest), and production build
+cd frontend
+npm ci
+npm run lint
+npm test
+npm run build
 
-# Run Rust unit tests (13 tests: path guard, symlink escape, crypto, LDAP escaping, ZIP, auth)
-cd ../backend && cargo test
+# Backend format check, clippy, unit + HTTP API integration tests
+cd ../backend
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo build
 
-# Start locally with minimal env
-DATA_DIR=/tmp/mydrive/data DB_PATH=/tmp/mydrive/db/app.db TEMP_DIR=/tmp/mydrive/temp cargo run
+# Headless Chromium browser E2E tests (Playwright)
+cd ../frontend
+npx playwright install --with-deps chromium
+npm run test:e2e
 ```
+
+---
+
+## Versioning & Releases
+
+Ferrodrive follows [Semantic Versioning 2.0.0](https://semver.org/):
+- Pre-releases: `v0.1.0-alpha.1` → `v0.1.0-beta.1` → `v0.1.0-rc.1`
+- Stable releases: `v0.1.0` → `v1.0.0`
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a Pull Request.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
