@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod files;
+pub mod grants;
 pub mod shares;
 pub mod uploads;
 
@@ -90,6 +91,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(upload_routes)
         .route("/api/shares", get(shares::list_shares).post(shares::create_share))
         .route("/api/shares/{id}", delete(shares::delete_share))
+        .route("/api/users/directory", get(grants::user_directory))
+        .route("/api/grants", get(grants::list_grants).post(grants::upsert_grant))
+        .route("/api/grants/{id}", delete(grants::delete_grant))
         .route("/api/public/s/{token}", get(shares::get_public_share))
         .route("/api/public/s/{token}/download", get(shares::download_public_share))
         .layer(middleware::from_fn_with_state(state.clone(), csrf_middleware));

@@ -97,12 +97,13 @@ pub async fn list_shares(
     Query(query): Query<ListSharesQuery>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
+    let base_url = state.effective_base_url(&headers).await;
     let filter = query.path.as_deref().filter(|p| !p.is_empty());
     let shares = state.db.list_shares_by_owner(&user.id, filter).await?;
     let list: Vec<serde_json::Value> = shares
         .iter()
         .filter(|s| !share_is_expired(s))
-        .map(|s| share_to_json(s, &state.config.app_base_url))
+        .map(|s| share_to_json(s, &base_url))
         .collect();
     Ok(Json(json!({ "shares": list })))
 }
@@ -122,6 +123,12 @@ pub async fn create_share(
     Json(payload): Json<CreateSharePayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
+    if !state.runtime_settings.read().await.allow_public_shares {
+        return Err(AppError::forbidden(
+            "Public share links are currently disabled by the administrator",
+        ));
+    }
+    let base_url = state.effective_base_url(&headers).await;
     let root = user_root_dir(&state.config, &user);
     let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
 
@@ -169,7 +176,7 @@ pub async fn create_share(
     };
 
     state.db.create_share(&share).await?;
-    Ok(Json(share_to_json(&share, &state.config.app_base_url)))
+    Ok(Json(share_to_json(&share, &base_url)))
 }
 
 pub async fn delete_share(

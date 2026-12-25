@@ -7,15 +7,11 @@ use url::Url;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserIsolationMode {
     PerUser,
-    Shared,
 }
 
 impl UserIsolationMode {
     pub fn as_str(&self) -> &'static str {
-        match self {
-            UserIsolationMode::PerUser => "per_user",
-            UserIsolationMode::Shared => "shared",
-        }
+        "per_user"
     }
 }
 

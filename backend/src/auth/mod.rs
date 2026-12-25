@@ -11,7 +11,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use uuid::Uuid;
 
-use crate::config::{Config, UserIsolationMode};
+use crate::config::Config;
 use crate::db::User;
 use crate::error::{AppError, AppResult};
 use crate::security::csrf::is_https_request;
@@ -184,13 +184,11 @@ pub fn build_cookie(
 
 /// Computes the filesystem Home directory for a user (`/data/users/<root_folder>`).
 pub fn user_root_dir(config: &Config, user: &User) -> std::path::PathBuf {
-    match config.user_isolation_mode {
-        UserIsolationMode::Shared => config.data_dir.clone(),
-        UserIsolationMode::PerUser => config
-            .data_dir
-            .join("users")
-            .join(sanitize_dir_segment(&user.root_folder)),
-    }
+    let _ = config.user_isolation_mode;
+    config
+        .data_dir
+        .join("users")
+        .join(sanitize_dir_segment(&user.root_folder))
 }
 
 /// Resolves the authenticated user from the `mydrive_session` cookie.
