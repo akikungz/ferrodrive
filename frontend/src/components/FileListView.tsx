@@ -1,0 +1,212 @@
+import {
+  ArrowDown,
+  ArrowUp,
+  Download,
+  Eye,
+  Link2,
+  MoreHorizontal,
+} from 'lucide-react';
+import { formatBytes, formatDate } from '../api';
+import type { FileItem, SortField, SortOrder } from '../types';
+import { FileIcon } from './FileIcon';
+
+interface FileListViewProps {
+  items: FileItem[];
+  selectedPaths: Set<string>;
+  sort: SortField;
+  order: SortOrder;
+  onSortChange: (field: SortField) => void;
+  onToggleSelect: (path: string, event: React.MouseEvent) => void;
+  onToggleSelectAll: () => void;
+  onOpenItem: (item: FileItem) => void;
+  onDownloadItem: (item: FileItem) => void;
+  onShareItem: (item: FileItem) => void;
+  onContextMenu: (e: React.MouseEvent, item: FileItem) => void;
+  readOnly?: boolean;
+}
+
+export function FileListView({
+  items,
+  selectedPaths,
+  sort,
+  order,
+  onSortChange,
+  onToggleSelect,
+  onToggleSelectAll,
+  onOpenItem,
+  onDownloadItem,
+  onShareItem,
+  onContextMenu,
+  readOnly = false,
+}: FileListViewProps) {
+  const allSelected = items.length > 0 && items.every((i) => selectedPaths.has(i.path));
+
+  const renderSortIcon = (field: SortField) => {
+    if (sort !== field) return null;
+    return order === 'asc' ? (
+      <ArrowUp className="w-3.5 h-3.5 inline ml-1" />
+    ) : (
+      <ArrowDown className="w-3.5 h-3.5 inline ml-1" />
+    );
+  };
+
+  return (
+    <div className="w-full overflow-x-auto">
+      <table className="w-full border-collapse text-sm">
+        <thead>
+          <tr className="border-b border-zinc-200 dark:border-zinc-800 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 select-none">
+            {!readOnly && (
+              <th className="w-10 pl-4 pr-2 py-2.5">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  onChange={onToggleSelectAll}
+                  className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-600 accent-blue-600 cursor-pointer"
+                  aria-label="Select all"
+                />
+              </th>
+            )}
+            <th className={`py-2.5 pr-3 ${readOnly ? 'pl-4' : ''}`}>
+              <button
+                onClick={() => onSortChange('name')}
+                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+              >
+                Name{renderSortIcon('name')}
+              </button>
+            </th>
+            <th className="w-28 py-2.5 px-3 hidden sm:table-cell">
+              <button
+                onClick={() => onSortChange('size')}
+                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+              >
+                Size{renderSortIcon('size')}
+              </button>
+            </th>
+            <th className="w-44 py-2.5 px-3 hidden md:table-cell">
+              <button
+                onClick={() => onSortChange('modified')}
+                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+              >
+                Modified{renderSortIcon('modified')}
+              </button>
+            </th>
+            <th className="w-28 py-2.5 pr-4 text-right">Actions</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
+          {items.map((item) => {
+            const isSelected = selectedPaths.has(item.path);
+            return (
+              <tr
+                key={item.path}
+                onClick={(e) => {
+                  if (readOnly) {
+                    onOpenItem(item);
+                  } else {
+                    onToggleSelect(item.path, e);
+                  }
+                }}
+                onDoubleClick={() => {
+                  if (!readOnly) onOpenItem(item);
+                }}
+                onContextMenu={(e) => {
+                  if (!readOnly) onContextMenu(e, item);
+                }}
+                className={`group select-none transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-blue-50/80 dark:bg-blue-950/35'
+                    : 'hover:bg-zinc-100/80 dark:hover:bg-zinc-900/80'
+                }`}
+              >
+                {!readOnly && (
+                  <td
+                    className="pl-4 pr-2 py-2.5"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleSelect(item.path, e);
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => {}}
+                      className="w-4 h-4 rounded border-zinc-300 dark:border-zinc-600 accent-blue-600 cursor-pointer"
+                      aria-label={`Select ${item.name}`}
+                    />
+                  </td>
+                )}
+                <td className={`py-2.5 pr-3 max-w-0 ${readOnly ? 'pl-4' : ''}`}>
+                  <div className="flex items-center gap-3 min-w-0">
+                    <FileIcon
+                      category={item.category}
+                      extension={item.extension}
+                      className="w-5 h-5 shrink-0"
+                    />
+                    <span
+                      className="truncate font-medium text-zinc-900 dark:text-zinc-100"
+                      onClick={(e) => {
+                        if (!readOnly && (window.innerWidth < 768 || item.isDir) && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                          // Allow single click on folder name or mobile tap to open quickly
+                        }
+                      }}
+                      title={item.name}
+                    >
+                      {item.name}
+                    </span>
+                  </div>
+                </td>
+                <td className="py-2.5 px-3 text-zinc-500 dark:text-zinc-400 tabular-nums hidden sm:table-cell">
+                  {item.isDir ? '—' : formatBytes(item.size)}
+                </td>
+                <td className="py-2.5 px-3 text-zinc-500 dark:text-zinc-400 hidden md:table-cell whitespace-nowrap">
+                  {formatDate(item.modifiedAt)}
+                </td>
+                <td
+                  className="py-2.5 pr-4 text-right whitespace-nowrap"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="inline-flex items-center gap-0.5 sm:opacity-0 sm:group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+                    {!item.isDir && (
+                      <button
+                        onClick={() => onOpenItem(item)}
+                        className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                        title="Preview"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                    )}
+                    <button
+                      onClick={() => onDownloadItem(item)}
+                      className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                      title={item.isDir ? 'Download ZIP' : 'Download'}
+                    >
+                      <Download className="w-4 h-4" />
+                    </button>
+                    {!readOnly && (
+                      <>
+                        <button
+                          onClick={() => onShareItem(item)}
+                          className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                          title="Share"
+                        >
+                          <Link2 className="w-4 h-4" />
+                        </button>
+                        <button
+                          onClick={(e) => onContextMenu(e, item)}
+                          className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                          title="More actions"
+                        >
+                          <MoreHorizontal className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

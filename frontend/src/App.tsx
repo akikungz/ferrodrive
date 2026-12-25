@@ -1,0 +1,874 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  FolderOpen,
+  Info,
+  Loader2,
+  Upload,
+} from 'lucide-react';
+import { api, runChunkedUpload } from './api';
+import { BreadcrumbBar } from './components/BreadcrumbBar';
+import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
+import { ConfirmDeleteModal, TextPromptModal } from './components/DialogModals';
+import { FileGridView } from './components/FileGridView';
+import { FileListView } from './components/FileListView';
+import { FolderPickerModal } from './components/FolderPickerModal';
+import { LoginView } from './components/LoginView';
+import { PreviewModal } from './components/PreviewModal';
+import { PublicShareView } from './components/PublicShareView';
+import { ShareModal } from './components/ShareModal';
+import { TopBar } from './components/TopBar';
+import { UploadTray } from './components/UploadTray';
+import type {
+  AuthMode,
+  BreadcrumbItem,
+  FileItem,
+  SortField,
+  SortOrder,
+  StorageInfo,
+  ThemeMode,
+  ToastMessage,
+  UploadTask,
+  UserProfile,
+  ViewMode,
+} from './types';
+
+function applyTheme(mode: ThemeMode) {
+  const root = document.documentElement;
+  if (mode === 'dark') {
+    root.classList.add('dark');
+  } else if (mode === 'light') {
+    root.classList.remove('dark');
+  } else {
+    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    root.classList.toggle('dark', prefersDark);
+  }
+}
+
+async function readDroppedEntries(dataTransfer: DataTransfer): Promise<Array<{ file: File; relativePath?: string }>> {
+  const results: Array<{ file: File; relativePath?: string }> = [];
+
+  const readEntry = async (entry: FileSystemEntry, prefix = ''): Promise<void> => {
+    if (entry.isFile) {
+      const fileEntry = entry as FileSystemFileEntry;
+      const file = await new Promise<File>((resolve, reject) => fileEntry.file(resolve, reject));
+      results.push({
+        file,
+        relativePath: prefix ? `${prefix}/${file.name}` : undefined,
+      });
+    } else if (entry.isDirectory) {
+      const dirEntry = entry as FileSystemDirectoryEntry;
+      const reader = dirEntry.createReader();
+      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+      while (true) {
+        const entries = await new Promise<FileSystemEntry[]>((resolve, reject) =>
+          reader.readEntries(resolve, reject)
+        );
+        if (entries.length === 0) break;
+        for (const child of entries) {
+          await readEntry(child, nextPrefix);
+        }
+      }
+    }
+  };
+
+  const items = Array.from(dataTransfer.items || []);
+  const entries = items
+    .map((item) => item.webkitGetAsEntry?.())
+    .filter((e): e is FileSystemEntry => e != null);
+
+  if (entries.length > 0) {
+    for (const entry of entries) {
+      await readEntry(entry);
+    }
+    return results;
+  }
+
+  for (const file of Array.from(dataTransfer.files || [])) {
+    results.push({ file });
+  }
+  return results;
+}
+
+export default function App() {
+  // Check if current URL is a public share link `/s/{token}`
+  const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)/);
+  if (shareMatch) {
+    return <PublicShareRoute token={decodeURIComponent(shareMatch[1])} />;
+  }
+  return <DriveApp />;
+}
+
+function PublicShareRoute({ token }: { token: string }) {
+  useEffect(() => {
+    const saved = (localStorage.getItem('mydrive_theme') as ThemeMode) || 'system';
+    applyTheme(saved);
+  }, []);
+  return <PublicShareView token={token} />;
+}
+
+function DriveApp() {
+  const [authLoading, setAuthLoading] = useState(true);
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [authMode, setAuthMode] = useState<AuthMode>({
+    oidcEnabled: false,
+    localEnabled: true,
+    userIsolationMode: 'per_user',
+  });
+
+  const [theme, setTheme] = useState<ThemeMode>(
+    () => (localStorage.getItem('mydrive_theme') as ThemeMode) || 'system'
+  );
+  const [viewMode, setViewMode] = useState<ViewMode>(
+    () => (localStorage.getItem('mydrive_view') as ViewMode) || 'list'
+  );
+
+  const [currentPath, setCurrentPath] = useState(() => {
+    const p = new URLSearchParams(window.location.search).get('path');
+    return p && p.startsWith('/') ? p : '/';
+  });
+  const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([{ name: 'Home', path: '/' }]);
+  const [items, setItems] = useState<FileItem[]>([]);
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+
+  const [sort, setSort] = useState<SortField>('name');
+  const [order, setOrder] = useState<SortOrder>('asc');
+  const [search, setSearch] = useState('');
+
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const lastSelectedRef = useRef<string | null>(null);
+
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [previewItem, setPreviewItem] = useState<FileItem | null>(null);
+  const [showNewFolder, setShowNewFolder] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<FileItem | null>(null);
+  const [deleteTargets, setDeleteTargets] = useState<FileItem[] | null>(null);
+  const [pickerState, setPickerState] = useState<{ mode: 'move' | 'copy'; paths: string[] } | null>(
+    null
+  );
+  const [shareState, setShareState] = useState<{ open: boolean; item: FileItem | null }>({
+    open: false,
+    item: null,
+  });
+
+  const [uploads, setUploads] = useState<UploadTask[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const notify = useCallback((type: ToastMessage['type'], message: string) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setToasts((prev) => [...prev, { id, type, message }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3500);
+  }, []);
+
+  // Theme management
+  useEffect(() => {
+    applyTheme(theme);
+    localStorage.setItem('mydrive_theme', theme);
+    if (theme === 'system') {
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      const handler = () => applyTheme('system');
+      mq.addEventListener('change', handler);
+      return () => mq.removeEventListener('change', handler);
+    }
+  }, [theme]);
+
+  // Initial auth check
+  useEffect(() => {
+    api
+      .me()
+      .then((res) => {
+        setAuthMode(res.mode);
+        if (res.authenticated && res.user) {
+          setUser(res.user);
+          if (res.user.preferences?.theme) setTheme(res.user.preferences.theme);
+          if (res.user.preferences?.viewMode) setViewMode(res.user.preferences.viewMode);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setAuthLoading(false));
+  }, []);
+
+  // Fetch files
+  const loadFiles = useCallback(
+    async (pathToLoad = currentPath) => {
+      if (!user) return;
+      setLoadingFiles(true);
+      try {
+        const res = await api.listFiles(pathToLoad, sort, order, search);
+        setCurrentPath(res.path);
+        setBreadcrumbs(res.breadcrumbs);
+        setItems(res.items);
+        setStorage(res.storage);
+        const url = new URL(window.location.href);
+        if (res.path === '/') {
+          url.searchParams.delete('path');
+        } else {
+          url.searchParams.set('path', res.path);
+        }
+        window.history.replaceState({}, '', url.toString());
+      } catch (err: any) {
+        if (err?.status === 401) {
+          setUser(null);
+        } else {
+          notify('error', err?.message || 'Failed to load directory');
+        }
+      } finally {
+        setLoadingFiles(false);
+      }
+    },
+    [user, currentPath, sort, order, search, notify]
+  );
+
+  useEffect(() => {
+    if (!user) return;
+    const t = setTimeout(() => {
+      loadFiles(currentPath);
+    }, search ? 160 : 0);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user, currentPath, sort, order, search]);
+
+  const navigate = useCallback((path: string) => {
+    setSelectedPaths(new Set());
+    lastSelectedRef.current = null;
+    setSearch('');
+    setCurrentPath(path);
+  }, []);
+
+  const handleThemeChange = (next: ThemeMode) => {
+    setTheme(next);
+    api.updatePreferences({ theme: next }).catch(() => {});
+  };
+
+  const handleViewModeChange = (next: ViewMode) => {
+    setViewMode(next);
+    localStorage.setItem('mydrive_view', next);
+    api.updatePreferences({ viewMode: next }).catch(() => {});
+  };
+
+  const handleSortChange = (field: SortField) => {
+    if (sort === field) {
+      setOrder((o) => (o === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSort(field);
+      setOrder('asc');
+    }
+  };
+
+  const selectedItems = useMemo(
+    () => items.filter((i) => selectedPaths.has(i.path)),
+    [items, selectedPaths]
+  );
+
+  const handleToggleSelect = useCallback(
+    (path: string, event: React.MouseEvent) => {
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        if (event.shiftKey && lastSelectedRef.current) {
+          const idxs = items.map((i) => i.path);
+          const a = idxs.indexOf(lastSelectedRef.current);
+          const b = idxs.indexOf(path);
+          if (a !== -1 && b !== -1) {
+            const [start, end] = a < b ? [a, b] : [b, a];
+            for (let k = start; k <= end; k++) next.add(idxs[k]);
+            return next;
+          }
+        }
+        if (event.ctrlKey || event.metaKey || (event.target as HTMLInputElement).type === 'checkbox') {
+          if (next.has(path)) next.delete(path);
+          else next.add(path);
+        } else {
+          if (next.size === 1 && next.has(path)) next.clear();
+          else {
+            next.clear();
+            next.add(path);
+          }
+        }
+        lastSelectedRef.current = path;
+        return next;
+      });
+    },
+    [items]
+  );
+
+  const handleToggleSelectAll = useCallback(() => {
+    setSelectedPaths((prev) => {
+      if (items.length > 0 && prev.size === items.length) return new Set();
+      return new Set(items.map((i) => i.path));
+    });
+  }, [items]);
+
+  const handleOpenItem = useCallback(
+    (item: FileItem) => {
+      if (item.isDir) {
+        navigate(item.path);
+      } else {
+        setPreviewItem(item);
+      }
+    },
+    [navigate]
+  );
+
+  const handleDownloadPaths = useCallback(
+    async (targetItems: FileItem[]) => {
+      if (targetItems.length === 0) return;
+      if (targetItems.length === 1 && !targetItems[0].isDir) {
+        window.location.href = api.downloadUrl(targetItems[0].path);
+        return;
+      }
+      try {
+        notify('info', 'Preparing ZIP download...');
+        await api.downloadZip(targetItems.map((i) => i.path));
+      } catch (err: any) {
+        notify('error', err?.message || 'ZIP download failed');
+      }
+    },
+    [notify]
+  );
+
+  // Chunked upload queue
+  const enqueueUploads = useCallback(
+    async (entries: Array<{ file: File; relativePath?: string }>) => {
+      if (entries.length === 0) return;
+      const targetDir = currentPath;
+      const newTasks: UploadTask[] = entries.map((e) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        file: e.file,
+        targetDir,
+        relativePath: e.relativePath,
+        displayName: e.relativePath || e.file.name,
+        status: 'queued',
+        loadedBytes: 0,
+        totalBytes: e.file.size,
+        progress: 0,
+        abortController: new AbortController(),
+      }));
+
+      setUploads((prev) => [...newTasks, ...prev]);
+
+      // Run up to 2 concurrent uploads
+      const queue = [...newTasks];
+      let completedAny = false;
+
+      const worker = async () => {
+        while (queue.length > 0) {
+          const task = queue.shift()!;
+          if (task.abortController.signal.aborted) continue;
+
+          setUploads((prev) =>
+            prev.map((t) => (t.id === task.id ? { ...t, status: 'uploading' } : t))
+          );
+
+          try {
+            await runChunkedUpload({
+              file: task.file,
+              targetDir: task.targetDir,
+              relativePath: task.relativePath,
+              signal: task.abortController.signal,
+              onInit: (uploadId) => {
+                setUploads((prev) =>
+                  prev.map((t) => (t.id === task.id ? { ...t, uploadId } : t))
+                );
+              },
+              onProgress: (loadedBytes, totalBytes, status) => {
+                const progress = totalBytes === 0 ? 100 : (loadedBytes / totalBytes) * 100;
+                setUploads((prev) =>
+                  prev.map((t) =>
+                    t.id === task.id ? { ...t, loadedBytes, progress, status } : t
+                  )
+                );
+              },
+            });
+            completedAny = true;
+            setUploads((prev) =>
+              prev.map((t) =>
+                t.id === task.id
+                  ? { ...t, status: 'done', progress: 100, loadedBytes: t.totalBytes }
+                  : t
+              )
+            );
+          } catch (err: any) {
+            if (err?.name === 'AbortError') {
+              setUploads((prev) =>
+                prev.map((t) => (t.id === task.id ? { ...t, status: 'cancelled' } : t))
+              );
+            } else {
+              setUploads((prev) =>
+                prev.map((t) =>
+                  t.id === task.id
+                    ? { ...t, status: 'error', error: err?.message || 'Failed' }
+                    : t
+                )
+              );
+            }
+          }
+        }
+      };
+
+      await Promise.all([worker(), worker()]);
+      if (completedAny) {
+        loadFiles(targetDir);
+      }
+    },
+    [currentPath, loadFiles]
+  );
+
+  const handleCancelUpload = useCallback((taskId: string) => {
+    setUploads((prev) => {
+      const task = prev.find((t) => t.id === taskId);
+      if (task) {
+        task.abortController.abort();
+        if (task.uploadId) {
+          api.cancelUpload(task.uploadId).catch(() => {});
+        }
+      }
+      return prev.map((t) => (t.id === taskId ? { ...t, status: 'cancelled' } : t));
+    });
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    if (!user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      const inInput =
+        target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.isContentEditable;
+      if (inInput) {
+        if (e.key === 'Escape' && target === searchInputRef.current) {
+          setSearch('');
+          target.blur();
+        }
+        return;
+      }
+
+      if (previewItem || showNewFolder || renameTarget || deleteTargets || pickerState || shareState.open) {
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setSelectedPaths(new Set(items.map((i) => i.path)));
+      } else if (e.key === 'Escape') {
+        setSelectedPaths(new Set());
+        setContextMenu(null);
+      } else if (e.key === 'Delete' && selectedItems.length > 0) {
+        e.preventDefault();
+        setDeleteTargets(selectedItems);
+      } else if (e.key === 'F2' && selectedItems.length === 1) {
+        e.preventDefault();
+        setRenameTarget(selectedItems[0]);
+      } else if (e.key === 'Enter' && selectedItems.length === 1) {
+        e.preventDefault();
+        handleOpenItem(selectedItems[0]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    user,
+    items,
+    selectedItems,
+    previewItem,
+    showNewFolder,
+    renameTarget,
+    deleteTargets,
+    pickerState,
+    shareState.open,
+    handleOpenItem,
+  ]);
+
+  // Preview navigation
+  const previewableItems = useMemo(() => items.filter((i) => !i.isDir), [items]);
+  const previewIndex = previewItem
+    ? previewableItems.findIndex((i) => i.path === previewItem.path)
+    : -1;
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 gap-2">
+        <Loader2 className="w-5 h-5 animate-spin" />
+        Loading MyDrive...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <LoginView
+        mode={authMode}
+        onSuccess={(auth) => {
+          if (auth.user) {
+            setUser(auth.user);
+            if (auth.user.preferences?.theme) setTheme(auth.user.preferences.theme);
+            if (auth.user.preferences?.viewMode) setViewMode(auth.user.preferences.viewMode);
+          }
+        }}
+      />
+    );
+  }
+
+  return (
+    <div
+      className="min-h-screen flex flex-col bg-zinc-50 dark:bg-zinc-950 relative"
+      onDragEnter={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current++;
+        setIsDragging(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current--;
+        if (dragDepthRef.current <= 0) {
+          dragDepthRef.current = 0;
+          setIsDragging(false);
+        }
+      }}
+      onDrop={async (e) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setIsDragging(false);
+        const dropped = await readDroppedEntries(e.dataTransfer);
+        enqueueUploads(dropped);
+      }}
+    >
+      {/* Hidden File & Folder Inputs */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = Array.from(e.target.files || []).map((file) => ({ file }));
+          e.target.value = '';
+          enqueueUploads(files);
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        webkitdirectory=""
+        className="hidden"
+        onChange={(e) => {
+          const files = Array.from(e.target.files || []).map((file) => ({
+            file,
+            relativePath: (file as any).webkitRelativePath || undefined,
+          }));
+          e.target.value = '';
+          enqueueUploads(files);
+        }}
+      />
+
+      {/* Drag Overlay */}
+      {isDragging && (
+        <div className="fixed inset-0 z-50 bg-blue-600/10 backdrop-blur-[2px] border-4 border-dashed border-blue-500 flex items-center justify-center pointer-events-none">
+          <div className="rounded-2xl bg-white dark:bg-zinc-900 px-8 py-6 shadow-2xl flex flex-col items-center gap-2 border border-blue-200 dark:border-blue-800">
+            <Upload className="w-10 h-10 text-blue-600 dark:text-blue-400" />
+            <div className="text-base font-semibold">Drop files or folders to upload</div>
+            <div className="text-xs text-zinc-500">Into {currentPath}</div>
+          </div>
+        </div>
+      )}
+
+      <TopBar
+        user={user}
+        search={search}
+        onSearchChange={setSearch}
+        searchInputRef={searchInputRef}
+        viewMode={viewMode}
+        onViewModeChange={handleViewModeChange}
+        theme={theme}
+        onThemeChange={handleThemeChange}
+        storage={storage}
+        onGoHome={() => navigate('/')}
+        onUploadFiles={() => fileInputRef.current?.click()}
+        onUploadFolder={() => folderInputRef.current?.click()}
+        onNewFolder={() => setShowNewFolder(true)}
+        onOpenShares={() => setShareState({ open: true, item: null })}
+        onLogout={async () => {
+          await api.logout().catch(() => {});
+          setUser(null);
+          setItems([]);
+          setSelectedPaths(new Set());
+        }}
+      />
+
+      <BreadcrumbBar
+        breadcrumbs={breadcrumbs}
+        onNavigate={navigate}
+        onRefresh={() => loadFiles(currentPath)}
+        loading={loadingFiles}
+        itemCount={items.length}
+        selectedCount={selectedItems.length}
+        onClearSelection={() => setSelectedPaths(new Set())}
+        onDownloadSelected={() => handleDownloadPaths(selectedItems)}
+        onShareSelected={() => {
+          if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
+        }}
+        onMoveSelected={() =>
+          setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
+        }
+        onCopySelected={() =>
+          setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
+        }
+        onRenameSelected={() => {
+          if (selectedItems[0]) setRenameTarget(selectedItems[0]);
+        }}
+        onDeleteSelected={() => setDeleteTargets(selectedItems)}
+      />
+
+      {/* Main Content Area */}
+      <main
+        className="flex-1 flex flex-col min-h-0"
+        onClick={() => {
+          if (contextMenu) setContextMenu(null);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setContextMenu({ x: e.clientX, y: e.clientY, item: null });
+        }}
+      >
+        {loadingFiles && items.length === 0 ? (
+          <div className="flex-1 flex items-center justify-center py-20 text-zinc-500 text-sm gap-2">
+            <Loader2 className="w-5 h-5 animate-spin" />
+            Loading files...
+          </div>
+        ) : items.length === 0 ? (
+          <div className="flex-1 flex flex-col items-center justify-center py-24 px-4 text-center">
+            <div className="w-16 h-16 rounded-2xl bg-zinc-200/70 dark:bg-zinc-800/80 flex items-center justify-center mb-4">
+              <FolderOpen className="w-8 h-8 text-zinc-400" />
+            </div>
+            <h2 className="text-base font-medium text-zinc-700 dark:text-zinc-300">
+              {search ? 'No matching files found' : 'This folder is empty'}
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 max-w-xs">
+              {search
+                ? 'Try clearing your filter keyword.'
+                : 'Drag and drop files here, or click Upload to add files to this directory.'}
+            </p>
+            {!search && (
+              <div className="mt-5 flex items-center gap-2">
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium flex items-center gap-1.5"
+                >
+                  <Upload className="w-4 h-4" />
+                  Upload files
+                </button>
+                <button
+                  onClick={() => setShowNewFolder(true)}
+                  className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
+                >
+                  New Folder
+                </button>
+              </div>
+            )}
+          </div>
+        ) : viewMode === 'list' ? (
+          <FileListView
+            items={items}
+            selectedPaths={selectedPaths}
+            sort={sort}
+            order={order}
+            onSortChange={handleSortChange}
+            onToggleSelect={handleToggleSelect}
+            onToggleSelectAll={handleToggleSelectAll}
+            onOpenItem={handleOpenItem}
+            onDownloadItem={(item) => handleDownloadPaths([item])}
+            onShareItem={(item) => setShareState({ open: true, item })}
+            onContextMenu={(e, item) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!selectedPaths.has(item.path)) {
+                setSelectedPaths(new Set([item.path]));
+              }
+              setContextMenu({ x: e.clientX, y: e.clientY, item });
+            }}
+          />
+        ) : (
+          <FileGridView
+            items={items}
+            selectedPaths={selectedPaths}
+            onToggleSelect={handleToggleSelect}
+            onOpenItem={handleOpenItem}
+            onContextMenu={(e, item) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!selectedPaths.has(item.path)) {
+                setSelectedPaths(new Set([item.path]));
+              }
+              setContextMenu({ x: e.clientX, y: e.clientY, item });
+            }}
+          />
+        )}
+      </main>
+
+      {/* Context Menu */}
+      <ContextMenu
+        menu={contextMenu}
+        selectedCount={selectedItems.length}
+        onClose={() => setContextMenu(null)}
+        onOpen={handleOpenItem}
+        onDownload={() => handleDownloadPaths(selectedItems)}
+        onShare={(item) => setShareState({ open: true, item })}
+        onRename={(item) => setRenameTarget(item)}
+        onMove={() =>
+          setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
+        }
+        onCopy={() =>
+          setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
+        }
+        onDelete={() => setDeleteTargets(selectedItems)}
+        onNewFolder={() => setShowNewFolder(true)}
+        onUploadFiles={() => fileInputRef.current?.click()}
+      />
+
+      {/* Preview Modal */}
+      {previewItem && (
+        <PreviewModal
+          item={previewItem}
+          previewUrl={api.previewUrl(previewItem.path)}
+          downloadUrl={api.downloadUrl(previewItem.path)}
+          fetchText={() => api.fetchPreviewText(previewItem.path)}
+          onClose={() => setPreviewItem(null)}
+          onPrev={
+            previewIndex > 0 ? () => setPreviewItem(previewableItems[previewIndex - 1]) : undefined
+          }
+          onNext={
+            previewIndex !== -1 && previewIndex < previewableItems.length - 1
+              ? () => setPreviewItem(previewableItems[previewIndex + 1])
+              : undefined
+          }
+        />
+      )}
+
+      {/* New Folder Modal */}
+      {showNewFolder && (
+        <TextPromptModal
+          title="Create New Folder"
+          label="Folder name"
+          placeholder="Untitled folder"
+          submitLabel="Create"
+          onSubmit={async (name) => {
+            await api.mkdir(currentPath, name);
+            notify('success', `Created folder "${name}"`);
+            await loadFiles(currentPath);
+          }}
+          onClose={() => setShowNewFolder(false)}
+        />
+      )}
+
+      {/* Rename Modal */}
+      {renameTarget && (
+        <TextPromptModal
+          title="Rename"
+          label="New name"
+          initialValue={renameTarget.name}
+          submitLabel="Rename"
+          onSubmit={async (newName) => {
+            if (newName === renameTarget.name) return;
+            await api.rename(renameTarget.path, newName);
+            setSelectedPaths(new Set());
+            notify('success', `Renamed to "${newName}"`);
+            await loadFiles(currentPath);
+          }}
+          onClose={() => setRenameTarget(null)}
+        />
+      )}
+
+      {/* Delete Confirm Modal */}
+      {deleteTargets && (
+        <ConfirmDeleteModal
+          names={deleteTargets.map((i) => i.name)}
+          onConfirm={async () => {
+            await api.deleteFiles(deleteTargets.map((i) => i.path));
+            setSelectedPaths(new Set());
+            notify('success', `Deleted ${deleteTargets.length} item(s)`);
+            await loadFiles(currentPath);
+          }}
+          onClose={() => setDeleteTargets(null)}
+        />
+      )}
+
+      {/* Move / Copy Folder Picker */}
+      {pickerState && (
+        <FolderPickerModal
+          mode={pickerState.mode}
+          initialPath={currentPath}
+          sourcePaths={pickerState.paths}
+          onConfirm={async (destination) => {
+            if (pickerState.mode === 'move') {
+              await api.move(pickerState.paths, destination);
+              notify('success', `Moved ${pickerState.paths.length} item(s)`);
+            } else {
+              await api.copy(pickerState.paths, destination);
+              notify('success', `Copied ${pickerState.paths.length} item(s)`);
+            }
+            setSelectedPaths(new Set());
+            await loadFiles(currentPath);
+          }}
+          onClose={() => setPickerState(null)}
+        />
+      )}
+
+      {/* Share Modal */}
+      {shareState.open && (
+        <ShareModal
+          targetItem={shareState.item}
+          onClose={() => setShareState({ open: false, item: null })}
+          onNotify={notify}
+        />
+      )}
+
+      {/* Floating Upload Tray */}
+      <UploadTray
+        tasks={uploads}
+        onCancel={handleCancelUpload}
+        onDismiss={() => setUploads([])}
+      />
+
+      {/* Toasts */}
+      <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 pointer-events-none">
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`pointer-events-auto flex items-center gap-2 px-3.5 py-2.5 rounded-xl shadow-lg text-xs font-medium border ${
+              t.type === 'success'
+                ? 'bg-emerald-600 text-white border-emerald-500'
+                : t.type === 'error'
+                ? 'bg-red-600 text-white border-red-500'
+                : 'bg-zinc-900 text-white border-zinc-700'
+            }`}
+          >
+            {t.type === 'success' && <CheckCircle2 className="w-4 h-4 shrink-0" />}
+            {t.type === 'error' && <AlertCircle className="w-4 h-4 shrink-0" />}
+            {t.type === 'info' && <Info className="w-4 h-4 shrink-0" />}
+            <span>{t.message}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

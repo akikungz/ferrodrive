@@ -1,0 +1,401 @@
+import type {
+  AuthMeResponse,
+  ListFilesResponse,
+  ListFoldersResponse,
+  PublicShareResponse,
+  ShareItem,
+  SortField,
+  SortOrder,
+  UserPreferences,
+} from './types';
+
+export const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB chunks
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  headers.set('X-Requested-With', 'XMLHttpRequest');
+  if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    headers,
+    credentials: 'include',
+  });
+
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === 'string') {
+        msg = data.error;
+      } else if (data && typeof data.message === 'string') {
+        msg = data.message;
+      }
+    } catch {
+      // ignore json parse error
+    }
+    throw new ApiError(res.status, msg);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  const ct = res.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    return (await res.json()) as T;
+  }
+  return (await res.text()) as unknown as T;
+}
+
+export const api = {
+  async me(): Promise<AuthMeResponse> {
+    const res = await fetch('/api/auth/me', {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    const data = await res.json();
+    return data as AuthMeResponse;
+  },
+
+  localLogin(username: string, password: string): Promise<AuthMeResponse> {
+    return request('/api/auth/local/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return request('/api/auth/logout', { method: 'POST' });
+  },
+
+  updatePreferences(prefs: Partial<UserPreferences>): Promise<{ preferences: UserPreferences }> {
+    return request('/api/auth/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    });
+  },
+
+  listFiles(
+    path: string,
+    sort: SortField = 'name',
+    order: SortOrder = 'asc',
+    search = ''
+  ): Promise<ListFilesResponse> {
+    const qs = new URLSearchParams({ path, sort, order });
+    if (search.trim()) qs.set('search', search.trim());
+    return request(`/api/files?${qs.toString()}`);
+  },
+
+  listFolders(path: string): Promise<ListFoldersResponse> {
+    const qs = new URLSearchParams({ path });
+    return request(`/api/files/folders?${qs.toString()}`);
+  },
+
+  mkdir(path: string, name: string): Promise<{ path: string }> {
+    return request('/api/files/mkdir', {
+      method: 'POST',
+      body: JSON.stringify({ path, name }),
+    });
+  },
+
+  rename(path: string, newName: string): Promise<{ path: string }> {
+    return request('/api/files/rename', {
+      method: 'POST',
+      body: JSON.stringify({ path, newName }),
+    });
+  },
+
+  move(sources: string[], destination: string): Promise<{ moved: number }> {
+    return request('/api/files/move', {
+      method: 'POST',
+      body: JSON.stringify({ sources, destination }),
+    });
+  },
+
+  copy(sources: string[], destination: string): Promise<{ copied: number }> {
+    return request('/api/files/copy', {
+      method: 'POST',
+      body: JSON.stringify({ sources, destination }),
+    });
+  },
+
+  deleteFiles(paths: string[]): Promise<{ deleted: number }> {
+    return request('/api/files', {
+      method: 'DELETE',
+      body: JSON.stringify({ paths }),
+    });
+  },
+
+  downloadUrl(path: string): string {
+    return `/api/files/download?path=${encodeURIComponent(path)}`;
+  },
+
+  previewUrl(path: string): string {
+    return `/api/files/preview?path=${encodeURIComponent(path)}`;
+  },
+
+  async fetchPreviewText(path: string): Promise<string> {
+    const res = await fetch(api.previewUrl(path), {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) throw new ApiError(res.status, 'Failed to load file preview');
+    return res.text();
+  },
+
+  async downloadZip(paths: string[]): Promise<void> {
+    const res = await fetch('/api/files/zip', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({ paths }),
+    });
+    if (!res.ok) {
+      let msg = `Download failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, msg);
+    }
+    const blob = await res.blob();
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const filename = match ? match[1] : 'mydrive-download.zip';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  initUpload(payload: {
+    targetDir: string;
+    filename: string;
+    relativePath?: string;
+    totalSize: number;
+    totalChunks: number;
+  }): Promise<{ uploadId: string; receivedChunks: number[] }> {
+    return request('/api/uploads/init', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async uploadChunk(
+    uploadId: string,
+    index: number,
+    chunk: Blob,
+    signal: AbortSignal
+  ): Promise<void> {
+    const res = await fetch(`/api/uploads/${encodeURIComponent(uploadId)}/chunk/${index}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: {
+        'X-Requested-With': 'XMLHttpRequest',
+        'Content-Type': 'application/octet-stream',
+      },
+      body: chunk,
+      signal,
+    });
+    if (!res.ok) {
+      let msg = `Chunk ${index} failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, msg);
+    }
+  },
+
+  completeUpload(uploadId: string, signal?: AbortSignal): Promise<{ path: string; size: number }> {
+    return request(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
+      method: 'POST',
+      signal,
+    });
+  },
+
+  cancelUpload(uploadId: string): Promise<{ ok: boolean }> {
+    return request(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  listShares(path?: string): Promise<{ shares: ShareItem[] }> {
+    const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+    return request(`/api/shares${qs}`);
+  },
+
+  createShare(payload: {
+    path: string;
+    expiresAt?: string | null;
+    password?: string | null;
+    maxDownloads?: number | null;
+  }): Promise<ShareItem> {
+    return request('/api/shares', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteShare(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/shares/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  getPublicShare(token: string, subpath = '/'): Promise<PublicShareResponse> {
+    const qs = subpath && subpath !== '/' ? `?subpath=${encodeURIComponent(subpath)}` : '';
+    return request(`/api/public/s/${encodeURIComponent(token)}${qs}`);
+  },
+
+  verifyPublicShare(token: string, password: string): Promise<{ ok: boolean }> {
+    return request(`/api/public/s/${encodeURIComponent(token)}/verify`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
+    });
+  },
+
+  publicShareDownloadUrl(token: string, subpath = '/', inline = false): string {
+    const qs = new URLSearchParams();
+    if (subpath && subpath !== '/') qs.set('subpath', subpath);
+    if (inline) qs.set('inline', '1');
+    const q = qs.toString();
+    return `/api/public/s/${encodeURIComponent(token)}/download${q ? `?${q}` : ''}`;
+  },
+
+  async fetchPublicPreviewText(token: string, subpath = '/'): Promise<string> {
+    const res = await fetch(api.publicShareDownloadUrl(token, subpath, true), {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) throw new ApiError(res.status, 'Failed to load preview');
+    return res.text();
+  },
+};
+
+export async function runChunkedUpload(params: {
+  file: File;
+  targetDir: string;
+  relativePath?: string;
+  signal: AbortSignal;
+  onInit?: (uploadId: string) => void;
+  onProgress: (loadedBytes: number, totalBytes: number, status: 'uploading' | 'assembling') => void;
+}): Promise<{ path: string; size: number }> {
+  const { file, targetDir, relativePath, signal, onInit, onProgress } = params;
+  const totalSize = file.size;
+  const totalChunks = totalSize === 0 ? 1 : Math.ceil(totalSize / CHUNK_SIZE);
+
+  const { uploadId, receivedChunks } = await api.initUpload({
+    targetDir,
+    filename: file.name,
+    relativePath,
+    totalSize,
+    totalChunks,
+  });
+
+  onInit?.(uploadId);
+
+  const received = new Set(receivedChunks || []);
+  let loaded = 0;
+
+  for (let i = 0; i < totalChunks; i++) {
+    if (signal.aborted) {
+      await api.cancelUpload(uploadId).catch(() => {});
+      throw new DOMException('Upload cancelled', 'AbortError');
+    }
+
+    const start = i * CHUNK_SIZE;
+    const end = Math.min(start + CHUNK_SIZE, totalSize);
+    const chunkBlob = totalSize === 0 ? new Blob([]) : file.slice(start, end);
+
+    if (received.has(i)) {
+      loaded += chunkBlob.size;
+      onProgress(loaded, totalSize, 'uploading');
+      continue;
+    }
+
+    let attempt = 0;
+    while (true) {
+      try {
+        await api.uploadChunk(uploadId, i, chunkBlob, signal);
+        break;
+      } catch (err) {
+        if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          await api.cancelUpload(uploadId).catch(() => {});
+          throw err;
+        }
+        attempt++;
+        if (attempt > 2) {
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
+    }
+
+    loaded += chunkBlob.size;
+    onProgress(loaded, totalSize, 'uploading');
+  }
+
+  onProgress(totalSize, totalSize, 'assembling');
+  return api.completeUpload(uploadId, signal);
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes === 0) return '0 B';
+  if (bytes < 0 || !Number.isFinite(bytes)) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  const val = bytes / Math.pow(1024, i);
+  return `${val >= 100 || i === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[i]}`;
+}
+
+export function formatDate(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    year: sameYear ? undefined : 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+export function parentPath(path: string): string {
+  const clean = path.replace(/\/+$/, '');
+  if (!clean || clean === '/') return '/';
+  const idx = clean.lastIndexOf('/');
+  if (idx <= 0) return '/';
+  return clean.slice(0, idx);
+}
+
+export function joinPath(base: string, name: string): string {
+  if (!base || base === '/') return `/${name}`;
+  return `${base.replace(/\/+$/, '')}/${name}`;
+}

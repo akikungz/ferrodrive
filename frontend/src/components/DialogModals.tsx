@@ -1,0 +1,189 @@
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Loader2, X } from 'lucide-react';
+
+interface TextPromptModalProps {
+  title: string;
+  label: string;
+  initialValue?: string;
+  placeholder?: string;
+  submitLabel: string;
+  onSubmit: (value: string) => Promise<void>;
+  onClose: () => void;
+}
+
+export function TextPromptModal({
+  title,
+  label,
+  initialValue = '',
+  placeholder = '',
+  submitLabel,
+  onSubmit,
+  onClose,
+}: TextPromptModalProps) {
+  const [value, setValue] = useState(initialValue);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+    if (initialValue) {
+      const dotIdx = initialValue.lastIndexOf('.');
+      if (dotIdx > 0) {
+        inputRef.current?.setSelectionRange(0, dotIdx);
+      } else {
+        inputRef.current?.select();
+      }
+    }
+  }, [initialValue]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = value.trim();
+    if (!trimmed) {
+      setError('Name cannot be empty');
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSubmit(trimmed);
+      onClose();
+    } catch (err: any) {
+      setError(err?.message || 'Operation failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <form
+        onSubmit={handleSubmit}
+        className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
+          <h2 className="font-semibold text-sm">{title}</h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-3">
+          <label className="block">
+            <span className="text-xs text-zinc-600 dark:text-zinc-400">{label}</span>
+            <input
+              ref={inputRef}
+              type="text"
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+              placeholder={placeholder}
+              className="mt-1.5 w-full h-10 px-3 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 focus:outline-none focus:border-blue-500"
+            />
+          </label>
+          {error && <div className="text-xs text-red-600 dark:text-red-400">{error}</div>}
+        </div>
+
+        <div className="px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 px-3.5 rounded-lg text-sm font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={submitting}
+            className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-medium flex items-center gap-1.5"
+          >
+            {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+            {submitLabel}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+interface ConfirmDeleteModalProps {
+  names: string[];
+  onConfirm: () => Promise<void>;
+  onClose: () => void;
+}
+
+export function ConfirmDeleteModal({ names, onConfirm, onClose }: ConfirmDeleteModalProps) {
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleConfirm = async () => {
+    setSubmitting(true);
+    try {
+      await onConfirm();
+      onClose();
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="p-5 flex items-start gap-3">
+          <div className="w-10 h-10 rounded-full bg-red-100 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="font-semibold text-sm">
+              Delete {names.length === 1 ? `"${names[0]}"` : `${names.length} items`}?
+            </h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 leading-relaxed">
+              This permanently removes the raw files from disk and revokes any share links pointing to them.
+            </p>
+            {names.length > 1 && (
+              <ul className="mt-2 max-h-28 overflow-y-auto text-xs text-zinc-600 dark:text-zinc-300 space-y-0.5 list-disc pl-4">
+                {names.map((n) => (
+                  <li key={n} className="truncate">
+                    {n}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        <div className="px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 px-3.5 rounded-lg text-sm font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleConfirm}
+            disabled={submitting}
+            className="h-9 px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-sm font-medium flex items-center gap-1.5"
+          >
+            {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+            Delete
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
