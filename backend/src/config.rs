@@ -31,7 +31,7 @@ pub struct RuntimeSettings {
 }
 
 fn default_app_name() -> String {
-    "MyDrive".to_string()
+    "Ferrodrive".to_string()
 }
 
 fn default_true() -> bool {

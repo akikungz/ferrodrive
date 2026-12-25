@@ -34,7 +34,7 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("hash-password") {
         let pw = args.get(2).cloned().unwrap_or_else(|| {
-            eprintln!("Usage: mydrive hash-password <password>");
+            eprintln!("Usage: ferrodrive hash-password <password>");
             std::process::exit(1);
         });
         match hash_password(&pw) {
@@ -52,7 +52,7 @@ async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("mydrive=info,tower_http=info")),
+                .unwrap_or_else(|_| EnvFilter::new("ferrodrive=info,tower_http=info")),
         )
         .init();
 
@@ -87,7 +87,7 @@ async fn main() {
             .get("app_name")
             .cloned()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "MyDrive".to_string()),
+            .unwrap_or_else(|| "Ferrodrive".to_string()),
         app_base_url: stored_settings
             .get("app_base_url")
             .cloned()
@@ -193,7 +193,7 @@ async fn main() {
         oidc_enabled = config.oidc_enabled,
         isolation = config.user_isolation_mode.as_str(),
         data_dir = ?config.data_dir,
-        "MyDrive server listening"
+        "Ferrodrive server listening"
     );
 
     let listener = tokio::net::TcpListener::bind(addr)

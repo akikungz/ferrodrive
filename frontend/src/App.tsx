@@ -117,7 +117,7 @@ function DriveApp() {
   const [authLoading, setAuthLoading] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authMode, setAuthMode] = useState<AuthMode>({
-    appName: 'MyDrive',
+    appName: 'Ferrodrive',
     oidcEnabled: false,
     localEnabled: true,
     allowPublicShares: true,
@@ -176,7 +176,7 @@ function DriveApp() {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const canWrite = scope !== 'shared_root' && (permission === 'owner' || permission === 'editor');
-  const appName = authMode.appName || 'MyDrive';
+  const appName = authMode.appName || 'Ferrodrive';
 
   useEffect(() => {
     document.title = appName;

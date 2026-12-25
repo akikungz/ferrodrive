@@ -1,8 +1,8 @@
 [package]
-name = "mydrive"
+name = "ferrodrive"
 version = "1.0.0"
 edition = "2021"
-description = "Lightweight self-hosted Google Drive-like file manager in Rust"
+description = "Ferrodrive — Lightweight self-hosted Google Drive-like file manager in Rust"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "multipart"] }

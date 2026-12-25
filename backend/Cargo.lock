@@ -628,6 +628,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "ferrodrive"
+version = "1.0.0"
+dependencies = [
+ "aes-gcm",
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bcrypt",
+ "chrono",
+ "crc32fast",
+ "dotenvy",
+ "flate2",
+ "hmac",
+ "http-body-util",
+ "jsonwebtoken",
+ "ldap3",
+ "libc",
+ "mime_guess",
+ "percent-encoding",
+ "rand 0.8.8",
+ "reqwest",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1353,46 +1393,6 @@ name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
-
-[[package]]
-name = "mydrive"
-version = "1.0.0"
-dependencies = [
- "aes-gcm",
- "argon2",
- "async-trait",
- "axum",
- "base64 0.22.1",
- "bcrypt",
- "chrono",
- "crc32fast",
- "dotenvy",
- "flate2",
- "hmac",
- "http-body-util",
- "jsonwebtoken",
- "ldap3",
- "libc",
- "mime_guess",
- "percent-encoding",
- "rand 0.8.8",
- "reqwest",
- "rust-embed",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2 0.10.9",
- "sqlx",
- "tempfile",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
-]
 
 [[package]]
 name = "nom"

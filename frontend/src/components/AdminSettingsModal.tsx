@@ -67,7 +67,7 @@ export function AdminSettingsModal({
   const [loading, setLoading] = useState(true);
 
   const [settings, setSettings] = useState<RuntimeSettingsDto>({
-    appName: 'MyDrive',
+    appName: 'Ferrodrive',
     appBaseUrl: '',
     localAuthEnabled: true,
     allowPublicShares: true,
@@ -293,7 +293,7 @@ export function AdminSettingsModal({
   };
 
   const handleDeleteUser = async (u: AdminUserDto) => {
-    if (!window.confirm(`Delete user "${u.username}" from MyDrive? Raw files in /data/users/${u.rootFolder} will remain untouched on disk.`)) {
+    if (!window.confirm(`Delete user "${u.username}" from Ferrodrive? Raw files in /data/users/${u.rootFolder} will remain untouched on disk.`)) {
       return;
     }
     try {
@@ -453,7 +453,7 @@ export function AdminSettingsModal({
                         <input
                           type="url"
                           required
-                          placeholder="https://auth.example.com/application/o/mydrive/"
+                          placeholder="https://auth.example.com/application/o/ferrodrive/"
                           value={editingIdp.config.issuerUrl || ''}
                           onChange={(e) =>
                             setEditingIdp({
@@ -1127,7 +1127,7 @@ export function AdminSettingsModal({
                 <div>
                   <div className="text-sm font-medium">Allow Public Share Links (/s/...)</div>
                   <div className="text-xs text-zinc-500">
-                    When disabled, users can still share items internally with other users in MyDrive.
+                    When disabled, users can still share items internally with other users in Ferrodrive.
                   </div>
                 </div>
               </label>

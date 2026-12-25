@@ -1,9 +1,9 @@
 services:
-  mydrive:
+  ferrodrive:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: mydrive
+    container_name: ferrodrive
     restart: unless-stopped
     env_file:
       - .env

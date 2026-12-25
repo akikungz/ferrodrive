@@ -105,7 +105,7 @@ export function PublicShareView({ token }: PublicShareViewProps) {
           <span className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
             <Cloud className="w-4 h-4" />
           </span>
-          <span className="font-semibold text-sm">MyDrive</span>
+          <span className="font-semibold text-sm">Ferrodrive</span>
           <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
           <span className="text-sm text-zinc-600 dark:text-zinc-300 truncate">{data.name}</span>
         </div>

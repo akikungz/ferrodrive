@@ -91,7 +91,7 @@ pub async fn update_settings(
         app_name: {
             let n = payload.app_name.trim();
             if n.is_empty() {
-                "MyDrive".to_string()
+                "Ferrodrive".to_string()
             } else {
                 n.to_string()
             }

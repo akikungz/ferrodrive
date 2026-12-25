@@ -1,4 +1,4 @@
-# MyDrive (Rust + React)
+# Ferrodrive (Rust + React)
 
 A lightweight, minimalist, self-hosted Google Drive-like file manager built with a **Rust (Axum + SQLx + `ldap3` rustls)** backend and an embedded **React + Vite + TypeScript + Tailwind CSS** frontend.
 
@@ -12,7 +12,7 @@ All uploaded files are stored as **raw, normal files and folders** directly on d
 - **Multi-IdP Login:** Use **multiple OIDC SSO providers** (Authentik, Keycloak, Pocket ID, etc.) **+ LDAP/AD** (LDAPS / StartTLS) **+ Local fallback admin** simultaneously on the same login screen.
 - **Linux-Style Home Isolation + User-to-User Sharing:**
   - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot browse or escape into another user's Home.
-  - Owners can share any file or folder with **other users** inside MyDrive (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
+  - Owners can share any file or folder with **other users** inside Ferrodrive (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
   - Owners can also create **public share links** (`/s/{token}`) with optional expiry, password protection, and max download count.
 - **Raw Filesystem Operations & Chunked Uploads:**
   - Browse, create folders, rename, move, copy (including copying shared items into your own Home), delete.
@@ -28,10 +28,10 @@ All uploaded files are stored as **raw, normal files and folders** directly on d
 cp .env.example .env
 mkdir -p /opt/mydrive/{config,db,temp,data}
 docker compose up -d --build
-docker compose logs mydrive
+docker compose logs ferrodrive
 ```
 
-On first startup without `ADMIN_PASSWORD_HASH`, MyDrive generates a random bootstrap password for `admin` and prints it in `docker compose logs mydrive`. Sign in, then:
+On first startup without `ADMIN_PASSWORD_HASH`, Ferrodrive generates a random bootstrap password for `admin` and prints it in `docker compose logs ferrodrive`. Sign in, then:
 1. Open **Avatar Menu → Change Password** to set your preferred local admin password.
 2. Open **Avatar Menu → Admin Settings (IdP / Users)** to add OIDC / LDAP providers, manage users, and configure your public URL — **no restart needed**.
 
@@ -78,7 +78,7 @@ server {
 ```
 
 ### Cloudflare Tunnel
-Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically, and MyDrive honors `X-Forwarded-Proto`, `X-Forwarded-Host`, and `CF-Connecting-IP`.
+Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically, and Ferrodrive honors `X-Forwarded-Proto`, `X-Forwarded-Host`, and `CF-Connecting-IP`.
 
 ---
 

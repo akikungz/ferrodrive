@@ -1187,7 +1187,7 @@ pub async fn download_zip(
     let archive_name = if sources.len() == 1 {
         format!("{}.zip", sources[0].zip_name)
     } else {
-        "mydrive-download.zip".to_string()
+        "ferrodrive-download.zip".to_string()
     };
 
     stream_zip_response(zip_guard_root, sources, archive_name)

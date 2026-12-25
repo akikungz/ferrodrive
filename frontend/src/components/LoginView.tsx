@@ -26,7 +26,7 @@ export function LoginView({ onSuccess }: LoginViewProps) {
       })
       .catch(() => {
         setProviders({
-          appName: 'MyDrive',
+          appName: 'Ferrodrive',
           passwordProviders: [{ id: 'local', kind: 'local', label: 'Local Account' }],
           ssoProviders: [],
           allowPublicShares: true,
@@ -49,7 +49,7 @@ export function LoginView({ onSuccess }: LoginViewProps) {
     }
   };
 
-  const appName = providers?.appName || 'MyDrive';
+  const appName = providers?.appName || 'Ferrodrive';
   const ssoList = providers?.ssoProviders || [];
   const pwList = providers?.passwordProviders || [];
 

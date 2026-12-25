@@ -298,7 +298,7 @@ export const api = {
     const blob = await res.blob();
     const disposition = res.headers.get('content-disposition') || '';
     const match = disposition.match(/filename="?([^";]+)"?/i);
-    const filename = match ? match[1] : 'mydrive-download.zip';
+    const filename = match ? match[1] : 'ferrodrive-download.zip';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
