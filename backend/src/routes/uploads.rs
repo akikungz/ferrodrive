@@ -60,7 +60,9 @@ async fn resolve_writable_upload_target(
             ..
         } => {
             if !permission.can_write() {
-                return Err(AppError::forbidden("Read-only access to this shared folder"));
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
             }
             if !grant_target_canon.is_dir() {
                 return Err(AppError::bad_request("Target is not a directory"));
@@ -159,7 +161,9 @@ pub async fn upload_chunk(
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
     if session.user_id != user.id {
-        return Err(AppError::forbidden("Not authorized for this upload session"));
+        return Err(AppError::forbidden(
+            "Not authorized for this upload session",
+        ));
     }
     if index as i64 >= session.total_chunks {
         return Err(AppError::bad_request("Chunk index out of bounds"));
@@ -196,7 +200,9 @@ pub async fn complete_upload(
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
     if session.user_id != user.id {
-        return Err(AppError::forbidden("Not authorized for this upload session"));
+        return Err(AppError::forbidden(
+            "Not authorized for this upload session",
+        ));
     }
 
     let (root_canon, rel_target_dir, virtual_prefix) =
@@ -319,7 +325,9 @@ pub async fn cancel_upload(
     let user = get_authenticated_user(&state, &headers).await?;
     if let Some(session) = state.db.get_upload_session(&upload_id).await? {
         if session.user_id != user.id {
-            return Err(AppError::forbidden("Not authorized for this upload session"));
+            return Err(AppError::forbidden(
+                "Not authorized for this upload session",
+            ));
         }
         let _ = state.db.delete_upload_session(&upload_id).await;
     }

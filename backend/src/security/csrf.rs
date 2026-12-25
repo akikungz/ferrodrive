@@ -16,7 +16,10 @@ pub fn request_host(headers: &HeaderMap) -> Option<String> {
     let first = raw.split(',').next()?.trim();
     // Handle IPv6 `[::1]:8080` or regular `host:port`
     if first.starts_with('[') {
-        first.split(']').next().map(|s| format!("{s}]").to_lowercase())
+        first
+            .split(']')
+            .next()
+            .map(|s| format!("{s}]").to_lowercase())
     } else {
         first.split(':').next().map(|s| s.to_lowercase())
     }

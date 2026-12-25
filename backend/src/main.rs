@@ -1,30 +1,19 @@
-mod auth;
-mod config;
-mod db;
-mod error;
-mod routes;
-mod security;
-mod state;
-mod zip_stream;
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use chrono::Utc;
-use rand::distributions::Alphanumeric;
-use rand::Rng;
 use tracing_subscriber::EnvFilter;
-use uuid::Uuid;
 
-use crate::auth::oidc::{OidcCache, OidcProviderConfig};
-use crate::auth::{hash_password, user_root_dir};
-use crate::config::{Config, RuntimeSettings};
-use crate::db::sqlite::SqliteRepository;
-use crate::db::{IdentityProviderRecord, MetadataRepository, User};
-use crate::security::crypto::{encrypt_secret, load_or_init_master_key};
-use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
-use crate::security::rate_limit::RateLimiter;
-use crate::state::AppState;
+use ferrodrive::auth::hash_password;
+use ferrodrive::auth::oidc::{OidcCache, OidcProviderConfig};
+use ferrodrive::bootstrap_local_admin;
+use ferrodrive::config::{Config, RuntimeSettings};
+use ferrodrive::db::sqlite::SqliteRepository;
+use ferrodrive::db::{IdentityProviderRecord, MetadataRepository};
+use ferrodrive::routes;
+use ferrodrive::security::crypto::{encrypt_secret, load_or_init_master_key};
+use ferrodrive::security::rate_limit::RateLimiter;
+use ferrodrive::state::AppState;
 
 #[tokio::main]
 async fn main() {
@@ -66,8 +55,11 @@ async fn main() {
         }
     }
 
-    let master_key = load_or_init_master_key(raw_config.env_session_secret.as_deref(), &raw_config.db_path)
-        .expect("Failed to initialize master key");
+    let master_key = load_or_init_master_key(
+        raw_config.env_session_secret.as_deref(),
+        &raw_config.db_path,
+    )
+    .expect("Failed to initialize master key");
     raw_config.session_secret = master_key.to_vec();
     let config = Arc::new(raw_config);
 
@@ -108,43 +100,49 @@ async fn main() {
         .expect("Failed to initialize HTTP client");
 
     // Optional one-time seed: if legacy OIDC env vars are set and DB has no IdPs yet
-    if config.oidc_enabled && !config.oidc_issuer_url.is_empty() && !config.oidc_client_id.is_empty() {
-        if db.list_identity_providers(false).await.unwrap_or_default().is_empty() {
-            let oidc_cfg = OidcProviderConfig {
-                issuer_url: config.oidc_issuer_url.clone(),
-                client_id: config.oidc_client_id.clone(),
-                scopes: config.oidc_scopes.clone(),
-                redirect_url: if config.oidc_redirect_url.is_empty() {
-                    None
-                } else {
-                    Some(config.oidc_redirect_url.clone())
-                },
-                username_claim: "preferred_username".to_string(),
-                groups_claim: "groups".to_string(),
-                allowed_group: None,
-                admin_group: None,
-            };
-            let secret_enc = if config.oidc_client_secret.is_empty() {
+    if config.oidc_enabled
+        && !config.oidc_issuer_url.is_empty()
+        && !config.oidc_client_id.is_empty()
+        && db
+            .list_identity_providers(false)
+            .await
+            .unwrap_or_default()
+            .is_empty()
+    {
+        let oidc_cfg = OidcProviderConfig {
+            issuer_url: config.oidc_issuer_url.clone(),
+            client_id: config.oidc_client_id.clone(),
+            scopes: config.oidc_scopes.clone(),
+            redirect_url: if config.oidc_redirect_url.is_empty() {
                 None
             } else {
-                encrypt_secret(&master_key, &config.oidc_client_secret).ok()
-            };
-            let now = Utc::now().to_rfc3339();
-            let _ = db
-                .upsert_identity_provider(&IdentityProviderRecord {
-                    id: "default-oidc".to_string(),
-                    name: "SSO (OIDC)".to_string(),
-                    kind: "oidc".to_string(),
-                    enabled: true,
-                    priority: 0,
-                    config_json: serde_json::to_string(&oidc_cfg).unwrap_or_else(|_| "{}".to_string()),
-                    secret_enc,
-                    created_at: now.clone(),
-                    updated_at: now,
-                })
-                .await;
-            tracing::info!("Seeded OIDC provider from environment variables into SQLite");
-        }
+                Some(config.oidc_redirect_url.clone())
+            },
+            username_claim: "preferred_username".to_string(),
+            groups_claim: "groups".to_string(),
+            allowed_group: None,
+            admin_group: None,
+        };
+        let secret_enc = if config.oidc_client_secret.is_empty() {
+            None
+        } else {
+            encrypt_secret(&master_key, &config.oidc_client_secret).ok()
+        };
+        let now = Utc::now().to_rfc3339();
+        let _ = db
+            .upsert_identity_provider(&IdentityProviderRecord {
+                id: "default-oidc".to_string(),
+                name: "SSO (OIDC)".to_string(),
+                kind: "oidc".to_string(),
+                enabled: true,
+                priority: 0,
+                config_json: serde_json::to_string(&oidc_cfg).unwrap_or_else(|_| "{}".to_string()),
+                secret_enc,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await;
+        tracing::info!("Seeded OIDC provider from environment variables into SQLite");
     }
 
     let rate_limiter = RateLimiter::new(
@@ -205,72 +203,4 @@ async fn main() {
     )
     .await
     .expect("Server exited with error");
-}
-
-async fn bootstrap_local_admin(
-    config: &Config,
-    db: &Arc<dyn MetadataRepository>,
-) -> crate::error::AppResult<()> {
-    let username = config.admin_username.trim();
-    let subject = format!("local:{username}");
-    let existing = db.find_user_by_subject(&subject).await?;
-
-    let password_hash = if let Some(ref env_hash) = config.admin_password_hash {
-        Some(env_hash.clone())
-    } else if existing
-        .as_ref()
-        .and_then(|u| u.password_hash.as_deref())
-        .is_some()
-    {
-        None // preserve existing hash via COALESCE in upsert_user
-    } else {
-        let generated: String = rand::thread_rng()
-            .sample_iter(&Alphanumeric)
-            .take(20)
-            .map(char::from)
-            .collect();
-        tracing::warn!(
-            username = username,
-            password = %generated,
-            "Generated bootstrap local admin password (set ADMIN_PASSWORD_HASH in .env to override)"
-        );
-        Some(hash_password(&generated)?)
-    };
-
-    let user = User {
-        id: existing
-            .as_ref()
-            .map(|u| u.id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        subject,
-        username: username.to_string(),
-        email: None,
-        display_name: username.to_string(),
-        auth_provider: "local".to_string(),
-        password_hash,
-        root_folder: existing
-            .as_ref()
-            .map(|u| u.root_folder.clone())
-            .unwrap_or_else(|| sanitize_dir_segment(username)),
-        role: "admin".to_string(),
-        disabled: false,
-        groups_json: existing
-            .as_ref()
-            .map(|u| u.groups_json.clone())
-            .unwrap_or_else(|| "[]".to_string()),
-        idp_id: Some("local".to_string()),
-        preferences_json: existing
-            .as_ref()
-            .map(|u| u.preferences_json.clone())
-            .unwrap_or_else(|| r#"{"theme":"system","viewMode":"list"}"#.to_string()),
-        created_at: existing
-            .as_ref()
-            .map(|u| u.created_at.clone())
-            .unwrap_or_else(|| Utc::now().to_rfc3339()),
-    };
-
-    db.upsert_user(&user).await?;
-    let root = user_root_dir(config, &user);
-    ensure_root_canon(&root, config.puid, config.pgid)?;
-    Ok(())
 }

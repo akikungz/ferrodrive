@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::auth::ldap::{authenticate_ldap, LdapProviderConfig};
 use crate::auth::oidc::{
     build_authorization_url, effective_redirect_url, exchange_and_verify, generate_pkce_and_state,
-    OidcProviderConfig,
+    OidcExchangeParams, OidcProviderConfig,
 };
 use crate::auth::{
     build_cookie, extract_cookie, get_authenticated_user, hash_password,
@@ -440,13 +440,15 @@ async fn finish_oidc_flow(
     let identity = exchange_and_verify(
         &state.http_client,
         &state.oidc_cache,
-        &rec.id,
-        &cfg,
-        client_secret.as_deref(),
-        &redirect_url,
-        code,
-        &saved.code_verifier,
-        &saved.nonce,
+        OidcExchangeParams {
+            provider_id: &rec.id,
+            cfg: &cfg,
+            client_secret: client_secret.as_deref(),
+            redirect_url: &redirect_url,
+            code,
+            code_verifier: &saved.code_verifier,
+            expected_nonce: &saved.nonce,
+        },
     )
     .await?;
 

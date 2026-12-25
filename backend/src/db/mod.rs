@@ -207,7 +207,11 @@ pub trait MetadataRepository: Send + Sync {
         file_path_filter: Option<&str>,
     ) -> AppResult<Vec<Share>>;
     async fn delete_share(&self, id: &str, owner_id: &str) -> AppResult<bool>;
-    async fn increment_share_downloads(&self, id: &str, max_downloads: Option<i64>) -> AppResult<bool>;
+    async fn increment_share_downloads(
+        &self,
+        id: &str,
+        max_downloads: Option<i64>,
+    ) -> AppResult<bool>;
     async fn update_shares_path_prefix(
         &self,
         owner_id: &str,

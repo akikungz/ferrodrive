@@ -70,7 +70,11 @@ pub fn build_breadcrumbs(virtual_path: &str, root_label: &str) -> Vec<Breadcrumb
     crumbs
 }
 
-fn build_shared_breadcrumbs(grant_id: &str, grant_name: &str, subpath: &str) -> Vec<BreadcrumbItem> {
+fn build_shared_breadcrumbs(
+    grant_id: &str,
+    grant_name: &str,
+    subpath: &str,
+) -> Vec<BreadcrumbItem> {
     let mut crumbs = vec![
         BreadcrumbItem {
             name: "Shared with me".to_string(),
@@ -149,7 +153,9 @@ pub fn read_directory_items(
     order: &str,
     search: Option<&str>,
 ) -> AppResult<Vec<FileEntryDto>> {
-    let search_lower = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let search_lower = search
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let mut items = Vec::new();
 
     for entry in std::fs::read_dir(dir_canon)? {
@@ -486,7 +492,9 @@ pub async fn mkdir(
             ..
         } => {
             if !permission.can_write() {
-                return Err(AppError::forbidden("Read-only access to this shared folder"));
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
             }
             if !grant_target_canon.is_dir() {
                 return Err(AppError::bad_request("Target is not a folder"));
@@ -546,7 +554,9 @@ pub async fn rename(
                 return Ok(Json(json!({ "path": dst_virtual })));
             }
             if dst_path.exists() {
-                return Err(AppError::conflict("An item with the new name already exists"));
+                return Err(AppError::conflict(
+                    "An item with the new name already exists",
+                ));
             }
 
             tokio::fs::rename(&src_path, &dst_path).await?;
@@ -591,7 +601,9 @@ pub async fn rename(
                 })));
             }
             if dst_path.exists() {
-                return Err(AppError::conflict("An item with the new name already exists"));
+                return Err(AppError::conflict(
+                    "An item with the new name already exists",
+                ));
             }
 
             tokio::fs::rename(&src_path, &dst_path).await?;
@@ -677,7 +689,14 @@ pub async fn move_items(
             )));
         }
 
-        move_path_safe(&src_path, &dst_path, &root_canon, state.config.puid, state.config.pgid).await?;
+        move_path_safe(
+            &src_path,
+            &dst_path,
+            &root_canon,
+            state.config.puid,
+            state.config.pgid,
+        )
+        .await?;
         let new_virtual = if dst_virtual_dir == "/" {
             format!("/{file_name}")
         } else {
@@ -1212,7 +1231,10 @@ pub fn stream_zip_response(
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
     h.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment")),

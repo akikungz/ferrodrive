@@ -19,7 +19,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let trimmed = s.trim();
-    if trimmed.len() % 2 != 0 {
+    if (trimmed.len() & 1) != 0 {
         return None;
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
@@ -153,8 +153,10 @@ mod tests {
         let k2 = load_or_init_master_key(None, &db_path).unwrap();
         assert_eq!(k1, k2);
 
-        let env_k1 = load_or_init_master_key(Some("my-very-long-env-secret-key"), &db_path).unwrap();
-        let env_k2 = load_or_init_master_key(Some("my-very-long-env-secret-key"), &db_path).unwrap();
+        let env_k1 =
+            load_or_init_master_key(Some("my-very-long-env-secret-key"), &db_path).unwrap();
+        let env_k2 =
+            load_or_init_master_key(Some("my-very-long-env-secret-key"), &db_path).unwrap();
         assert_eq!(env_k1, env_k2);
         assert_ne!(env_k1, k1);
     }

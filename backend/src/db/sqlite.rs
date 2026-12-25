@@ -692,7 +692,11 @@ impl MetadataRepository for SqliteRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    async fn increment_share_downloads(&self, id: &str, max_downloads: Option<i64>) -> AppResult<bool> {
+    async fn increment_share_downloads(
+        &self,
+        id: &str,
+        max_downloads: Option<i64>,
+    ) -> AppResult<bool> {
         let res = match max_downloads {
             Some(max) => {
                 sqlx::query(
@@ -830,7 +834,10 @@ impl MetadataRepository for SqliteRepository {
                 .await?
             }
         };
-        Ok(rows.into_iter().map(Self::row_to_grant_with_users).collect())
+        Ok(rows
+            .into_iter()
+            .map(Self::row_to_grant_with_users)
+            .collect())
     }
 
     async fn list_grants_for_grantee(
@@ -850,7 +857,10 @@ impl MetadataRepository for SqliteRepository {
         .bind(grantee_user_id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().map(Self::row_to_grant_with_users).collect())
+        Ok(rows
+            .into_iter()
+            .map(Self::row_to_grant_with_users)
+            .collect())
     }
 
     async fn delete_file_grant(&self, id: &str) -> AppResult<bool> {

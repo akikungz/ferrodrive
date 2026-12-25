@@ -149,7 +149,12 @@ pub async fn authenticate_ldap(
 
         // Fetch entry attributes using the bound user's connection
         let search_res = ldap
-            .search(&user_dn, Scope::Base, "(objectClass=*)", attrs_to_fetch.clone())
+            .search(
+                &user_dn,
+                Scope::Base,
+                "(objectClass=*)",
+                attrs_to_fetch.clone(),
+            )
             .await;
         match search_res {
             Ok(sr) => match sr.success() {
@@ -283,7 +288,12 @@ pub async fn test_ldap_connection(
 
     if !cfg.user_base_dn.trim().is_empty() {
         let sr = ldap
-            .search(cfg.user_base_dn.trim(), Scope::Base, "(objectClass=*)", vec!["dn"])
+            .search(
+                cfg.user_base_dn.trim(),
+                Scope::Base,
+                "(objectClass=*)",
+                vec!["dn"],
+            )
             .await
             .map_err(|e| AppError::bad_request(format!("LDAP base DN check failed: {e}")))?;
         sr.success()
@@ -305,7 +315,10 @@ mod tests {
     fn test_ldap_filter_escaping_prevents_injection() {
         let tpl = "(&(objectClass=person)(uid={username}))";
         let f = build_user_filter(tpl, "alice)(|(uid=*");
-        assert!(f.contains("\\29\\28"), "Filter metacharacters must be escaped: {f}");
+        assert!(
+            f.contains("\\29\\28"),
+            "Filter metacharacters must be escaped: {f}"
+        );
         assert!(!f.contains("uid=*)"));
     }
 

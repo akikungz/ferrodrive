@@ -28,14 +28,20 @@ pub fn build_router(state: AppState) -> Router {
     let rate_limited = Router::new()
         .route("/api/auth/login", get(auth::oidc_login))
         .route("/api/auth/callback", get(auth::oidc_callback))
-        .route("/api/auth/oidc/{provider_id}/login", get(auth::oidc_login_by_id))
+        .route(
+            "/api/auth/oidc/{provider_id}/login",
+            get(auth::oidc_login_by_id),
+        )
         .route(
             "/api/auth/oidc/{provider_id}/callback",
             get(auth::oidc_callback_by_id),
         )
         .route("/api/auth/local/login", post(auth::local_login))
         .route("/api/auth/password/login", post(auth::password_login))
-        .route("/api/public/s/{token}/verify", post(shares::verify_public_share))
+        .route(
+            "/api/public/s/{token}/verify",
+            post(shares::verify_public_share),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -47,7 +53,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/uploads/{upload_id}/chunk/{index}",
             put(uploads::upload_chunk).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
-        .route("/api/uploads/{upload_id}/complete", post(uploads::complete_upload))
+        .route(
+            "/api/uploads/{upload_id}/complete",
+            post(uploads::complete_upload),
+        )
         .route("/api/uploads/{upload_id}", delete(uploads::cancel_upload));
 
     let admin_routes = Router::new()
@@ -55,7 +64,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/admin/settings",
             get(admin::get_settings).put(admin::update_settings),
         )
-        .route("/api/admin/idp", get(admin::list_idps).post(admin::create_idp))
+        .route(
+            "/api/admin/idp",
+            get(admin::list_idps).post(admin::create_idp),
+        )
         .route(
             "/api/admin/idp/{id}",
             put(admin::update_idp).delete(admin::delete_idp),
@@ -77,9 +89,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/preferences", put(auth::update_preferences))
-        .route("/api/auth/local/password", post(auth::change_local_password))
+        .route(
+            "/api/auth/local/password",
+            post(auth::change_local_password),
+        )
         .merge(admin_routes)
-        .route("/api/files", get(files::list_files).delete(files::delete_files))
+        .route(
+            "/api/files",
+            get(files::list_files).delete(files::delete_files),
+        )
         .route("/api/files/folders", get(files::list_folders))
         .route("/api/files/mkdir", post(files::mkdir))
         .route("/api/files/rename", post(files::rename))
@@ -89,14 +107,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/preview", get(files::preview_file))
         .route("/api/files/zip", post(files::download_zip))
         .merge(upload_routes)
-        .route("/api/shares", get(shares::list_shares).post(shares::create_share))
+        .route(
+            "/api/shares",
+            get(shares::list_shares).post(shares::create_share),
+        )
         .route("/api/shares/{id}", delete(shares::delete_share))
         .route("/api/users/directory", get(grants::user_directory))
-        .route("/api/grants", get(grants::list_grants).post(grants::upsert_grant))
+        .route(
+            "/api/grants",
+            get(grants::list_grants).post(grants::upsert_grant),
+        )
         .route("/api/grants/{id}", delete(grants::delete_grant))
         .route("/api/public/s/{token}", get(shares::get_public_share))
-        .route("/api/public/s/{token}/download", get(shares::download_public_share))
-        .layer(middleware::from_fn_with_state(state.clone(), csrf_middleware));
+        .route(
+            "/api/public/s/{token}/download",
+            get(shares::download_public_share),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            csrf_middleware,
+        ));
 
     Router::new()
         .merge(api)

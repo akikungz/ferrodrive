@@ -134,7 +134,9 @@ pub async fn create_share(
 
     let (target, virtual_path) = resolve_existing(&root_canon, &payload.path)?;
     if virtual_path == "/" {
-        return Err(AppError::bad_request("Sharing the entire root directory is not allowed"));
+        return Err(AppError::bad_request(
+            "Sharing the entire root directory is not allowed",
+        ));
     }
 
     let expires_at = if let Some(ref raw) = payload.expires_at {
@@ -219,7 +221,9 @@ pub async fn get_public_share(
         return Err(AppError::gone("This share link has expired"));
     }
     if share_reached_limit(&share) {
-        return Err(AppError::gone("This share link has reached its download limit"));
+        return Err(AppError::gone(
+            "This share link has reached its download limit",
+        ));
     }
 
     let name = Path::new(&share.file_path)
@@ -317,7 +321,9 @@ pub async fn verify_public_share(
         return Err(AppError::gone("This share link has expired"));
     }
     if share_reached_limit(&share) {
-        return Err(AppError::gone("This share link has reached its download limit"));
+        return Err(AppError::gone(
+            "This share link has reached its download limit",
+        ));
     }
 
     if let Some(ref hash) = share.password_hash {
@@ -377,10 +383,14 @@ pub async fn download_public_share(
             .increment_share_downloads(&share.id, share.max_downloads)
             .await?;
         if !allowed {
-            return Err(AppError::gone("This share link has reached its download limit"));
+            return Err(AppError::gone(
+                "This share link has reached its download limit",
+            ));
         }
     } else if share_reached_limit(&share) {
-        return Err(AppError::gone("This share link has reached its download limit"));
+        return Err(AppError::gone(
+            "This share link has reached its download limit",
+        ));
     }
 
     let owner = state

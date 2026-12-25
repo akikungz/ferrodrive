@@ -39,9 +39,24 @@ pub async fn write_zip_stream<W: AsyncWrite + Unpin>(
 
     for source in sources {
         if source.is_dir {
-            write_directory_recursive(writer, root_canon, &source.fs_path, &source.zip_name, &mut offset, &mut entries).await?;
+            write_directory_recursive(
+                writer,
+                root_canon,
+                &source.fs_path,
+                &source.zip_name,
+                &mut offset,
+                &mut entries,
+            )
+            .await?;
         } else {
-            write_file_entry(writer, &source.fs_path, &source.zip_name, &mut offset, &mut entries).await?;
+            write_file_entry(
+                writer,
+                &source.fs_path,
+                &source.zip_name,
+                &mut offset,
+                &mut entries,
+            )
+            .await?;
         }
     }
 
@@ -140,7 +155,12 @@ async fn write_directory_recursive<W: AsyncWrite + Unpin>(
 
             if target_meta.is_dir() {
                 // Don't recurse infinitely on symlinks to directories
-                if !entry.file_type().await.map(|t| t.is_symlink()).unwrap_or(false) {
+                if !entry
+                    .file_type()
+                    .await
+                    .map(|t| t.is_symlink())
+                    .unwrap_or(false)
+                {
                     stack.push((entry_path, child_zip_name));
                 }
             } else if target_meta.is_file() {
@@ -198,11 +218,34 @@ fn should_store_uncompressed(name: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif"
-            | "mp4" | "mkv" | "webm" | "mov" | "avi"
-            | "mp3" | "m4a" | "aac" | "ogg" | "flac" | "opus"
-            | "zip" | "gz" | "tar" | "bz2" | "xz" | "7z" | "rar" | "zst"
-            | "pdf" | "woff" | "woff2"
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "avif"
+            | "mp4"
+            | "mkv"
+            | "webm"
+            | "mov"
+            | "avi"
+            | "mp3"
+            | "m4a"
+            | "aac"
+            | "ogg"
+            | "flac"
+            | "opus"
+            | "zip"
+            | "gz"
+            | "tar"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "zst"
+            | "pdf"
+            | "woff"
+            | "woff2"
     )
 }
 
@@ -214,7 +257,11 @@ async fn write_file_entry<W: AsyncWrite + Unpin>(
     entries: &mut Vec<CentralDirEntry>,
 ) -> std::io::Result<()> {
     let name_bytes = zip_name.as_bytes().to_vec();
-    let method: u16 = if should_store_uncompressed(zip_name) { 0 } else { 8 };
+    let method: u16 = if should_store_uncompressed(zip_name) {
+        0
+    } else {
+        8
+    };
     let local_offset = *offset;
 
     // Local File Header with zeroed sizes & Data Descriptor flag

@@ -131,12 +131,18 @@ impl OidcCache {
             }
         }
         let j = fetch_jwks(http, jwks_uri).await?;
-        self.jwks.write().await.insert(jwks_uri.to_string(), j.clone());
+        self.jwks
+            .write()
+            .await
+            .insert(jwks_uri.to_string(), j.clone());
         Ok(j)
     }
 }
 
-pub async fn fetch_discovery(http: &reqwest::Client, issuer_url: &str) -> AppResult<DiscoveryDocument> {
+pub async fn fetch_discovery(
+    http: &reqwest::Client,
+    issuer_url: &str,
+) -> AppResult<DiscoveryDocument> {
     let url = format!(
         "{}/.well-known/openid-configuration",
         issuer_url.trim_end_matches('/')
@@ -263,17 +269,30 @@ fn extract_claim_strings(obj: &serde_json::Value, claim_path: &str) -> Vec<Strin
     }
 }
 
+pub struct OidcExchangeParams<'a> {
+    pub provider_id: &'a str,
+    pub cfg: &'a OidcProviderConfig,
+    pub client_secret: Option<&'a str>,
+    pub redirect_url: &'a str,
+    pub code: &'a str,
+    pub code_verifier: &'a str,
+    pub expected_nonce: &'a str,
+}
+
 pub async fn exchange_and_verify(
     http: &reqwest::Client,
     cache: &OidcCache,
-    provider_id: &str,
-    cfg: &OidcProviderConfig,
-    client_secret: Option<&str>,
-    redirect_url: &str,
-    code: &str,
-    code_verifier: &str,
-    expected_nonce: &str,
+    params: OidcExchangeParams<'_>,
 ) -> AppResult<ExternalIdentity> {
+    let OidcExchangeParams {
+        provider_id,
+        cfg,
+        client_secret,
+        redirect_url,
+        code,
+        code_verifier,
+        expected_nonce,
+    } = params;
     let doc = cache.get_discovery(http, &cfg.issuer_url, false).await?;
     let mut form = vec![
         ("grant_type", "authorization_code"),
@@ -305,7 +324,8 @@ pub async fn exchange_and_verify(
         .as_deref()
         .ok_or_else(|| AppError::unauthorized("OIDC provider did not return an id_token"))?;
 
-    let claims_val = verify_id_token(http, cache, cfg, &doc.jwks_uri, id_token, expected_nonce).await?;
+    let claims_val =
+        verify_id_token(http, cache, cfg, &doc.jwks_uri, id_token, expected_nonce).await?;
 
     let sub = claims_val
         .get("sub")
@@ -328,14 +348,23 @@ pub async fn exchange_and_verify(
     let mut groups = extract_claim_strings(&claims_val, &cfg.groups_claim);
 
     // Enrich missing fields from userinfo endpoint when available
-    if (email.is_none() || username.is_none() || groups.is_empty()) && doc.userinfo_endpoint.is_some()
+    if (email.is_none() || username.is_none() || groups.is_empty())
+        && doc.userinfo_endpoint.is_some()
     {
         if let Some(ui_url) = doc.userinfo_endpoint.as_deref() {
-            if let Ok(resp) = http.get(ui_url).bearer_auth(&token_res.access_token).send().await {
+            if let Ok(resp) = http
+                .get(ui_url)
+                .bearer_auth(&token_res.access_token)
+                .send()
+                .await
+            {
                 if let Ok(ui_val) = resp.json::<serde_json::Value>().await {
                     if ui_val.get("sub").and_then(|v| v.as_str()) == Some(sub.as_str()) {
                         if email.is_none() {
-                            email = ui_val.get("email").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            email = ui_val
+                                .get("email")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
                         }
                         if username.is_none() {
                             username = ui_val
@@ -345,7 +374,10 @@ pub async fn exchange_and_verify(
                                 .map(|s| s.to_string());
                         }
                         if display_name.is_none() {
-                            display_name = ui_val.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                            display_name = ui_val
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
                         }
                         if groups.is_empty() {
                             groups = extract_claim_strings(&ui_val, &cfg.groups_claim);
@@ -371,7 +403,12 @@ pub async fn exchange_and_verify(
         .unwrap_or(false);
 
     let final_username = username
-        .or_else(|| email.as_deref().and_then(|e| e.split('@').next()).map(|s| s.to_string()))
+        .or_else(|| {
+            email
+                .as_deref()
+                .and_then(|e| e.split('@').next())
+                .map(|s| s.to_string())
+        })
         .unwrap_or_else(|| sanitize_dir_segment(&sub));
     let final_display = display_name.unwrap_or_else(|| final_username.clone());
 

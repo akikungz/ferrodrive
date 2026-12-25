@@ -1,7 +1,9 @@
 pub mod ldap;
 pub mod oidc;
 
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{
+    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
 use argon2::Argon2;
 use axum::http::{header, HeaderMap};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -48,10 +50,11 @@ pub fn group_matches(user_groups: &[String], required: &str) -> bool {
         // Extract CN=... from DN like "CN=MyDrive-Admins,OU=Groups,DC=example,DC=com"
         for part in g_trimmed.split(',') {
             let p = part.trim();
-            if p.len() > 3 && p[..3].eq_ignore_ascii_case("cn=") {
-                if p[3..].trim().eq_ignore_ascii_case(&req) {
-                    return true;
-                }
+            if p.len() > 3
+                && p[..3].eq_ignore_ascii_case("cn=")
+                && p[3..].trim().eq_ignore_ascii_case(&req)
+            {
+                return true;
             }
         }
     }
@@ -77,9 +80,16 @@ pub async fn provision_authenticated_user(
         if state.db.find_user_by_root_folder(&base).await?.is_none() {
             base
         } else {
-            let mut candidate = sanitize_dir_segment(&format!("{}_{}", identity.provider_id, identity.username));
-            if state.db.find_user_by_root_folder(&candidate).await?.is_some() {
-                candidate = sanitize_dir_segment(&format!("{}_{}", base, &Uuid::new_v4().to_string()[..8]));
+            let mut candidate =
+                sanitize_dir_segment(&format!("{}_{}", identity.provider_id, identity.username));
+            if state
+                .db
+                .find_user_by_root_folder(&candidate)
+                .await?
+                .is_some()
+            {
+                candidate =
+                    sanitize_dir_segment(&format!("{}_{}", base, &Uuid::new_v4().to_string()[..8]));
             }
             candidate
         }
@@ -284,7 +294,10 @@ mod tests {
             "engineering".to_string(),
         ];
         assert!(group_matches(&groups, "MyDrive-Admins"));
-        assert!(group_matches(&groups, "cn=mydrive-admins,ou=groups,dc=example,dc=com"));
+        assert!(group_matches(
+            &groups,
+            "cn=mydrive-admins,ou=groups,dc=example,dc=com"
+        ));
         assert!(group_matches(&groups, "ENGINEERING"));
         assert!(!group_matches(&groups, "finance"));
     }

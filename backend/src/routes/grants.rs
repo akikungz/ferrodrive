@@ -137,7 +137,11 @@ pub async fn upsert_grant(
     let permission = match payload.permission.trim().to_lowercase().as_str() {
         "editor" => "editor".to_string(),
         "viewer" => "viewer".to_string(),
-        _ => return Err(AppError::bad_request("Permission must be 'viewer' or 'editor'")),
+        _ => {
+            return Err(AppError::bad_request(
+                "Permission must be 'viewer' or 'editor'",
+            ))
+        }
     };
 
     let grant = state
@@ -179,7 +183,9 @@ pub async fn delete_grant(
         .ok_or_else(|| AppError::not_found("Access grant not found"))?;
 
     if grant.owner_id != user.id && grant.grantee_user_id != user.id {
-        return Err(AppError::forbidden("Not authorized to revoke this access grant"));
+        return Err(AppError::forbidden(
+            "Not authorized to revoke this access grant",
+        ));
     }
 
     state.db.delete_file_grant(&id).await?;

@@ -14,7 +14,6 @@ pub const SHARED_ROOT_SEGMENT: &str = "@shared";
 pub enum AccessPermission {
     Viewer,
     Editor,
-    Owner,
 }
 
 impl AccessPermission {
@@ -22,12 +21,11 @@ impl AccessPermission {
         match self {
             AccessPermission::Viewer => "viewer",
             AccessPermission::Editor => "editor",
-            AccessPermission::Owner => "owner",
         }
     }
 
     pub fn can_write(&self) -> bool {
-        matches!(self, AccessPermission::Editor | AccessPermission::Owner)
+        matches!(self, AccessPermission::Editor)
     }
 
     pub fn from_db(raw: &str) -> Self {
@@ -47,8 +45,8 @@ pub enum ResolvedScope {
     SharedVirtualRoot,
     /// A path inside a shared item granted to the current user (`/@shared/{grant_id}[/subpath]`).
     SharedGrant {
-        grant: FileGrant,
-        owner: User,
+        grant: Box<FileGrant>,
+        owner: Box<User>,
         /// Canonical path to the granted file or directory inside the owner's Home.
         /// Strictly confines the grantee so they can NEVER traverse into any sibling path of owner's Home.
         grant_target_canon: PathBuf,
@@ -86,7 +84,9 @@ pub async fn resolve_virtual_scope(
             .await?
             .ok_or_else(|| AppError::not_found("Shared item not found"))?;
         if grant.grantee_user_id != user.id {
-            return Err(AppError::forbidden("You do not have access to this shared item"));
+            return Err(AppError::forbidden(
+                "You do not have access to this shared item",
+            ));
         }
 
         let owner = state
@@ -116,8 +116,8 @@ pub async fn resolve_virtual_scope(
 
         let permission = AccessPermission::from_db(&grant.permission);
         return Ok(ResolvedScope::SharedGrant {
-            grant,
-            owner,
+            grant: Box::new(grant),
+            owner: Box::new(owner),
             grant_target_canon,
             subpath,
             permission,
@@ -143,10 +143,15 @@ mod tests {
 
     #[test]
     fn test_access_permission_mapping() {
-        assert_eq!(AccessPermission::from_db("editor"), AccessPermission::Editor);
+        assert_eq!(
+            AccessPermission::from_db("editor"),
+            AccessPermission::Editor
+        );
         assert!(AccessPermission::Editor.can_write());
-        assert!(AccessPermission::Owner.can_write());
-        assert_eq!(AccessPermission::from_db("viewer"), AccessPermission::Viewer);
+        assert_eq!(
+            AccessPermission::from_db("viewer"),
+            AccessPermission::Viewer
+        );
         assert!(!AccessPermission::Viewer.can_write());
     }
 }

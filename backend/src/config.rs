@@ -112,9 +112,8 @@ impl Config {
         let db_path = PathBuf::from(
             env::var("DB_PATH").unwrap_or_else(|_| "/opt/mydrive/db/app.db".to_string()),
         );
-        let temp_dir = PathBuf::from(
-            env::var("TEMP_DIR").unwrap_or_else(|_| "/opt/mydrive/temp".to_string()),
-        );
+        let temp_dir =
+            PathBuf::from(env::var("TEMP_DIR").unwrap_or_else(|_| "/opt/mydrive/temp".to_string()));
 
         let puid = env::var("PUID").ok().and_then(|v| {
             let trimmed = v.trim();

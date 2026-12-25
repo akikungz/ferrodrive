@@ -37,7 +37,9 @@ fn sanitize_idp_id(raw: &str) -> AppResult<String> {
         ));
     }
     if trimmed.len() > 48 {
-        return Err(AppError::bad_request("Provider ID must be 48 characters or less"));
+        return Err(AppError::bad_request(
+            "Provider ID must be 48 characters or less",
+        ));
     }
     Ok(trimmed)
 }
@@ -96,13 +98,20 @@ pub async fn update_settings(
                 n.to_string()
             }
         },
-        app_base_url: payload.app_base_url.trim().trim_end_matches('/').to_string(),
+        app_base_url: payload
+            .app_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
         local_auth_enabled: payload.local_auth_enabled,
         allow_public_shares: payload.allow_public_shares,
     };
 
     let now = Utc::now().to_rfc3339();
-    state.db.set_setting("app_name", &cleaned.app_name, &now).await?;
+    state
+        .db
+        .set_setting("app_name", &cleaned.app_name, &now)
+        .await?;
     state
         .db
         .set_setting("app_base_url", &cleaned.app_base_url, &now)
@@ -111,7 +120,11 @@ pub async fn update_settings(
         .db
         .set_setting(
             "local_auth_enabled",
-            if cleaned.local_auth_enabled { "true" } else { "false" },
+            if cleaned.local_auth_enabled {
+                "true"
+            } else {
+                "false"
+            },
             &now,
         )
         .await?;
@@ -119,7 +132,11 @@ pub async fn update_settings(
         .db
         .set_setting(
             "allow_public_shares",
-            if cleaned.allow_public_shares { "true" } else { "false" },
+            if cleaned.allow_public_shares {
+                "true"
+            } else {
+                "false"
+            },
             &now,
         )
         .await?;
@@ -171,7 +188,9 @@ fn validate_idp_config(kind: &str, config: &serde_json::Value) -> AppResult<Stri
             parsed.issuer_url = parsed.issuer_url.trim().trim_end_matches('/').to_string();
             parsed.client_id = parsed.client_id.trim().to_string();
             if parsed.issuer_url.is_empty() || parsed.client_id.is_empty() {
-                return Err(AppError::bad_request("OIDC requires issuerUrl and clientId"));
+                return Err(AppError::bad_request(
+                    "OIDC requires issuerUrl and clientId",
+                ));
             }
             serde_json::to_string(&parsed)
                 .map_err(|e| AppError::internal(format!("Serialize error: {e}")))
@@ -181,9 +200,13 @@ fn validate_idp_config(kind: &str, config: &serde_json::Value) -> AppResult<Stri
                 .map_err(|e| AppError::bad_request(format!("Invalid LDAP configuration: {e}")))?;
             parsed.url = parsed.url.trim().to_string();
             if parsed.url.is_empty() {
-                return Err(AppError::bad_request("LDAP requires server URL (ldap:// or ldaps://)"));
+                return Err(AppError::bad_request(
+                    "LDAP requires server URL (ldap:// or ldaps://)",
+                ));
             }
-            if parsed.direct_bind_template.trim().is_empty() && parsed.user_base_dn.trim().is_empty() {
+            if parsed.direct_bind_template.trim().is_empty()
+                && parsed.user_base_dn.trim().is_empty()
+            {
                 return Err(AppError::bad_request(
                     "LDAP requires either userBaseDn or directBindTemplate",
                 ));
@@ -191,7 +214,9 @@ fn validate_idp_config(kind: &str, config: &serde_json::Value) -> AppResult<Stri
             serde_json::to_string(&parsed)
                 .map_err(|e| AppError::internal(format!("Serialize error: {e}")))
         }
-        _ => Err(AppError::bad_request("Provider kind must be 'oidc' or 'ldap'")),
+        _ => Err(AppError::bad_request(
+            "Provider kind must be 'oidc' or 'ldap'",
+        )),
     }
 }
 
@@ -211,7 +236,9 @@ pub async fn create_idp(
     };
 
     if state.db.get_identity_provider(&id).await?.is_some() {
-        return Err(AppError::conflict(format!("Provider ID '{id}' already exists")));
+        return Err(AppError::conflict(format!(
+            "Provider ID '{id}' already exists"
+        )));
     }
 
     let kind = payload.kind.trim().to_lowercase();
@@ -371,7 +398,9 @@ pub async fn test_idp(
             let res = test_ldap_connection(&cfg, effective_secret.as_deref()).await?;
             Ok(Json(res))
         }
-        _ => Err(AppError::bad_request("Provider kind must be 'oidc' or 'ldap'")),
+        _ => Err(AppError::bad_request(
+            "Provider kind must be 'oidc' or 'ldap'",
+        )),
     }
 }
 
@@ -426,18 +455,30 @@ pub async fn create_local_user(
         return Err(AppError::bad_request("Invalid username"));
     }
     if payload.password.len() < 8 {
-        return Err(AppError::bad_request("Password must be at least 8 characters long"));
+        return Err(AppError::bad_request(
+            "Password must be at least 8 characters long",
+        ));
     }
     let subject = format!("local:{username}");
     if state.db.find_user_by_subject(&subject).await?.is_some() {
-        return Err(AppError::conflict(format!("User '{username}' already exists")));
+        return Err(AppError::conflict(format!(
+            "User '{username}' already exists"
+        )));
     }
 
     let base_folder = sanitize_dir_segment(username);
-    let root_folder = if state.db.find_user_by_root_folder(&base_folder).await?.is_none() {
+    let root_folder = if state
+        .db
+        .find_user_by_root_folder(&base_folder)
+        .await?
+        .is_none()
+    {
         base_folder
     } else {
-        sanitize_dir_segment(&format!("local_{base_folder}_{}", &Uuid::new_v4().to_string()[..6]))
+        sanitize_dir_segment(&format!(
+            "local_{base_folder}_{}",
+            &Uuid::new_v4().to_string()[..6]
+        ))
     };
 
     let role = match payload.role.as_deref() {
@@ -518,7 +559,9 @@ pub async fn update_user(
                 ));
             }
             if pw.len() < 8 {
-                return Err(AppError::bad_request("Password must be at least 8 characters"));
+                return Err(AppError::bad_request(
+                    "Password must be at least 8 characters",
+                ));
             }
             let hash = hash_password(pw)?;
             state.db.update_user_password(&id, &hash).await?;
@@ -556,7 +599,9 @@ pub async fn delete_user(
             .filter(|u| u.is_admin() && !u.disabled)
             .count();
         if admin_count <= 1 {
-            return Err(AppError::bad_request("Cannot delete the last admin account"));
+            return Err(AppError::bad_request(
+                "Cannot delete the last admin account",
+            ));
         }
     }
     state.db.delete_user(&id).await?;

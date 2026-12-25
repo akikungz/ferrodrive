@@ -77,7 +77,11 @@ pub fn segments_to_virtual_path(segments: &[String]) -> String {
 }
 
 /// Ensures `user_root` exists on disk and returns its canonicalized path.
-pub fn ensure_root_canon(user_root: &Path, puid: Option<u32>, pgid: Option<u32>) -> AppResult<PathBuf> {
+pub fn ensure_root_canon(
+    user_root: &Path,
+    puid: Option<u32>,
+    pgid: Option<u32>,
+) -> AppResult<PathBuf> {
     if !user_root.exists() {
         std::fs::create_dir_all(user_root)?;
         apply_ownership(user_root, puid, pgid);
@@ -99,10 +103,13 @@ pub fn resolve_existing(root_canon: &Path, rel_path: &str) -> AppResult<(PathBuf
     match std::fs::symlink_metadata(&candidate) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                let target_canon = std::fs::canonicalize(&candidate)
-                    .map_err(|_| AppError::forbidden("Symlink escapes root or target is inaccessible"))?;
+                let target_canon = std::fs::canonicalize(&candidate).map_err(|_| {
+                    AppError::forbidden("Symlink escapes root or target is inaccessible")
+                })?;
                 if !target_canon.starts_with(root_canon) {
-                    return Err(AppError::forbidden("Symlink escapes allowed root directory"));
+                    return Err(AppError::forbidden(
+                        "Symlink escapes allowed root directory",
+                    ));
                 }
                 return Ok((target_canon, segments_to_virtual_path(&segments)));
             }
@@ -155,10 +162,15 @@ pub fn resolve_parent_and_new_name(
 }
 
 /// Resolves an existing path without following a final symlink (used safely for deletion).
-pub fn resolve_existing_no_follow(root_canon: &Path, rel_path: &str) -> AppResult<(PathBuf, String)> {
+pub fn resolve_existing_no_follow(
+    root_canon: &Path,
+    rel_path: &str,
+) -> AppResult<(PathBuf, String)> {
     let segments = parse_safe_segments(rel_path)?;
     if segments.is_empty() {
-        return Err(AppError::forbidden("Cannot operate directly on root directory"));
+        return Err(AppError::forbidden(
+            "Cannot operate directly on root directory",
+        ));
     }
     let parent_segs = &segments[..segments.len() - 1];
     let leaf = &segments[segments.len() - 1];
