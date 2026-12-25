@@ -1,0 +1,27 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Rust build artifacts
+backend/target/
+backend/Cargo.lock.bak
+
+# Frontend dependencies & build output
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Runtime / local test data
+/data/
+/db/
+/temp/
+*.db
+*.db-shm
+*.db-wal
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
