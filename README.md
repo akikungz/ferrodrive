@@ -30,6 +30,12 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
 
 ## Quick Start (Docker Compose)
 
+### Using Pre-Built Image from GitHub Packages (GHCR)
+```bash
+docker pull ghcr.io/akikungz/ferrodrive:latest
+```
+
+### Build & Run with Docker Compose
 ```bash
 git clone https://github.com/akikungz/ferrodrive.git
 cd ferrodrive
