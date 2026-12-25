@@ -20,7 +20,7 @@ COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
 COPY backend/ /app/backend/
 
 WORKDIR /app/backend
-RUN cargo build --release --locked 2>/dev/null || cargo build --release
+RUN cargo build --release --locked || cargo build --release
 
 # ==============================================================================
 # Stage 3: Minimal runtime image
