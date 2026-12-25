@@ -8,7 +8,9 @@ import {
   Upload,
 } from 'lucide-react';
 import { api, runChunkedUpload } from './api';
+import { AdminSettingsModal } from './components/AdminSettingsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
+import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { ConfirmDeleteModal, TextPromptModal } from './components/DialogModals';
 import { FileGridView } from './components/FileGridView';
@@ -21,9 +23,11 @@ import { ShareModal } from './components/ShareModal';
 import { TopBar } from './components/TopBar';
 import { UploadTray } from './components/UploadTray';
 import type {
+  AccessPermission,
   AuthMode,
   BreadcrumbItem,
   FileItem,
+  FileScope,
   SortField,
   SortOrder,
   StorageInfo,
@@ -46,7 +50,9 @@ function applyTheme(mode: ThemeMode) {
   }
 }
 
-async function readDroppedEntries(dataTransfer: DataTransfer): Promise<Array<{ file: File; relativePath?: string }>> {
+async function readDroppedEntries(
+  dataTransfer: DataTransfer
+): Promise<Array<{ file: File; relativePath?: string }>> {
   const results: Array<{ file: File; relativePath?: string }> = [];
 
   const readEntry = async (entry: FileSystemEntry, prefix = ''): Promise<void> => {
@@ -92,7 +98,6 @@ async function readDroppedEntries(dataTransfer: DataTransfer): Promise<Array<{ f
 }
 
 export default function App() {
-  // Check if current URL is a public share link `/s/{token}`
   const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)/);
   if (shareMatch) {
     return <PublicShareRoute token={decodeURIComponent(shareMatch[1])} />;
@@ -112,8 +117,10 @@ function DriveApp() {
   const [authLoading, setAuthLoading] = useState(true);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authMode, setAuthMode] = useState<AuthMode>({
+    appName: 'MyDrive',
     oidcEnabled: false,
     localEnabled: true,
+    allowPublicShares: true,
     userIsolationMode: 'per_user',
   });
 
@@ -128,7 +135,11 @@ function DriveApp() {
     const p = new URLSearchParams(window.location.search).get('path');
     return p && p.startsWith('/') ? p : '/';
   });
-  const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([{ name: 'Home', path: '/' }]);
+  const [scope, setScope] = useState<FileScope>('home');
+  const [permission, setPermission] = useState<AccessPermission>('owner');
+  const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([
+    { name: 'My Home', path: '/' },
+  ]);
   const [items, setItems] = useState<FileItem[]>([]);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
@@ -152,6 +163,8 @@ function DriveApp() {
     open: false,
     item: null,
   });
+  const [showAdminModal, setShowAdminModal] = useState(false);
+  const [showChangePassword, setShowChangePassword] = useState(false);
 
   const [uploads, setUploads] = useState<UploadTask[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -162,6 +175,13 @@ function DriveApp() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const canWrite = scope !== 'shared_root' && (permission === 'owner' || permission === 'editor');
+  const appName = authMode.appName || 'MyDrive';
+
+  useEffect(() => {
+    document.title = appName;
+  }, [appName]);
+
   const notify = useCallback((type: ToastMessage['type'], message: string) => {
     const id = `${Date.now()}-${Math.random()}`;
     setToasts((prev) => [...prev, { id, type, message }]);
@@ -170,7 +190,6 @@ function DriveApp() {
     }, 3500);
   }, []);
 
-  // Theme management
   useEffect(() => {
     applyTheme(theme);
     localStorage.setItem('mydrive_theme', theme);
@@ -182,7 +201,6 @@ function DriveApp() {
     }
   }, [theme]);
 
-  // Initial auth check
   useEffect(() => {
     api
       .me()
@@ -198,7 +216,6 @@ function DriveApp() {
       .finally(() => setAuthLoading(false));
   }, []);
 
-  // Fetch files
   const loadFiles = useCallback(
     async (pathToLoad = currentPath) => {
       if (!user) return;
@@ -206,6 +223,8 @@ function DriveApp() {
       try {
         const res = await api.listFiles(pathToLoad, sort, order, search);
         setCurrentPath(res.path);
+        setScope(res.scope || 'home');
+        setPermission(res.permission || 'owner');
         setBreadcrumbs(res.breadcrumbs);
         setItems(res.items);
         setStorage(res.storage);
@@ -284,7 +303,11 @@ function DriveApp() {
             return next;
           }
         }
-        if (event.ctrlKey || event.metaKey || (event.target as HTMLInputElement).type === 'checkbox') {
+        if (
+          event.ctrlKey ||
+          event.metaKey ||
+          (event.target as HTMLInputElement).type === 'checkbox'
+        ) {
           if (next.has(path)) next.delete(path);
           else next.add(path);
         } else {
@@ -336,10 +359,13 @@ function DriveApp() {
     [notify]
   );
 
-  // Chunked upload queue
   const enqueueUploads = useCallback(
     async (entries: Array<{ file: File; relativePath?: string }>) => {
       if (entries.length === 0) return;
+      if (!canWrite) {
+        notify('error', 'Read-only access: cannot upload here');
+        return;
+      }
       const targetDir = currentPath;
       const newTasks: UploadTask[] = entries.map((e) => ({
         id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
@@ -356,7 +382,6 @@ function DriveApp() {
 
       setUploads((prev) => [...newTasks, ...prev]);
 
-      // Run up to 2 concurrent uploads
       const queue = [...newTasks];
       let completedAny = false;
 
@@ -420,7 +445,7 @@ function DriveApp() {
         loadFiles(targetDir);
       }
     },
-    [currentPath, loadFiles]
+    [canWrite, currentPath, loadFiles, notify]
   );
 
   const handleCancelUpload = useCallback((taskId: string) => {
@@ -436,7 +461,6 @@ function DriveApp() {
     });
   }, []);
 
-  // Keyboard shortcuts
   useEffect(() => {
     if (!user) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -453,7 +477,16 @@ function DriveApp() {
         return;
       }
 
-      if (previewItem || showNewFolder || renameTarget || deleteTargets || pickerState || shareState.open) {
+      if (
+        previewItem ||
+        showNewFolder ||
+        renameTarget ||
+        deleteTargets ||
+        pickerState ||
+        shareState.open ||
+        showAdminModal ||
+        showChangePassword
+      ) {
         return;
       }
 
@@ -466,10 +499,10 @@ function DriveApp() {
       } else if (e.key === 'Escape') {
         setSelectedPaths(new Set());
         setContextMenu(null);
-      } else if (e.key === 'Delete' && selectedItems.length > 0) {
+      } else if (e.key === 'Delete' && selectedItems.length > 0 && (canWrite || scope === 'shared_root')) {
         e.preventDefault();
         setDeleteTargets(selectedItems);
-      } else if (e.key === 'F2' && selectedItems.length === 1) {
+      } else if (e.key === 'F2' && selectedItems.length === 1 && canWrite) {
         e.preventDefault();
         setRenameTarget(selectedItems[0]);
       } else if (e.key === 'Enter' && selectedItems.length === 1) {
@@ -483,16 +516,19 @@ function DriveApp() {
     user,
     items,
     selectedItems,
+    canWrite,
+    scope,
     previewItem,
     showNewFolder,
     renameTarget,
     deleteTargets,
     pickerState,
     shareState.open,
+    showAdminModal,
+    showChangePassword,
     handleOpenItem,
   ]);
 
-  // Preview navigation
   const previewableItems = useMemo(() => items.filter((i) => !i.isDir), [items]);
   const previewIndex = previewItem
     ? previewableItems.findIndex((i) => i.path === previewItem.path)
@@ -502,7 +538,7 @@ function DriveApp() {
     return (
       <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 gap-2">
         <Loader2 className="w-5 h-5 animate-spin" />
-        Loading MyDrive...
+        Loading...
       </div>
     );
   }
@@ -510,8 +546,8 @@ function DriveApp() {
   if (!user) {
     return (
       <LoginView
-        mode={authMode}
         onSuccess={(auth) => {
+          setAuthMode(auth.mode);
           if (auth.user) {
             setUser(auth.user);
             if (auth.user.preferences?.theme) setTheme(auth.user.preferences.theme);
@@ -526,17 +562,17 @@ function DriveApp() {
     <div
       className="min-h-screen flex flex-col bg-zinc-50 dark:bg-zinc-950 relative"
       onDragEnter={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current++;
         setIsDragging(true);
       }}
       onDragOver={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
       }}
       onDragLeave={(e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current--;
         if (dragDepthRef.current <= 0) {
@@ -545,7 +581,7 @@ function DriveApp() {
         }
       }}
       onDrop={async (e) => {
-        if (!e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current = 0;
         setIsDragging(false);
@@ -553,7 +589,6 @@ function DriveApp() {
         enqueueUploads(dropped);
       }}
     >
-      {/* Hidden File & Folder Inputs */}
       <input
         ref={fileInputRef}
         type="file"
@@ -581,7 +616,6 @@ function DriveApp() {
         }}
       />
 
-      {/* Drag Overlay */}
       {isDragging && (
         <div className="fixed inset-0 z-50 bg-blue-600/10 backdrop-blur-[2px] border-4 border-dashed border-blue-500 flex items-center justify-center pointer-events-none">
           <div className="rounded-2xl bg-white dark:bg-zinc-900 px-8 py-6 shadow-2xl flex flex-col items-center gap-2 border border-blue-200 dark:border-blue-800">
@@ -593,7 +627,9 @@ function DriveApp() {
       )}
 
       <TopBar
+        appName={appName}
         user={user}
+        canWrite={canWrite}
         search={search}
         onSearchChange={setSearch}
         searchInputRef={searchInputRef}
@@ -607,6 +643,8 @@ function DriveApp() {
         onUploadFolder={() => folderInputRef.current?.click()}
         onNewFolder={() => setShowNewFolder(true)}
         onOpenShares={() => setShareState({ open: true, item: null })}
+        onOpenAdmin={() => setShowAdminModal(true)}
+        onOpenChangePassword={() => setShowChangePassword(true)}
         onLogout={async () => {
           await api.logout().catch(() => {});
           setUser(null);
@@ -616,6 +654,8 @@ function DriveApp() {
       />
 
       <BreadcrumbBar
+        scope={scope}
+        permission={permission}
         breadcrumbs={breadcrumbs}
         onNavigate={navigate}
         onRefresh={() => loadFiles(currentPath)}
@@ -639,13 +679,13 @@ function DriveApp() {
         onDeleteSelected={() => setDeleteTargets(selectedItems)}
       />
 
-      {/* Main Content Area */}
       <main
         className="flex-1 flex flex-col min-h-0"
         onClick={() => {
           if (contextMenu) setContextMenu(null);
         }}
         onContextMenu={(e) => {
+          if (!canWrite) return;
           e.preventDefault();
           setContextMenu({ x: e.clientX, y: e.clientY, item: null });
         }}
@@ -661,14 +701,22 @@ function DriveApp() {
               <FolderOpen className="w-8 h-8 text-zinc-400" />
             </div>
             <h2 className="text-base font-medium text-zinc-700 dark:text-zinc-300">
-              {search ? 'No matching files found' : 'This folder is empty'}
+              {search
+                ? 'No matching files found'
+                : scope === 'shared_root'
+                ? 'Nothing shared with you yet'
+                : 'This folder is empty'}
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 max-w-xs">
               {search
                 ? 'Try clearing your filter keyword.'
-                : 'Drag and drop files here, or click Upload to add files to this directory.'}
+                : scope === 'shared_root'
+                ? 'When other users grant you access to files or folders, they will appear here.'
+                : canWrite
+                ? 'Drag and drop files here, or click Upload to add files to this directory.'
+                : 'This shared folder has no items.'}
             </p>
-            {!search && (
+            {!search && canWrite && (
               <div className="mt-5 flex items-center gap-2">
                 <button
                   onClick={() => fileInputRef.current?.click()}
@@ -706,6 +754,7 @@ function DriveApp() {
               }
               setContextMenu({ x: e.clientX, y: e.clientY, item });
             }}
+            readOnly={false}
           />
         ) : (
           <FileGridView
@@ -725,7 +774,6 @@ function DriveApp() {
         )}
       </main>
 
-      {/* Context Menu */}
       <ContextMenu
         menu={contextMenu}
         selectedCount={selectedItems.length}
@@ -745,7 +793,6 @@ function DriveApp() {
         onUploadFiles={() => fileInputRef.current?.click()}
       />
 
-      {/* Preview Modal */}
       {previewItem && (
         <PreviewModal
           item={previewItem}
@@ -764,7 +811,6 @@ function DriveApp() {
         />
       )}
 
-      {/* New Folder Modal */}
       {showNewFolder && (
         <TextPromptModal
           title="Create New Folder"
@@ -780,7 +826,6 @@ function DriveApp() {
         />
       )}
 
-      {/* Rename Modal */}
       {renameTarget && (
         <TextPromptModal
           title="Rename"
@@ -798,25 +843,23 @@ function DriveApp() {
         />
       )}
 
-      {/* Delete Confirm Modal */}
       {deleteTargets && (
         <ConfirmDeleteModal
           names={deleteTargets.map((i) => i.name)}
           onConfirm={async () => {
             await api.deleteFiles(deleteTargets.map((i) => i.path));
             setSelectedPaths(new Set());
-            notify('success', `Deleted ${deleteTargets.length} item(s)`);
+            notify('success', `Removed ${deleteTargets.length} item(s)`);
             await loadFiles(currentPath);
           }}
           onClose={() => setDeleteTargets(null)}
         />
       )}
 
-      {/* Move / Copy Folder Picker */}
       {pickerState && (
         <FolderPickerModal
           mode={pickerState.mode}
-          initialPath={currentPath}
+          initialPath={scope === 'home' ? currentPath : '/'}
           sourcePaths={pickerState.paths}
           onConfirm={async (destination) => {
             if (pickerState.mode === 'move') {
@@ -824,7 +867,7 @@ function DriveApp() {
               notify('success', `Moved ${pickerState.paths.length} item(s)`);
             } else {
               await api.copy(pickerState.paths, destination);
-              notify('success', `Copied ${pickerState.paths.length} item(s)`);
+              notify('success', `Copied ${pickerState.paths.length} item(s) to My Home`);
             }
             setSelectedPaths(new Set());
             await loadFiles(currentPath);
@@ -833,23 +876,44 @@ function DriveApp() {
         />
       )}
 
-      {/* Share Modal */}
       {shareState.open && (
         <ShareModal
           targetItem={shareState.item}
+          allowPublicShares={authMode.allowPublicShares !== false}
           onClose={() => setShareState({ open: false, item: null })}
           onNotify={notify}
         />
       )}
 
-      {/* Floating Upload Tray */}
+      {showAdminModal && (
+        <AdminSettingsModal
+          currentUserId={user.id}
+          onClose={() => setShowAdminModal(false)}
+          onNotify={notify}
+          onSettingsChanged={(settings) => {
+            setAuthMode((prev) => ({
+              ...prev,
+              appName: settings.appName,
+              localEnabled: settings.localAuthEnabled,
+              allowPublicShares: settings.allowPublicShares,
+            }));
+          }}
+        />
+      )}
+
+      {showChangePassword && (
+        <ChangePasswordModal
+          onClose={() => setShowChangePassword(false)}
+          onNotify={notify}
+        />
+      )}
+
       <UploadTray
         tasks={uploads}
         onCancel={handleCancelUpload}
         onDismiss={() => setUploads([])}
       />
 
-      {/* Toasts */}
       <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 pointer-events-none">
         {toasts.map((t) => (
           <div

@@ -1,8 +1,14 @@
 import type {
+  AdminUserDto,
   AuthMeResponse,
+  AuthProvidersResponse,
+  DirectoryUserDto,
+  FileGrantDto,
+  IdentityProviderDto,
   ListFilesResponse,
   ListFoldersResponse,
   PublicShareResponse,
+  RuntimeSettingsDto,
   ShareItem,
   SortField,
   SortOrder,
@@ -65,14 +71,31 @@ export const api = {
       credentials: 'include',
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
     });
-    const data = await res.json();
-    return data as AuthMeResponse;
+    return (await res.json()) as AuthMeResponse;
+  },
+
+  getAuthProviders(): Promise<AuthProvidersResponse> {
+    return request('/api/auth/providers');
+  },
+
+  passwordLogin(providerId: string, username: string, password: string): Promise<AuthMeResponse> {
+    return request('/api/auth/password/login', {
+      method: 'POST',
+      body: JSON.stringify({ providerId, username, password }),
+    });
   },
 
   localLogin(username: string, password: string): Promise<AuthMeResponse> {
     return request('/api/auth/local/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
+    });
+  },
+
+  changeLocalPassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }> {
+    return request('/api/auth/local/password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
     });
   },
 
@@ -87,6 +110,103 @@ export const api = {
     });
   },
 
+  // --- Admin Settings, IdP & Users ---
+  getAdminSettings(): Promise<RuntimeSettingsDto> {
+    return request('/api/admin/settings');
+  },
+
+  updateAdminSettings(settings: RuntimeSettingsDto): Promise<RuntimeSettingsDto> {
+    return request('/api/admin/settings', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    });
+  },
+
+  listAdminIdps(): Promise<{ providers: IdentityProviderDto[] }> {
+    return request('/api/admin/idp');
+  },
+
+  createAdminIdp(payload: {
+    id?: string;
+    name: string;
+    kind: 'oidc' | 'ldap';
+    enabled: boolean;
+    priority: number;
+    config: Record<string, any>;
+    secret?: string;
+  }): Promise<IdentityProviderDto> {
+    return request('/api/admin/idp', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateAdminIdp(
+    id: string,
+    payload: {
+      name: string;
+      kind: 'oidc' | 'ldap';
+      enabled: boolean;
+      priority: number;
+      config: Record<string, any>;
+      secret?: string;
+      clearSecret?: boolean;
+    }
+  ): Promise<IdentityProviderDto> {
+    return request(`/api/admin/idp/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteAdminIdp(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/admin/idp/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  testAdminIdp(payload: {
+    id?: string;
+    kind: 'oidc' | 'ldap';
+    config: Record<string, any>;
+    secret?: string;
+  }): Promise<{ ok: boolean; message: string }> {
+    return request('/api/admin/idp/test', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  listAdminUsers(): Promise<{ users: AdminUserDto[] }> {
+    return request('/api/admin/users');
+  },
+
+  createLocalUser(payload: {
+    username: string;
+    password: string;
+    displayName?: string;
+    email?: string;
+    role: 'user' | 'admin';
+  }): Promise<AdminUserDto> {
+    return request('/api/admin/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  updateAdminUser(
+    id: string,
+    payload: { role?: 'admin' | 'user'; disabled?: boolean; newPassword?: string }
+  ): Promise<AdminUserDto> {
+    return request(`/api/admin/users/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteAdminUser(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  // --- Files ---
   listFiles(
     path: string,
     sort: SortField = 'name',
@@ -189,6 +309,7 @@ export const api = {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
+  // --- Chunked Uploads ---
   initUpload(payload: {
     targetDir: string;
     filename: string;
@@ -243,6 +364,35 @@ export const api = {
     });
   },
 
+  // --- Internal User-to-User Grants ---
+  searchDirectoryUsers(q = ''): Promise<{ users: DirectoryUserDto[] }> {
+    const qs = q.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    return request(`/api/users/directory${qs}`);
+  },
+
+  listGrants(path?: string): Promise<{ grants: FileGrantDto[] }> {
+    const qs = path ? `?path=${encodeURIComponent(path)}` : '';
+    return request(`/api/grants${qs}`);
+  },
+
+  upsertGrant(payload: {
+    path: string;
+    granteeUserId: string;
+    permission: 'viewer' | 'editor';
+  }): Promise<FileGrantDto> {
+    return request('/api/grants', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  deleteGrant(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/grants/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // --- Public Share Links ---
   listShares(path?: string): Promise<{ shares: ShareItem[] }> {
     const qs = path ? `?path=${encodeURIComponent(path)}` : '';
     return request(`/api/shares${qs}`);
