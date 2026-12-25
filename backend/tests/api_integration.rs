@@ -1,0 +1,722 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use reqwest::{header, Client, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::sync::RwLock;
+
+use ferrodrive::auth::hash_password;
+use ferrodrive::auth::oidc::OidcCache;
+use ferrodrive::bootstrap_local_admin;
+use ferrodrive::config::{Config, RuntimeSettings, UserIsolationMode};
+use ferrodrive::db::sqlite::SqliteRepository;
+use ferrodrive::db::MetadataRepository;
+use ferrodrive::routes;
+use ferrodrive::security::crypto::load_or_init_master_key;
+use ferrodrive::security::rate_limit::RateLimiter;
+use ferrodrive::state::AppState;
+
+const ADMIN_PASS: &str = "AdminTestPass!2026";
+
+async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let temp_dir = tmp.path().join("temp");
+    let db_path = tmp.path().join("db").join("app.db");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let master_key = load_or_init_master_key(None, &db_path).expect("master key");
+    let admin_hash = hash_password(ADMIN_PASS).expect("hash admin password");
+
+    let config = Arc::new(Config {
+        app_port: 0,
+        app_base_url: String::new(),
+        app_base_host: None,
+        app_base_is_https: false,
+        env_session_secret: None,
+        session_secret: master_key.to_vec(),
+        data_dir,
+        db_path: db_path.clone(),
+        temp_dir,
+        puid: None,
+        pgid: None,
+        user_isolation_mode: UserIsolationMode::PerUser,
+        oidc_enabled: false,
+        oidc_issuer_url: String::new(),
+        oidc_client_id: String::new(),
+        oidc_client_secret: String::new(),
+        oidc_redirect_url: String::new(),
+        oidc_scopes: "openid profile email".to_string(),
+        admin_username: "admin".to_string(),
+        admin_password_hash: Some(admin_hash),
+        session_ttl_hours: 24,
+        rate_limit_max_requests: rate_limit_max,
+        rate_limit_window_secs: 60,
+    });
+
+    let repo = SqliteRepository::connect(&db_path).await.expect("sqlite");
+    let db: Arc<dyn MetadataRepository> = Arc::new(repo);
+    bootstrap_local_admin(&config, &db)
+        .await
+        .expect("bootstrap admin");
+
+    let state = AppState {
+        config: config.clone(),
+        master_key,
+        runtime_settings: Arc::new(RwLock::new(RuntimeSettings::default())),
+        http_client: Client::new(),
+        oidc_cache: OidcCache::new(),
+        db,
+        rate_limiter: RateLimiter::new(rate_limit_max, 60),
+    };
+
+    let app = routes::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    (format!("http://{addr}"), tmp)
+}
+
+fn new_client() -> Client {
+    Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+}
+
+async fn login(client: &Client, base: &str, username: &str, password: &str) -> Value {
+    let res = client
+        .post(format!("{base}/api/auth/password/login"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "providerId": "local",
+            "username": username,
+            "password": password,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK, "login failed for {username}");
+    res.json().await.unwrap()
+}
+
+#[tokio::test]
+async fn test_health_and_spa_routes() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let client = new_client();
+
+    let health = client
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let body: Value = health.json().await.unwrap();
+    assert_eq!(body["status"], "ok");
+
+    for spa_path in ["/", "/s/some-token"] {
+        let resp = client
+            .get(format!("{base}{spa_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.contains("text/html"));
+    }
+
+    let missing_api = client
+        .get(format!("{base}/api/does-not-exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_api.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn test_auth_csrf_password_change_and_rate_limit() {
+    let (base, _tmp) = spawn_test_server(6).await;
+    let client = new_client();
+
+    let me = login(&client, &base, "admin", ADMIN_PASS).await;
+    assert_eq!(me["authenticated"], true);
+    assert_eq!(me["user"]["role"], "admin");
+
+    // Untrusted Origin -> 403 CSRF
+    let csrf_origin = client
+        .post(format!("{base}/api/files/mkdir"))
+        .header(header::ORIGIN, "https://evil.example")
+        .json(&json!({ "path": "/", "name": "evil" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_origin.status(), StatusCode::FORBIDDEN);
+
+    // Cookie without Origin/Referer/X-Requested-With -> 403 CSRF
+    let csrf_no_hdr = client
+        .post(format!("{base}/api/files/mkdir"))
+        .json(&json!({ "path": "/", "name": "evil2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_no_hdr.status(), StatusCode::FORBIDDEN);
+
+    // Self-service password change
+    let new_pw = "NewStrongPass!2026";
+    let pw_res = client
+        .post(format!("{base}/api/auth/local/password"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "currentPassword": ADMIN_PASS, "newPassword": new_pw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pw_res.status(), StatusCode::OK);
+
+    let client2 = new_client();
+    let me2 = login(&client2, &base, "admin", new_pw).await;
+    assert_eq!(me2["authenticated"], true);
+
+    // Rate limiting on repeated bad logins (limit=6/60s on /api/auth/password/login)
+    let mut got_429 = false;
+    for _ in 0..8 {
+        let res = client
+            .post(format!("{base}/api/auth/password/login"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "providerId": "local", "username": "admin", "password": "wrong" }))
+            .send()
+            .await
+            .unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "Expected 429 Too Many Requests from rate limiter");
+}
+
+#[tokio::test]
+async fn test_file_lifecycle_chunked_upload_range_and_zip() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", ADMIN_PASS).await;
+
+    // mkdir
+    let res = client
+        .post(format!("{base}/api/files/mkdir"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "Projects" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // 3-chunk upload
+    let chunks: [&[u8]; 3] = [b"ChunkOne-", b"ChunkTwo-", b"ChunkThree!"];
+    let total_size: usize = chunks.iter().map(|c| c.len()).sum();
+    let init: Value = client
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/Projects",
+            "filename": "notes.txt",
+            "totalSize": total_size,
+            "totalChunks": chunks.len(),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let upload_id = init["uploadId"].as_str().unwrap();
+
+    for (idx, bytes) in chunks.iter().enumerate() {
+        let up = client
+            .put(format!("{base}/api/uploads/{upload_id}/chunk/{idx}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status(), StatusCode::OK);
+    }
+
+    let done = client
+        .post(format!("{base}/api/uploads/{upload_id}/complete"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(done.status(), StatusCode::OK);
+
+    // Raw file stored cleanly on disk
+    let raw_disk = std::fs::read_to_string(tmp.path().join("data/users/admin/Projects/notes.txt"))
+        .expect("raw file on disk");
+    assert_eq!(raw_disk, "ChunkOne-ChunkTwo-ChunkThree!");
+
+    // HTTP 206 Partial Content
+    let range_ok = client
+        .get(format!(
+            "{base}/api/files/download?path=/Projects/notes.txt"
+        ))
+        .header(header::RANGE, "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_ok.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range_ok.text().await.unwrap(), "Chunk");
+
+    // HTTP 416 Range Not Satisfiable
+    let range_bad = client
+        .get(format!(
+            "{base}/api/files/download?path=/Projects/notes.txt"
+        ))
+        .header(header::RANGE, "bytes=9999-10000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_bad.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Copy, Rename, Move + self-move guard
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/copy"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/Projects/notes.txt"], "destination": "/Projects" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/rename"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Projects/notes (copy).txt", "newName": "moved.txt" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/move"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/Projects"], "destination": "/Projects" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/move"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/Projects/moved.txt"], "destination": "/" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Streaming ZIP response starts with PK\x03\x04 and ends with EOCD PK\x05\x06
+    let zip_bytes = client
+        .post(format!("{base}/api/files/zip"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "paths": ["/Projects", "/moved.txt"] }))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&zip_bytes[0..4], &[0x50, 0x4b, 0x03, 0x04]);
+    let eocd_pos = zip_bytes.len() - 22;
+    assert_eq!(
+        &zip_bytes[eocd_pos..eocd_pos + 4],
+        &[0x50, 0x4b, 0x05, 0x06]
+    );
+
+    // Path traversal blocked
+    let trav = client
+        .get(format!("{base}/api/files?path=/../../etc"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), StatusCode::FORBIDDEN);
+
+    // Delete
+    let del = client
+        .delete(format!("{base}/api/files"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "paths": ["/moved.txt", "/Projects"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+    assert!(!tmp.path().join("data/users/admin/moved.txt").exists());
+}
+
+#[tokio::test]
+async fn test_admin_multi_idp_zero_restart_and_lockout_protection() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    let admin_me = login(&admin, &base, "admin", ADMIN_PASS).await;
+    let admin_id = admin_me["user"]["id"].as_str().unwrap();
+
+    // Cannot disable local auth while no IdP is enabled
+    let lock_res = admin
+        .put(format!("{base}/api/admin/settings"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "appName": "Ferrodrive",
+            "appBaseUrl": "",
+            "localAuthEnabled": false,
+            "allowPublicShares": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_res.status(), StatusCode::BAD_REQUEST);
+
+    // Cannot delete or demote self
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/admin/users/{admin_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        admin
+            .put(format!("{base}/api/admin/users/{admin_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "role": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Add OIDC + LDAP providers dynamically (secrets encrypted & never exposed)
+    let oidc_res: Value = admin
+        .post(format!("{base}/api/admin/idp"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "id": "authentik",
+            "name": "Authentik SSO",
+            "kind": "oidc",
+            "enabled": true,
+            "priority": 1,
+            "config": { "issuerUrl": "https://auth.example.com/o/ferrodrive", "clientId": "cid" },
+            "secret": "oidc-top-secret"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(oidc_res["hasSecret"], true);
+    assert!(!oidc_res.to_string().contains("oidc-top-secret"));
+
+    let ldap_res: Value = admin
+        .post(format!("{base}/api/admin/idp"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "id": "corp-ldap",
+            "name": "Corp LDAP",
+            "kind": "ldap",
+            "enabled": true,
+            "priority": 2,
+            "config": { "url": "ldaps://ldap.example.com:636", "userBaseDn": "ou=users,dc=example,dc=com" },
+            "secret": "ldap-bind-secret"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ldap_res["hasSecret"], true);
+    assert!(!ldap_res.to_string().contains("ldap-bind-secret"));
+
+    // Public discovery reflects both immediately without restart
+    let providers: Value = admin
+        .get(format!("{base}/api/auth/providers"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(providers["ssoProviders"][0]["id"], "authentik");
+    assert_eq!(providers["passwordProviders"][0]["id"], "corp-ldap");
+
+    // Non-admin user is forbidden from /api/admin/*
+    admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "regular",
+            "password": "RegularPassword!23",
+            "role": "user"
+        }))
+        .send()
+        .await
+        .unwrap();
+    let user_client = new_client();
+    login(&user_client, &base, "regular", "RegularPassword!23").await;
+    assert_eq!(
+        user_client
+            .get(format!("{base}/api/admin/settings"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn test_home_isolation_user_grants_and_public_shares() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", ADMIN_PASS).await;
+
+    let bob_user: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "bob",
+            "displayName": "Bob Collaborator",
+            "password": "BobPassword!2026",
+            "role": "user"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_user["id"].as_str().unwrap();
+
+    // Admin creates /ProjectX/doc.txt
+    admin
+        .post(format!("{base}/api/files/mkdir"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "ProjectX" }))
+        .send()
+        .await
+        .unwrap();
+    let init: Value = admin
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/ProjectX",
+            "filename": "doc.txt",
+            "totalSize": 11,
+            "totalChunks": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let up_id = init["uploadId"].as_str().unwrap();
+    admin
+        .put(format!("{base}/api/uploads/{up_id}/chunk/0"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body("hello world")
+        .send()
+        .await
+        .unwrap();
+    admin
+        .post(format!("{base}/api/uploads/{up_id}/complete"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await
+        .unwrap();
+
+    // Bob's Home is isolated and empty
+    let bob = new_client();
+    login(&bob, &base, "bob", "BobPassword!2026").await;
+    let bob_home: Value = bob
+        .get(format!("{base}/api/files?path=/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_home["items"].as_array().unwrap().len(), 0);
+
+    // Grant viewer access to Bob on /ProjectX
+    let grant: Value = admin
+        .post(format!("{base}/api/grants"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/ProjectX",
+            "granteeUserId": bob_id,
+            "permission": "viewer"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grant_id = grant["id"].as_str().unwrap();
+
+    let shared_root: Value = bob
+        .get(format!("{base}/api/files?path=/@shared"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(shared_root["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        bob.get(format!(
+            "{base}/api/files/download?path=/@shared/{grant_id}/doc.txt"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap(),
+        "hello world"
+    );
+
+    // Viewer cannot write or traverse out of granted folder
+    assert_eq!(
+        bob.post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": format!("/@shared/{grant_id}"), "name": "blocked" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bob.get(format!("{base}/api/files?path=/@shared/{grant_id}/../.."))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Upgrade Bob to Editor -> mkdir succeeds
+    admin
+        .post(format!("{base}/api/grants"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/ProjectX",
+            "granteeUserId": bob_id,
+            "permission": "editor"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob.post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": format!("/@shared/{grant_id}"), "name": "BobFolder" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Password-protected public share with maxDownloads = 1
+    let share: Value = admin
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/ProjectX/doc.txt",
+            "password": "secret-link-pw",
+            "maxDownloads": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = share["token"].as_str().unwrap();
+
+    let anon = new_client();
+    let locked: Value = anon
+        .get(format!("{base}/api/public/s/{token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(locked["requiresPassword"], true);
+
+    assert_eq!(
+        anon.post(format!("{base}/api/public/s/{token}/verify"))
+            .json(&json!({ "password": "wrong" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        anon.post(format!("{base}/api/public/s/{token}/verify"))
+            .json(&json!({ "password": "secret-link-pw" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let dl1 = anon
+        .get(format!("{base}/api/public/s/{token}/download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl1.status(), StatusCode::OK);
+    assert_eq!(dl1.text().await.unwrap(), "hello world");
+
+    let dl2 = anon
+        .get(format!("{base}/api/public/s/{token}/download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl2.status(), StatusCode::GONE);
+}
