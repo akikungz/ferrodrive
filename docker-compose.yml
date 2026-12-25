@@ -9,7 +9,6 @@ services:
       - .env
     environment:
       - APP_PORT=${APP_PORT:-8080}
-      - APP_BASE_URL=${APP_BASE_URL:-http://localhost:8080}
       - TZ=${TZ:-UTC}
       - PUID=${PUID:-0}
       - PGID=${PGID:-0}
@@ -19,11 +18,11 @@ services:
     ports:
       - "${APP_PORT:-8080}:${APP_PORT:-8080}"
     volumes:
-      # App state, SQLite database & chunked upload temp area (tank/app/mydrive)
+      # App state, SQLite database (.master.key + app.db) & chunked upload temp area
       - /opt/mydrive/config:/opt/mydrive/config
       - /opt/mydrive/db:/opt/mydrive/db
       - /opt/mydrive/temp:/opt/mydrive/temp
-      # Raw user files directly on ZFS dataset (tank/data)
+      # Raw user Home directories directly on ZFS dataset (tank/data/users/<folder>)
       - /opt/mydrive/data:/data
     security_opt:
       - no-new-privileges:true

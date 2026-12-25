@@ -1,95 +1,67 @@
 # MyDrive (Rust + React)
 
-A lightweight, minimalist, self-hosted Google Drive-like file manager built with a **Rust (Axum + SQLx)** backend and an embedded **React + Vite + TypeScript + Tailwind CSS** frontend.
+A lightweight, minimalist, self-hosted Google Drive-like file manager built with a **Rust (Axum + SQLx + `ldap3` rustls)** backend and an embedded **React + Vite + TypeScript + Tailwind CSS** frontend.
 
-All uploaded files are stored as **raw, normal files and folders** directly on disk (no block storage or vendor lock-in). SQLite stores only metadata (users, sessions, chunk upload tracking, user preferences, and share links).
+All uploaded files are stored as **raw, normal files and folders** directly on disk (`/data/users/<user>/`) with no block storage or vendor lock-in. SQLite stores only metadata, runtime settings, encrypted IdP credentials, and access grants.
 
 ---
 
-## Features
+## Key Features
 
-- **Single binary & minimal footprint:** React UI is compiled and embedded into the Rust binary using `rust-embed`.
-- **Direct raw filesystem access:** Browse, create folders, rename, move, copy, and delete real files on your ZFS dataset—compatible with SMB, Syncthing, and SSH.
-- **Chunked & resumable uploads:** Splits files into 5 MB chunks (assembled in `TEMP_DIR` and moved atomically to `DATA_DIR` with automatic cross-dataset `EXDEV` handling). Works reliably behind **Cloudflare Tunnel** and reverse proxies with upload size limits.
-- **Streaming downloads & previews:**
-  - Full HTTP `206 Partial Content` (`Content-Range`) support for resumable downloads and HTML5 video/audio seeking.
-  - On-the-fly streaming `.zip` downloads for folders or multiple selected items (constant memory).
+- **Minimal `.env` & Zero-Restart Admin UI:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers, manage users & roles, set `Public Base URL`, toggle local login and public share links — all live in **Admin Settings** (persisted in SQLite with **AES-256-GCM** encrypted secrets; auto-persists `.master.key` next to `app.db` if `SESSION_SECRET` is omitted).
+- **Multi-IdP Login:** Use **multiple OIDC SSO providers** (Authentik, Keycloak, Pocket ID, etc.) **+ LDAP/AD** (LDAPS / StartTLS) **+ Local fallback admin** simultaneously on the same login screen.
+- **Linux-Style Home Isolation + User-to-User Sharing:**
+  - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot browse or escape into another user's Home.
+  - Owners can share any file or folder with **other users** inside MyDrive (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
+  - Owners can also create **public share links** (`/s/{token}`) with optional expiry, password protection, and max download count.
+- **Raw Filesystem Operations & Chunked Uploads:**
+  - Browse, create folders, rename, move, copy (including copying shared items into your own Home), delete.
+  - **5 MB chunked / resumable uploads** (works reliably behind Cloudflare Tunnel and reverse proxies; handles cross-dataset ZFS `EXDEV` moves atomically).
+  - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 media seeking, plus constant-memory streaming **`.zip`** downloads.
   - Inline preview modal for images (with zoom), video, audio, PDF, text, code, and Markdown.
-- **Public share links (`/s/{token}`):** Optional expiration date, Argon2id password protection, and max download count with revoke management.
-- **Authentication:** OpenID Connect (OIDC) Authorization Code Flow with **PKCE (`S256`)** or local bootstrap admin fallback when `OIDC_ENABLED=false`.
-- **Security hardening:**
-  - Strict path traversal & symlink escape prevention (`403 Forbidden`).
-  - CSRF validation (`Origin`/`Referer` + `X-Requested-With`) aware of `X-Forwarded-Proto` and `X-Forwarded-Host`.
-  - Per-IP rate limiting on authentication and share password endpoints.
-  - `HttpOnly`, `SameSite=Lax`, and conditional `Secure` cookies.
-
----
-
-## Directory Layout (Proxmox VE Unprivileged LXC)
-
-Mount your ZFS datasets into the LXC container:
-
-```text
-tank/app/mydrive  ->  /opt/mydrive
-  ├── config/         (optional app config/state)
-  ├── db/app.db       (SQLite database in WAL mode)
-  └── temp/           (chunked upload staging area)
-
-tank/data         ->  /opt/mydrive/data  (mapped to /data inside container)
-  └── users/<user>/   (when USER_ISOLATION_MODE=per_user)
-```
-
-Create the directories inside the LXC:
-
-```bash
-mkdir -p /opt/mydrive/{config,db,temp,data}
-```
-
-If you share `tank/data` with **SMB** or **Syncthing** inside an unprivileged LXC, keep `PUID`/`PGID` aligned with the dataset owner (e.g. `1000:1000` or `0:0` inside the LXC mapped to host `100000:100000`).
 
 ---
 
 ## Quick Start (Docker Compose)
 
-1. Copy `.env.example` to `.env` and edit values:
-
 ```bash
 cp .env.example .env
-# Generate SESSION_SECRET
-openssl rand -hex 32
+mkdir -p /opt/mydrive/{config,db,temp,data}
+docker compose up -d --build
+docker compose logs mydrive
 ```
 
-2. (Optional, for local admin mode) Generate an Argon2id password hash:
+On first startup without `ADMIN_PASSWORD_HASH`, MyDrive generates a random bootstrap password for `admin` and prints it in `docker compose logs mydrive`. Sign in, then:
+1. Open **Avatar Menu → Change Password** to set your preferred local admin password.
+2. Open **Avatar Menu → Admin Settings (IdP / Users)** to add OIDC / LDAP providers, manage users, and configure your public URL — **no restart needed**.
 
-```bash
-docker compose build
-docker compose run --rm mydrive hash-password 'YourStrongPassword'
-```
+---
 
-Paste the printed `$argon2id$...` hash into `ADMIN_PASSWORD_HASH` in `.env`.
-*(If left blank when `OIDC_ENABLED=false`, MyDrive generates a random password on first startup and prints it in `docker compose logs mydrive`.)*
+## Identity Provider (IdP) Setup in Web UI
 
-3. Start the service:
+### OpenID Connect (Authentik / Keycloak / Pocket ID)
+1. In **Admin Settings → Identity Providers → Add OIDC**, set a slug ID (e.g. `authentik`) and copy the displayed **Callback URL**:
+   ```text
+   https://drive.example.com/api/auth/oidc/<provider-id>/callback
+   ```
+2. Fill in **Issuer URL**, **Client ID**, **Client Secret** (encrypted at rest in SQLite), optional **Groups Claim** (`groups`), **Allowed Group**, and **Admin Group**.
+3. Click **Test Connection** to verify discovery & JWKS immediately, then **Save Provider**.
 
-```bash
-docker compose up -d
-docker compose logs -f mydrive
-```
-
-4. Open `http://<lxc-ip>:8080` (or your configured `APP_BASE_URL`).
+### LDAP / Active Directory (OpenLDAP / Authentik LDAP Outpost / Samba AD)
+1. In **Admin Settings → Identity Providers → Add LDAP**.
+2. Click the **OpenLDAP / Authentik** or **Active Directory** quick preset button to populate standard filters & attribute mappings.
+3. Configure **Server URL** (`ldaps://ldap.example.com:636` or `ldap://...:389` with StartTLS), **Service Bind DN / Password** (or Direct Bind DN Template), **User Base DN**, and optional **Allowed Group** / **Admin Group** (matches full DN or `CN=...`).
+4. Click **Test Connection** and **Save Provider**.
 
 ---
 
 ## Reverse Proxy Configuration
 
 ### Nginx
-
 ```nginx
 server {
     listen 443 ssl http2;
     server_name drive.example.com;
-
-    # Chunked uploads use 5 MB chunks, so 20M is plenty
     client_max_body_size 20M;
 
     location / {
@@ -105,82 +77,20 @@ server {
 }
 ```
 
-### Caddy
-
-```caddyfile
-drive.example.com {
-    reverse_proxy 127.0.0.1:8080
-}
-```
-
 ### Cloudflare Tunnel
-
-Point your tunnel hostname (e.g. `drive.example.com`) to `http://127.0.0.1:8080`. Cloudflare automatically sends `X-Forwarded-Proto: https` and `CF-Connecting-IP`. Because uploads are chunked at **5 MB**, large files bypass Cloudflare's 100 MB request limit automatically.
-
----
-
-## OIDC Provider Examples
-
-Set `OIDC_ENABLED=true` and configure your provider with redirect URI:
-
-```text
-https://drive.example.com/api/auth/callback
-```
-
-### Authentik
-- Create an **OAuth2/OIDC Provider** (`Confidential`, Authorization Code Flow, scopes: `openid`, `profile`, `email`).
-- `.env`:
-  ```env
-  OIDC_ENABLED=true
-  OIDC_ISSUER_URL=https://auth.example.com/application/o/mydrive/
-  OIDC_CLIENT_ID=<client-id>
-  OIDC_CLIENT_SECRET=<client-secret>
-  OIDC_REDIRECT_URL=https://drive.example.com/api/auth/callback
-  OIDC_SCOPES=openid profile email
-  ```
-
-### Keycloak
-- Create a client with **Client authentication** enabled and **Standard flow** enabled.
-- `.env`:
-  ```env
-  OIDC_ENABLED=true
-  OIDC_ISSUER_URL=https://keycloak.example.com/realms/<realm>
-  OIDC_CLIENT_ID=mydrive
-  OIDC_CLIENT_SECRET=<client-secret>
-  OIDC_REDIRECT_URL=https://drive.example.com/api/auth/callback
-  OIDC_SCOPES=openid profile email
-  ```
-
-### Pocket ID
-- Create an OIDC Client with callback URL `https://drive.example.com/api/auth/callback`.
-- `.env`:
-  ```env
-  OIDC_ENABLED=true
-  OIDC_ISSUER_URL=https://id.example.com
-  OIDC_CLIENT_ID=<client-id>
-  OIDC_CLIENT_SECRET=<client-secret>
-  OIDC_REDIRECT_URL=https://drive.example.com/api/auth/callback
-  OIDC_SCOPES=openid profile email
-  ```
+Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically, and MyDrive honors `X-Forwarded-Proto`, `X-Forwarded-Host`, and `CF-Connecting-IP`.
 
 ---
 
 ## Local Development
 
 ```bash
-# Build frontend (required before compiling Rust because assets are embedded)
-cd frontend
-npm install
-npm run build
+# Build embedded frontend first
+cd frontend && npm install && npm run build
 
-# Run backend unit tests
-cd ../backend
-cargo test
+# Run Rust unit tests (13 tests: path guard, symlink escape, crypto, LDAP escaping, ZIP, auth)
+cd ../backend && cargo test
 
-# Run server locally
-DATA_DIR=/tmp/mydrive/data \
-DB_PATH=/tmp/mydrive/db/app.db \
-TEMP_DIR=/tmp/mydrive/temp \
-APP_PORT=8080 \
-cargo run
+# Start locally with minimal env
+DATA_DIR=/tmp/mydrive/data DB_PATH=/tmp/mydrive/db/app.db TEMP_DIR=/tmp/mydrive/temp cargo run
 ```
