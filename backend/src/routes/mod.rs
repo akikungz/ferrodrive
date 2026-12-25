@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod auth;
 pub mod files;
 pub mod shares;
@@ -26,7 +27,13 @@ pub fn build_router(state: AppState) -> Router {
     let rate_limited = Router::new()
         .route("/api/auth/login", get(auth::oidc_login))
         .route("/api/auth/callback", get(auth::oidc_callback))
+        .route("/api/auth/oidc/{provider_id}/login", get(auth::oidc_login_by_id))
+        .route(
+            "/api/auth/oidc/{provider_id}/callback",
+            get(auth::oidc_callback_by_id),
+        )
         .route("/api/auth/local/login", post(auth::local_login))
+        .route("/api/auth/password/login", post(auth::password_login))
         .route("/api/public/s/{token}/verify", post(shares::verify_public_share))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -42,12 +49,35 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/uploads/{upload_id}/complete", post(uploads::complete_upload))
         .route("/api/uploads/{upload_id}", delete(uploads::cancel_upload));
 
+    let admin_routes = Router::new()
+        .route(
+            "/api/admin/settings",
+            get(admin::get_settings).put(admin::update_settings),
+        )
+        .route("/api/admin/idp", get(admin::list_idps).post(admin::create_idp))
+        .route(
+            "/api/admin/idp/{id}",
+            put(admin::update_idp).delete(admin::delete_idp),
+        )
+        .route("/api/admin/idp/test", post(admin::test_idp))
+        .route(
+            "/api/admin/users",
+            get(admin::list_users).post(admin::create_local_user),
+        )
+        .route(
+            "/api/admin/users/{id}",
+            put(admin::update_user).delete(admin::delete_user),
+        );
+
     let api = Router::new()
         .route("/api/health", get(health))
+        .route("/api/auth/providers", get(auth::list_providers))
         .merge(rate_limited)
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/me", get(auth::me))
         .route("/api/auth/preferences", put(auth::update_preferences))
+        .route("/api/auth/local/password", post(auth::change_local_password))
+        .merge(admin_routes)
         .route("/api/files", get(files::list_files).delete(files::delete_files))
         .route("/api/files/folders", get(files::list_folders))
         .route("/api/files/mkdir", post(files::mkdir))
@@ -90,7 +120,6 @@ async fn health() -> impl IntoResponse {
 async fn static_handler(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
 
-    // Return JSON 404 for unknown API paths
     if raw_path.starts_with("api/") || raw_path == "api" {
         return (
             StatusCode::NOT_FOUND,
@@ -119,7 +148,6 @@ async fn static_handler(uri: Uri) -> Response {
         }
     }
 
-    // SPA fallback for `/` and `/s/{token}` etc.
     match Assets::get("index.html") {
         Some(index) => (
             StatusCode::OK,

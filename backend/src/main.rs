@@ -16,12 +16,12 @@ use rand::Rng;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
-use crate::auth::oidc::OidcClient;
+use crate::auth::oidc::{OidcCache, OidcProviderConfig};
 use crate::auth::{hash_password, user_root_dir};
 use crate::config::{Config, RuntimeSettings};
 use crate::db::sqlite::SqliteRepository;
-use crate::db::{MetadataRepository, User};
-use crate::security::crypto::load_or_init_master_key;
+use crate::db::{IdentityProviderRecord, MetadataRepository, User};
+use crate::security::crypto::{encrypt_secret, load_or_init_master_key};
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
 use crate::security::rate_limit::RateLimiter;
 use crate::state::AppState;
@@ -107,7 +107,45 @@ async fn main() {
         .build()
         .expect("Failed to initialize HTTP client");
 
-    let oidc = OidcClient::from_config(&config).map(Arc::new);
+    // Optional one-time seed: if legacy OIDC env vars are set and DB has no IdPs yet
+    if config.oidc_enabled && !config.oidc_issuer_url.is_empty() && !config.oidc_client_id.is_empty() {
+        if db.list_identity_providers(false).await.unwrap_or_default().is_empty() {
+            let oidc_cfg = OidcProviderConfig {
+                issuer_url: config.oidc_issuer_url.clone(),
+                client_id: config.oidc_client_id.clone(),
+                scopes: config.oidc_scopes.clone(),
+                redirect_url: if config.oidc_redirect_url.is_empty() {
+                    None
+                } else {
+                    Some(config.oidc_redirect_url.clone())
+                },
+                username_claim: "preferred_username".to_string(),
+                groups_claim: "groups".to_string(),
+                allowed_group: None,
+                admin_group: None,
+            };
+            let secret_enc = if config.oidc_client_secret.is_empty() {
+                None
+            } else {
+                encrypt_secret(&master_key, &config.oidc_client_secret).ok()
+            };
+            let now = Utc::now().to_rfc3339();
+            let _ = db
+                .upsert_identity_provider(&IdentityProviderRecord {
+                    id: "default-oidc".to_string(),
+                    name: "SSO (OIDC)".to_string(),
+                    kind: "oidc".to_string(),
+                    enabled: true,
+                    priority: 0,
+                    config_json: serde_json::to_string(&oidc_cfg).unwrap_or_else(|_| "{}".to_string()),
+                    secret_enc,
+                    created_at: now.clone(),
+                    updated_at: now,
+                })
+                .await;
+            tracing::info!("Seeded OIDC provider from environment variables into SQLite");
+        }
+    }
 
     let rate_limiter = RateLimiter::new(
         config.rate_limit_max_requests,
@@ -119,8 +157,8 @@ async fn main() {
         master_key,
         runtime_settings,
         http_client,
+        oidc_cache: OidcCache::new(),
         db: db.clone(),
-        oidc,
         rate_limiter: rate_limiter.clone(),
     };
 

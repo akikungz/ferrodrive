@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::http::{header, HeaderMap};
 use tokio::sync::RwLock;
 
-use crate::auth::oidc::OidcClient;
+use crate::auth::oidc::OidcCache;
 use crate::config::{Config, RuntimeSettings};
 use crate::db::MetadataRepository;
 use crate::security::csrf::is_https_request;
@@ -15,8 +15,8 @@ pub struct AppState {
     pub master_key: [u8; 32],
     pub runtime_settings: Arc<RwLock<RuntimeSettings>>,
     pub http_client: reqwest::Client,
+    pub oidc_cache: OidcCache,
     pub db: Arc<dyn MetadataRepository>,
-    pub oidc: Option<Arc<OidcClient>>,
     pub rate_limiter: RateLimiter,
 }
 
