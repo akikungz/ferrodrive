@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -5,7 +6,10 @@ use async_trait::async_trait;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 
-use super::{MetadataRepository, OidcState, Session, Share, UploadSession, User};
+use super::{
+    FileGrant, FileGrantWithUsers, IdentityProviderRecord, MetadataRepository, OidcState, Session,
+    Share, UploadSession, User,
+};
 use crate::error::AppResult;
 
 pub struct SqliteRepository {
@@ -37,6 +41,16 @@ impl SqliteRepository {
         Ok(repo)
     }
 
+    async fn table_columns(&self, table: &str) -> AppResult<HashSet<String>> {
+        let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("name"))
+            .collect())
+    }
+
     async fn migrate(&self) -> AppResult<()> {
         let statements = [
             "PRAGMA foreign_keys = ON;",
@@ -49,6 +63,10 @@ impl SqliteRepository {
                 auth_provider TEXT NOT NULL,
                 password_hash TEXT,
                 root_folder TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'user',
+                disabled INTEGER NOT NULL DEFAULT 0,
+                groups_json TEXT NOT NULL DEFAULT '[]',
+                idp_id TEXT,
                 preferences_json TEXT NOT NULL DEFAULT '{\"theme\":\"system\",\"viewMode\":\"list\"}',
                 created_at TEXT NOT NULL
             );",
@@ -61,6 +79,7 @@ impl SqliteRepository {
             "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);",
             "CREATE TABLE IF NOT EXISTS oidc_states (
                 state TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL DEFAULT 'default',
                 code_verifier TEXT NOT NULL,
                 nonce TEXT NOT NULL,
                 expires_at TEXT NOT NULL
@@ -92,11 +111,83 @@ impl SqliteRepository {
             );",
             "CREATE INDEX IF NOT EXISTS idx_shares_owner ON shares(owner_id);",
             "CREATE INDEX IF NOT EXISTS idx_shares_token ON shares(token);",
+            "CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+            "CREATE TABLE IF NOT EXISTS identity_providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                priority INTEGER NOT NULL DEFAULT 0,
+                config_json TEXT NOT NULL,
+                secret_enc TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+            "CREATE TABLE IF NOT EXISTS file_grants (
+                id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                grantee_user_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                permission TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(owner_id, grantee_user_id, file_path),
+                FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (grantee_user_id) REFERENCES users(id) ON DELETE CASCADE
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_file_grants_owner ON file_grants(owner_id);",
+            "CREATE INDEX IF NOT EXISTS idx_file_grants_grantee ON file_grants(grantee_user_id);",
         ];
 
         for stmt in statements {
             sqlx::query(stmt).execute(&self.pool).await?;
         }
+
+        // Non-destructive column migrations for existing databases
+        let user_cols = self.table_columns("users").await?;
+        if !user_cols.contains("role") {
+            sqlx::query("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !user_cols.contains("disabled") {
+            sqlx::query("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !user_cols.contains("groups_json") {
+            sqlx::query("ALTER TABLE users ADD COLUMN groups_json TEXT NOT NULL DEFAULT '[]'")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !user_cols.contains("idp_id") {
+            sqlx::query("ALTER TABLE users ADD COLUMN idp_id TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+
+        // Ensure existing bootstrap local admin keeps admin privileges after migration
+        sqlx::query(
+            "UPDATE users SET role = 'admin'
+             WHERE auth_provider = 'local'
+               AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let oidc_cols = self.table_columns("oidc_states").await?;
+        if !oidc_cols.contains("provider_id") {
+            sqlx::query(
+                "ALTER TABLE oidc_states ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'default'",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+
         Ok(())
     }
 
@@ -110,6 +201,10 @@ impl SqliteRepository {
             auth_provider: row.get("auth_provider"),
             password_hash: row.get("password_hash"),
             root_folder: row.get("root_folder"),
+            role: row.get("role"),
+            disabled: row.get::<i64, _>("disabled") != 0,
+            groups_json: row.get("groups_json"),
+            idp_id: row.get("idp_id"),
             preferences_json: row.get("preferences_json"),
             created_at: row.get("created_at"),
         }
@@ -127,6 +222,51 @@ impl SqliteRepository {
             max_downloads: row.get("max_downloads"),
             download_count: row.get("download_count"),
             created_at: row.get("created_at"),
+        }
+    }
+
+    fn row_to_idp(row: sqlx::sqlite::SqliteRow) -> IdentityProviderRecord {
+        IdentityProviderRecord {
+            id: row.get("id"),
+            name: row.get("name"),
+            kind: row.get("kind"),
+            enabled: row.get::<i64, _>("enabled") != 0,
+            priority: row.get("priority"),
+            config_json: row.get("config_json"),
+            secret_enc: row.get("secret_enc"),
+            created_at: row.get("created_at"),
+            updated_at: row.get("updated_at"),
+        }
+    }
+
+    fn row_to_grant(row: sqlx::sqlite::SqliteRow) -> FileGrant {
+        FileGrant {
+            id: row.get("id"),
+            owner_id: row.get("owner_id"),
+            grantee_user_id: row.get("grantee_user_id"),
+            file_path: row.get("file_path"),
+            is_dir: row.get::<i64, _>("is_dir") != 0,
+            permission: row.get("permission"),
+            created_at: row.get("created_at"),
+        }
+    }
+
+    fn row_to_grant_with_users(row: sqlx::sqlite::SqliteRow) -> FileGrantWithUsers {
+        FileGrantWithUsers {
+            grant: FileGrant {
+                id: row.get("id"),
+                owner_id: row.get("owner_id"),
+                grantee_user_id: row.get("grantee_user_id"),
+                file_path: row.get("file_path"),
+                is_dir: row.get::<i64, _>("is_dir") != 0,
+                permission: row.get("permission"),
+                created_at: row.get("created_at"),
+            },
+            owner_username: row.get("owner_username"),
+            owner_display_name: row.get("owner_display_name"),
+            grantee_username: row.get("grantee_username"),
+            grantee_display_name: row.get("grantee_display_name"),
+            grantee_email: row.get("grantee_email"),
         }
     }
 }
@@ -149,17 +289,55 @@ impl MetadataRepository for SqliteRepository {
         Ok(row.map(Self::row_to_user))
     }
 
+    async fn find_user_by_root_folder(&self, folder: &str) -> AppResult<Option<User>> {
+        let row = sqlx::query("SELECT * FROM users WHERE root_folder = ? LIMIT 1")
+            .bind(folder)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Self::row_to_user))
+    }
+
+    async fn list_users(&self) -> AppResult<Vec<User>> {
+        let rows = sqlx::query("SELECT * FROM users ORDER BY created_at ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Self::row_to_user).collect())
+    }
+
+    async fn search_users(&self, query: &str, exclude_user_id: &str) -> AppResult<Vec<User>> {
+        let pattern = format!("%{}%", query.trim().to_lowercase());
+        let rows = sqlx::query(
+            "SELECT * FROM users
+             WHERE id != ?
+               AND disabled = 0
+               AND (lower(username) LIKE ? OR lower(display_name) LIKE ? OR lower(COALESCE(email, '')) LIKE ?)
+             ORDER BY display_name ASC, username ASC
+             LIMIT 25",
+        )
+        .bind(exclude_user_id)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Self::row_to_user).collect())
+    }
+
     async fn upsert_user(&self, user: &User) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO users (id, subject, username, email, display_name, auth_provider, password_hash, root_folder, preferences_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO users (id, subject, username, email, display_name, auth_provider, password_hash, root_folder, role, disabled, groups_json, idp_id, preferences_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(subject) DO UPDATE SET
                username = excluded.username,
                email = excluded.email,
                display_name = excluded.display_name,
                auth_provider = excluded.auth_provider,
                password_hash = COALESCE(excluded.password_hash, users.password_hash),
-               root_folder = excluded.root_folder",
+               root_folder = excluded.root_folder,
+               role = excluded.role,
+               disabled = excluded.disabled,
+               groups_json = excluded.groups_json,
+               idp_id = excluded.idp_id",
         )
         .bind(&user.id)
         .bind(&user.subject)
@@ -169,6 +347,10 @@ impl MetadataRepository for SqliteRepository {
         .bind(&user.auth_provider)
         .bind(&user.password_hash)
         .bind(&user.root_folder)
+        .bind(&user.role)
+        .bind(if user.disabled { 1i64 } else { 0i64 })
+        .bind(&user.groups_json)
+        .bind(&user.idp_id)
         .bind(&user.preferences_json)
         .bind(&user.created_at)
         .execute(&self.pool)
@@ -183,6 +365,123 @@ impl MetadataRepository for SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn update_user_admin_fields(
+        &self,
+        user_id: &str,
+        role: &str,
+        disabled: bool,
+    ) -> AppResult<bool> {
+        let res = sqlx::query("UPDATE users SET role = ?, disabled = ? WHERE id = ?")
+            .bind(role)
+            .bind(if disabled { 1i64 } else { 0i64 })
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn update_user_password(&self, user_id: &str, password_hash: &str) -> AppResult<bool> {
+        let res = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(password_hash)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete_user(&self, user_id: &str) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn get_all_settings(&self) -> AppResult<HashMap<String, String>> {
+        let rows = sqlx::query("SELECT key, value FROM app_settings")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut map = HashMap::new();
+        for r in rows {
+            map.insert(r.get("key"), r.get("value"));
+        }
+        Ok(map)
+    }
+
+    async fn set_setting(&self, key: &str, value: &str, updated_at: &str) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(key)
+        .bind(value)
+        .bind(updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_identity_providers(
+        &self,
+        enabled_only: bool,
+    ) -> AppResult<Vec<IdentityProviderRecord>> {
+        let rows = if enabled_only {
+            sqlx::query(
+                "SELECT * FROM identity_providers WHERE enabled = 1 ORDER BY priority ASC, name ASC",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query("SELECT * FROM identity_providers ORDER BY priority ASC, name ASC")
+                .fetch_all(&self.pool)
+                .await?
+        };
+        Ok(rows.into_iter().map(Self::row_to_idp).collect())
+    }
+
+    async fn get_identity_provider(&self, id: &str) -> AppResult<Option<IdentityProviderRecord>> {
+        let row = sqlx::query("SELECT * FROM identity_providers WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Self::row_to_idp))
+    }
+
+    async fn upsert_identity_provider(&self, rec: &IdentityProviderRecord) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO identity_providers (id, name, kind, enabled, priority, config_json, secret_enc, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               kind = excluded.kind,
+               enabled = excluded.enabled,
+               priority = excluded.priority,
+               config_json = excluded.config_json,
+               secret_enc = excluded.secret_enc,
+               updated_at = excluded.updated_at",
+        )
+        .bind(&rec.id)
+        .bind(&rec.name)
+        .bind(&rec.kind)
+        .bind(if rec.enabled { 1i64 } else { 0i64 })
+        .bind(rec.priority)
+        .bind(&rec.config_json)
+        .bind(&rec.secret_enc)
+        .bind(&rec.created_at)
+        .bind(&rec.updated_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_identity_provider(&self, id: &str) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM identity_providers WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     async fn create_session(&self, session: &Session) -> AppResult<()> {
@@ -225,9 +524,10 @@ impl MetadataRepository for SqliteRepository {
 
     async fn create_oidc_state(&self, oidc_state: &OidcState) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO oidc_states (state, code_verifier, nonce, expires_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO oidc_states (state, provider_id, code_verifier, nonce, expires_at) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(&oidc_state.state)
+        .bind(&oidc_state.provider_id)
         .bind(&oidc_state.code_verifier)
         .bind(&oidc_state.nonce)
         .bind(&oidc_state.expires_at)
@@ -238,7 +538,7 @@ impl MetadataRepository for SqliteRepository {
 
     async fn consume_oidc_state(&self, state: &str) -> AppResult<Option<OidcState>> {
         let row = sqlx::query(
-            "SELECT state, code_verifier, nonce, expires_at FROM oidc_states WHERE state = ?",
+            "SELECT state, provider_id, code_verifier, nonce, expires_at FROM oidc_states WHERE state = ?",
         )
         .bind(state)
         .fetch_optional(&self.pool)
@@ -250,6 +550,7 @@ impl MetadataRepository for SqliteRepository {
                 .await?;
             Ok(Some(OidcState {
                 state: r.get("state"),
+                provider_id: r.get("provider_id"),
                 code_verifier: r.get("code_verifier"),
                 nonce: r.get("nonce"),
                 expires_at: r.get("expires_at"),
@@ -447,6 +748,156 @@ impl MetadataRepository for SqliteRepository {
             if share.file_path == target_path || share.file_path.starts_with(&prefix) {
                 sqlx::query("DELETE FROM shares WHERE id = ?")
                     .bind(&share.id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn upsert_file_grant(&self, grant: &FileGrant) -> AppResult<FileGrant> {
+        sqlx::query(
+            "INSERT INTO file_grants (id, owner_id, grantee_user_id, file_path, is_dir, permission, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(owner_id, grantee_user_id, file_path) DO UPDATE SET
+               is_dir = excluded.is_dir,
+               permission = excluded.permission",
+        )
+        .bind(&grant.id)
+        .bind(&grant.owner_id)
+        .bind(&grant.grantee_user_id)
+        .bind(&grant.file_path)
+        .bind(if grant.is_dir { 1i64 } else { 0i64 })
+        .bind(&grant.permission)
+        .bind(&grant.created_at)
+        .execute(&self.pool)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT * FROM file_grants WHERE owner_id = ? AND grantee_user_id = ? AND file_path = ?",
+        )
+        .bind(&grant.owner_id)
+        .bind(&grant.grantee_user_id)
+        .bind(&grant.file_path)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(Self::row_to_grant(row))
+    }
+
+    async fn get_file_grant(&self, id: &str) -> AppResult<Option<FileGrant>> {
+        let row = sqlx::query("SELECT * FROM file_grants WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Self::row_to_grant))
+    }
+
+    async fn list_grants_by_owner(
+        &self,
+        owner_id: &str,
+        file_path_filter: Option<&str>,
+    ) -> AppResult<Vec<FileGrantWithUsers>> {
+        let rows = match file_path_filter {
+            Some(path) => {
+                sqlx::query(
+                    "SELECT g.*,
+                            o.username AS owner_username, o.display_name AS owner_display_name,
+                            u.username AS grantee_username, u.display_name AS grantee_display_name, u.email AS grantee_email
+                     FROM file_grants g
+                     JOIN users o ON o.id = g.owner_id
+                     JOIN users u ON u.id = g.grantee_user_id
+                     WHERE g.owner_id = ? AND g.file_path = ?
+                     ORDER BY g.created_at DESC",
+                )
+                .bind(owner_id)
+                .bind(path)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query(
+                    "SELECT g.*,
+                            o.username AS owner_username, o.display_name AS owner_display_name,
+                            u.username AS grantee_username, u.display_name AS grantee_display_name, u.email AS grantee_email
+                     FROM file_grants g
+                     JOIN users o ON o.id = g.owner_id
+                     JOIN users u ON u.id = g.grantee_user_id
+                     WHERE g.owner_id = ?
+                     ORDER BY g.created_at DESC",
+                )
+                .bind(owner_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows.into_iter().map(Self::row_to_grant_with_users).collect())
+    }
+
+    async fn list_grants_for_grantee(
+        &self,
+        grantee_user_id: &str,
+    ) -> AppResult<Vec<FileGrantWithUsers>> {
+        let rows = sqlx::query(
+            "SELECT g.*,
+                    o.username AS owner_username, o.display_name AS owner_display_name,
+                    u.username AS grantee_username, u.display_name AS grantee_display_name, u.email AS grantee_email
+             FROM file_grants g
+             JOIN users o ON o.id = g.owner_id
+             JOIN users u ON u.id = g.grantee_user_id
+             WHERE g.grantee_user_id = ? AND o.disabled = 0
+             ORDER BY g.created_at DESC",
+        )
+        .bind(grantee_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Self::row_to_grant_with_users).collect())
+    }
+
+    async fn delete_file_grant(&self, id: &str) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM file_grants WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn update_grants_path_prefix(
+        &self,
+        owner_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> AppResult<()> {
+        let grants = self.list_grants_by_owner(owner_id, None).await?;
+        let old_prefix = format!("{}/", old_path.trim_end_matches('/'));
+        for item in grants {
+            let g = item.grant;
+            let updated = if g.file_path == old_path {
+                Some(new_path.to_string())
+            } else if g.file_path.starts_with(&old_prefix) {
+                let suffix = &g.file_path[old_path.trim_end_matches('/').len()..];
+                Some(format!("{}{suffix}", new_path.trim_end_matches('/')))
+            } else {
+                None
+            };
+            if let Some(new_fp) = updated {
+                sqlx::query("UPDATE file_grants SET file_path = ? WHERE id = ?")
+                    .bind(new_fp)
+                    .bind(&g.id)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn delete_grants_under_path(&self, owner_id: &str, target_path: &str) -> AppResult<()> {
+        let grants = self.list_grants_by_owner(owner_id, None).await?;
+        let prefix = format!("{}/", target_path.trim_end_matches('/'));
+        for item in grants {
+            let g = item.grant;
+            if g.file_path == target_path || g.file_path.starts_with(&prefix) {
+                sqlx::query("DELETE FROM file_grants WHERE id = ?")
+                    .bind(&g.id)
                     .execute(&self.pool)
                     .await?;
             }

@@ -153,6 +153,7 @@ pub async fn oidc_login(State(state): State<AppState>) -> AppResult<Response> {
         .db
         .create_oidc_state(&OidcState {
             state: oauth_state.clone(),
+            provider_id: "default".to_string(),
             code_verifier,
             nonce: nonce.clone(),
             expires_at,
@@ -234,6 +235,19 @@ pub async fn oidc_callback(
             .as_ref()
             .map(|u| u.root_folder.clone())
             .unwrap_or(root_folder),
+        role: existing
+            .as_ref()
+            .map(|u| u.role.clone())
+            .unwrap_or_else(|| "user".to_string()),
+        disabled: existing.as_ref().map(|u| u.disabled).unwrap_or(false),
+        groups_json: existing
+            .as_ref()
+            .map(|u| u.groups_json.clone())
+            .unwrap_or_else(|| "[]".to_string()),
+        idp_id: existing
+            .as_ref()
+            .and_then(|u| u.idp_id.clone())
+            .or_else(|| Some("default".to_string())),
         preferences_json: existing
             .as_ref()
             .map(|u| u.preferences_json.clone())

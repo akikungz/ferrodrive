@@ -18,9 +18,10 @@ use uuid::Uuid;
 
 use crate::auth::oidc::OidcClient;
 use crate::auth::{hash_password, user_root_dir};
-use crate::config::Config;
+use crate::config::{Config, RuntimeSettings};
 use crate::db::sqlite::SqliteRepository;
 use crate::db::{MetadataRepository, User};
+use crate::security::crypto::load_or_init_master_key;
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
 use crate::security::rate_limit::RateLimiter;
 use crate::state::AppState;
@@ -55,32 +56,58 @@ async fn main() {
         )
         .init();
 
-    let config = Arc::new(Config::from_env());
+    let mut raw_config = Config::from_env();
 
     // Ensure runtime directories exist
-    for dir in [&config.data_dir, &config.temp_dir] {
+    for dir in [&raw_config.data_dir, &raw_config.temp_dir] {
         if let Err(e) = std::fs::create_dir_all(dir) {
             tracing::error!(dir = ?dir, error = %e, "Failed to create required directory");
             std::process::exit(1);
         }
     }
 
+    let master_key = load_or_init_master_key(raw_config.env_session_secret.as_deref(), &raw_config.db_path)
+        .expect("Failed to initialize master key");
+    raw_config.session_secret = master_key.to_vec();
+    let config = Arc::new(raw_config);
+
     let db_repo = SqliteRepository::connect(&config.db_path)
         .await
         .expect("Failed to initialize SQLite database");
     let db: Arc<dyn MetadataRepository> = Arc::new(db_repo);
 
-    // Bootstrap local fallback admin when OIDC is disabled
-    if !config.oidc_enabled {
-        bootstrap_local_admin(&config, &db)
-            .await
-            .expect("Failed to bootstrap local admin account");
-    }
+    // Bootstrap local fallback admin if no admin exists yet
+    bootstrap_local_admin(&config, &db)
+        .await
+        .expect("Failed to bootstrap local admin account");
+
+    let stored_settings = db.get_all_settings().await.unwrap_or_default();
+    let runtime_settings = Arc::new(tokio::sync::RwLock::new(RuntimeSettings {
+        app_name: stored_settings
+            .get("app_name")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "MyDrive".to_string()),
+        app_base_url: stored_settings
+            .get("app_base_url")
+            .cloned()
+            .unwrap_or_else(|| config.app_base_url.clone()),
+        local_auth_enabled: stored_settings
+            .get("local_auth_enabled")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true),
+        allow_public_shares: stored_settings
+            .get("allow_public_shares")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true),
+    }));
+
+    let http_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .expect("Failed to initialize HTTP client");
 
     let oidc = OidcClient::from_config(&config).map(Arc::new);
-    if config.oidc_enabled && oidc.is_none() {
-        tracing::error!("OIDC_ENABLED=true but configuration is incomplete");
-    }
 
     let rate_limiter = RateLimiter::new(
         config.rate_limit_max_requests,
@@ -89,6 +116,9 @@ async fn main() {
 
     let state = AppState {
         config: config.clone(),
+        master_key,
+        runtime_settings,
+        http_client,
         db: db.clone(),
         oidc,
         rate_limiter: rate_limiter.clone(),
@@ -184,6 +214,13 @@ async fn bootstrap_local_admin(
             .as_ref()
             .map(|u| u.root_folder.clone())
             .unwrap_or_else(|| sanitize_dir_segment(username)),
+        role: "admin".to_string(),
+        disabled: false,
+        groups_json: existing
+            .as_ref()
+            .map(|u| u.groups_json.clone())
+            .unwrap_or_else(|| "[]".to_string()),
+        idp_id: Some("local".to_string()),
         preferences_json: existing
             .as_ref()
             .map(|u| u.preferences_json.clone())

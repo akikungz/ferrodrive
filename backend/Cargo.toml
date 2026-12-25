@@ -18,6 +18,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 jsonwebtoken = "9.3"
 argon2 = "0.5"
 bcrypt = "0.17"
+aes-gcm = "0.10"
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 rand = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
