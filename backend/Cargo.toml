@@ -1,7 +1,9 @@
 [package]
 name = "ferrodrive"
-version = "1.0.0"
+version = "0.1.0-alpha.1"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/akikungz/ferrodrive"
 description = "Ferrodrive — Lightweight self-hosted Google Drive-like file manager in Rust"
 
 [dependencies]
