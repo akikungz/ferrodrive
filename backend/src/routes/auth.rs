@@ -1,4 +1,4 @@
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
@@ -7,32 +7,49 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::auth::oidc::OidcClient;
+use crate::auth::ldap::{authenticate_ldap, LdapProviderConfig};
+use crate::auth::oidc::{
+    build_authorization_url, effective_redirect_url, exchange_and_verify, generate_pkce_and_state,
+    OidcExchangeParams, OidcProviderConfig,
+};
 use crate::auth::{
-    build_cookie, extract_cookie, get_authenticated_user, user_root_dir, verify_password,
+    build_cookie, extract_cookie, get_authenticated_user, hash_password,
+    provision_authenticated_user, user_root_dir, verify_password, ExternalIdentity,
     SESSION_COOKIE_NAME,
 };
 use crate::db::{OidcState, Session, User};
 use crate::error::{AppError, AppResult};
-use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
+use crate::security::crypto::decrypt_secret;
+use crate::security::path::ensure_root_canon;
 use crate::state::AppState;
 
-fn mode_json(state: &AppState) -> serde_json::Value {
-    let oidc_enabled = state.oidc.is_some();
+async fn mode_json(state: &AppState) -> serde_json::Value {
+    let settings = state.runtime_settings.read().await;
+    let oidc_count = state
+        .db
+        .list_identity_providers(true)
+        .await
+        .map(|list| list.iter().filter(|p| p.kind == "oidc").count())
+        .unwrap_or(0);
     json!({
-        "oidcEnabled": oidc_enabled,
-        "localEnabled": !oidc_enabled,
+        "appName": settings.app_name,
+        "oidcEnabled": oidc_count > 0,
+        "localEnabled": settings.local_auth_enabled,
+        "allowPublicShares": settings.allow_public_shares,
         "userIsolationMode": state.config.user_isolation_mode.as_str(),
     })
 }
 
-fn user_json(user: &User) -> serde_json::Value {
+pub fn user_json(user: &User) -> serde_json::Value {
     json!({
         "id": user.id,
         "username": user.username,
         "email": user.email,
         "displayName": user.display_name,
         "authProvider": user.auth_provider,
+        "role": user.role,
+        "rootFolder": user.root_folder,
+        "groups": user.groups(),
         "preferences": user.preferences(),
     })
 }
@@ -70,14 +87,56 @@ async fn create_session_response(
     Ok(resp)
 }
 
+/// Dynamic discovery endpoint for LoginView — always reads live SQLite config (zero restart).
+pub async fn list_providers(State(state): State<AppState>) -> AppResult<impl IntoResponse> {
+    let settings = state.runtime_settings.read().await.clone();
+    let providers = state.db.list_identity_providers(true).await?;
+
+    let mut sso_providers = Vec::new();
+    let mut password_providers = Vec::new();
+
+    for p in providers {
+        if p.kind == "oidc" {
+            sso_providers.push(json!({
+                "id": p.id,
+                "kind": "oidc",
+                "label": p.name,
+            }));
+        } else if p.kind == "ldap" {
+            password_providers.push(json!({
+                "id": p.id,
+                "kind": "ldap",
+                "label": p.name,
+            }));
+        }
+    }
+
+    if settings.local_auth_enabled {
+        password_providers.push(json!({
+            "id": "local",
+            "kind": "local",
+            "label": "Local Account",
+        }));
+    }
+
+    Ok(Json(json!({
+        "appName": settings.app_name,
+        "passwordProviders": password_providers,
+        "ssoProviders": sso_providers,
+        "allowPublicShares": settings.allow_public_shares,
+        "userIsolationMode": state.config.user_isolation_mode.as_str(),
+    })))
+}
+
 pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let mode = mode_json(&state).await;
     match get_authenticated_user(&state, &headers).await {
         Ok(user) => (
             StatusCode::OK,
             Json(json!({
                 "authenticated": true,
                 "user": user_json(&user),
-                "mode": mode_json(&state),
+                "mode": mode,
             })),
         )
             .into_response(),
@@ -85,11 +144,115 @@ pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "authenticated": false,
-                "mode": mode_json(&state),
+                "mode": mode,
             })),
         )
             .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordLoginPayload {
+    pub provider_id: Option<String>,
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn password_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<PasswordLoginPayload>,
+) -> AppResult<Response> {
+    let provider_id = payload
+        .provider_id
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local");
+
+    if provider_id == "local" {
+        let local_enabled = state.runtime_settings.read().await.local_auth_enabled;
+        if !local_enabled {
+            return Err(AppError::forbidden("Local password login is disabled"));
+        }
+
+        let subject = format!("local:{}", payload.username.trim());
+        let user = state
+            .db
+            .find_user_by_subject(&subject)
+            .await?
+            .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
+
+        if user.disabled {
+            return Err(AppError::forbidden("This account has been disabled"));
+        }
+
+        let stored_hash = user
+            .password_hash
+            .as_deref()
+            .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
+
+        if !verify_password(&payload.password, stored_hash) {
+            return Err(AppError::unauthorized("Invalid username or password"));
+        }
+
+        let root = user_root_dir(&state.config, &user);
+        ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+
+        let mode = mode_json(&state).await;
+        return create_session_response(
+            &state,
+            &headers,
+            &user,
+            json!({
+                "authenticated": true,
+                "user": user_json(&user),
+                "mode": mode,
+            }),
+        )
+        .await;
+    }
+
+    // LDAP / Active Directory login
+    let rec = state
+        .db
+        .get_identity_provider(provider_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Authentication provider not found"))?;
+    if !rec.enabled || rec.kind != "ldap" {
+        return Err(AppError::forbidden("LDAP provider is not enabled"));
+    }
+
+    let cfg: LdapProviderConfig = serde_json::from_str(&rec.config_json)
+        .map_err(|e| AppError::internal(format!("Invalid LDAP config: {e}")))?;
+    let bind_password = match rec.secret_enc.as_deref() {
+        Some(enc) if !enc.is_empty() => Some(decrypt_secret(&state.master_key, enc)?),
+        _ => None,
+    };
+
+    let identity: ExternalIdentity = authenticate_ldap(
+        &rec.id,
+        &cfg,
+        bind_password.as_deref(),
+        &payload.username,
+        &payload.password,
+    )
+    .await?;
+
+    let user = provision_authenticated_user(&state, identity).await?;
+    let mode = mode_json(&state).await;
+    create_session_response(
+        &state,
+        &headers,
+        &user,
+        json!({
+            "authenticated": true,
+            "user": user_json(&user),
+            "mode": mode,
+        }),
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -98,71 +261,121 @@ pub struct LocalLoginPayload {
     pub password: String,
 }
 
+/// Backward-compatible alias for `/api/auth/local/login`.
 pub async fn local_login(
-    State(state): State<AppState>,
+    state: State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<LocalLoginPayload>,
 ) -> AppResult<Response> {
-    if state.oidc.is_some() {
-        return Err(AppError::forbidden(
-            "Local login is disabled when OIDC SSO is enabled",
-        ));
-    }
-
-    let subject = format!("local:{}", payload.username.trim());
-    let user = state
-        .db
-        .find_user_by_subject(&subject)
-        .await?
-        .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
-
-    let stored_hash = user
-        .password_hash
-        .as_deref()
-        .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
-
-    if !verify_password(&payload.password, stored_hash) {
-        return Err(AppError::unauthorized("Invalid username or password"));
-    }
-
-    // Ensure user root folder exists
-    let root = user_root_dir(&state.config, &user);
-    ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
-
-    create_session_response(
-        &state,
-        &headers,
-        &user,
-        json!({
-            "authenticated": true,
-            "user": user_json(&user),
-            "mode": mode_json(&state),
+    password_login(
+        state,
+        headers,
+        Json(PasswordLoginPayload {
+            provider_id: Some("local".to_string()),
+            username: payload.username,
+            password: payload.password,
         }),
     )
     .await
 }
 
-pub async fn oidc_login(State(state): State<AppState>) -> AppResult<Response> {
-    let Some(oidc) = state.oidc.as_ref() else {
-        return Ok(Redirect::to("/?login=local").into_response());
-    };
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangePasswordPayload {
+    pub current_password: String,
+    pub new_password: String,
+}
 
-    let (oauth_state, nonce, code_verifier, code_challenge) = OidcClient::generate_pkce_and_state();
+pub async fn change_local_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    if user.auth_provider != "local" {
+        return Err(AppError::bad_request(
+            "Password can only be changed here for local accounts",
+        ));
+    }
+    if payload.new_password.len() < 8 {
+        return Err(AppError::bad_request(
+            "New password must be at least 8 characters long",
+        ));
+    }
+    let stored = user
+        .password_hash
+        .as_deref()
+        .ok_or_else(|| AppError::bad_request("No local password configured"))?;
+    if !verify_password(&payload.current_password, stored) {
+        return Err(AppError::unauthorized("Current password is incorrect"));
+    }
+    let new_hash = hash_password(&payload.new_password)?;
+    state.db.update_user_password(&user.id, &new_hash).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn start_oidc_flow(
+    state: &AppState,
+    headers: &HeaderMap,
+    provider_id: &str,
+) -> AppResult<Response> {
+    let rec = state
+        .db
+        .get_identity_provider(provider_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("OIDC provider not found"))?;
+    if !rec.enabled || rec.kind != "oidc" {
+        return Err(AppError::forbidden("OIDC provider is disabled"));
+    }
+
+    let cfg: OidcProviderConfig = serde_json::from_str(&rec.config_json)
+        .map_err(|e| AppError::internal(format!("Invalid OIDC config: {e}")))?;
+
+    let base_url = state.effective_base_url(headers).await;
+    let redirect_url = effective_redirect_url(&rec.id, &cfg, &base_url);
+
+    let (oauth_state, nonce, code_verifier, code_challenge) = generate_pkce_and_state();
     let expires_at = (Utc::now() + Duration::minutes(10)).to_rfc3339();
     state
         .db
         .create_oidc_state(&OidcState {
             state: oauth_state.clone(),
+            provider_id: rec.id,
             code_verifier,
             nonce: nonce.clone(),
             expires_at,
         })
         .await?;
 
-    let auth_url = oidc
-        .build_authorization_url(&oauth_state, &nonce, &code_challenge)
-        .await?;
+    let auth_url = build_authorization_url(
+        &state.http_client,
+        &state.oidc_cache,
+        &cfg,
+        &redirect_url,
+        &oauth_state,
+        &nonce,
+        &code_challenge,
+    )
+    .await?;
     Ok(Redirect::temporary(&auth_url).into_response())
+}
+
+pub async fn oidc_login_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(provider_id): AxumPath<String>,
+) -> AppResult<Response> {
+    start_oidc_flow(&state, &headers, &provider_id).await
+}
+
+/// Legacy alias `/api/auth/login` -> picks first enabled OIDC provider if available.
+pub async fn oidc_login(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
+    let providers = state.db.list_identity_providers(true).await?;
+    if let Some(first_oidc) = providers.into_iter().find(|p| p.kind == "oidc") {
+        start_oidc_flow(&state, &headers, &first_oidc.id).await
+    } else {
+        Ok(Redirect::to("/?login=local").into_response())
+    }
 }
 
 #[derive(Deserialize)]
@@ -173,15 +386,12 @@ pub struct OidcCallbackQuery {
     pub error_description: Option<String>,
 }
 
-pub async fn oidc_callback(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<OidcCallbackQuery>,
+async fn finish_oidc_flow(
+    state: &AppState,
+    headers: &HeaderMap,
+    path_provider_id: Option<&str>,
+    query: OidcCallbackQuery,
 ) -> AppResult<Response> {
-    let Some(oidc) = state.oidc.as_ref() else {
-        return Err(AppError::bad_request("OIDC is not enabled"));
-    };
-
     if let Some(err) = query.error {
         let desc = query.error_description.unwrap_or(err);
         return Err(AppError::unauthorized(format!("OIDC login failed: {desc}")));
@@ -202,51 +412,47 @@ pub async fn oidc_callback(
         .await?
         .ok_or_else(|| AppError::unauthorized("Invalid or expired OIDC state"))?;
 
-    let claims = oidc
-        .exchange_and_verify(code, &saved.code_verifier, &saved.nonce)
-        .await?;
+    if let Some(expected_pid) = path_provider_id {
+        if saved.provider_id != expected_pid {
+            return Err(AppError::unauthorized("OIDC provider state mismatch"));
+        }
+    }
 
-    let subject = format!("oidc:{}", claims.sub);
-    let username = claims
-        .preferred_username
-        .clone()
-        .or_else(|| claims.email.as_deref().and_then(|e| e.split('@').next()).map(|s| s.to_string()))
-        .unwrap_or_else(|| sanitize_dir_segment(&claims.sub));
-    let display_name = claims
-        .name
-        .clone()
-        .unwrap_or_else(|| username.clone());
-    let root_folder = sanitize_dir_segment(&username);
+    let rec = state
+        .db
+        .get_identity_provider(&saved.provider_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("OIDC provider no longer exists"))?;
+    if !rec.enabled || rec.kind != "oidc" {
+        return Err(AppError::forbidden("OIDC provider is disabled"));
+    }
 
-    let existing = state.db.find_user_by_subject(&subject).await?;
-    let user = User {
-        id: existing
-            .as_ref()
-            .map(|u| u.id.clone())
-            .unwrap_or_else(|| Uuid::new_v4().to_string()),
-        subject,
-        username,
-        email: claims.email,
-        display_name,
-        auth_provider: "oidc".to_string(),
-        password_hash: None,
-        root_folder: existing
-            .as_ref()
-            .map(|u| u.root_folder.clone())
-            .unwrap_or(root_folder),
-        preferences_json: existing
-            .as_ref()
-            .map(|u| u.preferences_json.clone())
-            .unwrap_or_else(|| r#"{"theme":"system","viewMode":"list"}"#.to_string()),
-        created_at: existing
-            .as_ref()
-            .map(|u| u.created_at.clone())
-            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+    let cfg: OidcProviderConfig = serde_json::from_str(&rec.config_json)
+        .map_err(|e| AppError::internal(format!("Invalid OIDC config: {e}")))?;
+    let client_secret = match rec.secret_enc.as_deref() {
+        Some(enc) if !enc.is_empty() => Some(decrypt_secret(&state.master_key, enc)?),
+        _ => None,
     };
 
-    state.db.upsert_user(&user).await?;
-    let root = user_root_dir(&state.config, &user);
-    ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let base_url = state.effective_base_url(headers).await;
+    let redirect_url = effective_redirect_url(&rec.id, &cfg, &base_url);
+
+    let identity = exchange_and_verify(
+        &state.http_client,
+        &state.oidc_cache,
+        OidcExchangeParams {
+            provider_id: &rec.id,
+            cfg: &cfg,
+            client_secret: client_secret.as_deref(),
+            redirect_url: &redirect_url,
+            code,
+            code_verifier: &saved.code_verifier,
+            expected_nonce: &saved.nonce,
+        },
+    )
+    .await?;
+
+    let user = provision_authenticated_user(state, identity).await?;
 
     let session_id = Uuid::new_v4().to_string();
     let ttl_secs = state.config.session_ttl_hours * 3600;
@@ -264,7 +470,7 @@ pub async fn oidc_callback(
         SESSION_COOKIE_NAME,
         &session_id,
         ttl_secs,
-        &headers,
+        headers,
         state.config.app_base_is_https,
     );
 
@@ -273,6 +479,23 @@ pub async fn oidc_callback(
         resp.headers_mut().append(header::SET_COOKIE, val);
     }
     Ok(resp)
+}
+
+pub async fn oidc_callback_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(provider_id): AxumPath<String>,
+    Query(query): Query<OidcCallbackQuery>,
+) -> AppResult<Response> {
+    finish_oidc_flow(&state, &headers, Some(&provider_id), query).await
+}
+
+pub async fn oidc_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OidcCallbackQuery>,
+) -> AppResult<Response> {
+    finish_oidc_flow(&state, &headers, None, query).await
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {

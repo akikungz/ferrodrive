@@ -1,22 +1,140 @@
+pub mod ldap;
 pub mod oidc;
 
-use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{
+    rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
+};
 use argon2::Argon2;
 use axum::http::{header, HeaderMap};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use uuid::Uuid;
 
-use crate::config::{Config, UserIsolationMode};
+use crate::config::Config;
 use crate::db::User;
 use crate::error::{AppError, AppResult};
 use crate::security::csrf::is_https_request;
-use crate::security::path::sanitize_dir_segment;
+use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
 use crate::state::AppState;
 
 pub const SESSION_COOKIE_NAME: &str = "mydrive_session";
+
+/// Unified identity emitted by every authentication provider (Local, OIDC, LDAP/AD).
+#[derive(Debug, Clone)]
+pub struct ExternalIdentity {
+    pub provider_id: String,
+    pub provider_kind: String, // "local" | "oidc" | "ldap"
+    pub subject: String,
+    pub username: String,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub groups: Vec<String>,
+    pub is_admin: bool,
+}
+
+/// Checks if any of the user's groups matches `required` (full DN/value OR extracted `CN=...` RDN).
+pub fn group_matches(user_groups: &[String], required: &str) -> bool {
+    let req = required.trim().to_lowercase();
+    if req.is_empty() {
+        return true;
+    }
+    for g in user_groups {
+        let g_trimmed = g.trim();
+        let g_lower = g_trimmed.to_lowercase();
+        if g_lower == req {
+            return true;
+        }
+        // Extract CN=... from DN like "CN=MyDrive-Admins,OU=Groups,DC=example,DC=com"
+        for part in g_trimmed.split(',') {
+            let p = part.trim();
+            if p.len() > 3
+                && p[..3].eq_ignore_ascii_case("cn=")
+                && p[3..].trim().eq_ignore_ascii_case(&req)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Provisions or updates an external user (JIT) and ensures their Linux-style Home directory exists.
+pub async fn provision_authenticated_user(
+    state: &AppState,
+    identity: ExternalIdentity,
+) -> AppResult<User> {
+    let existing = state.db.find_user_by_subject(&identity.subject).await?;
+    if let Some(ref u) = existing {
+        if u.disabled {
+            return Err(AppError::forbidden("This account has been disabled"));
+        }
+    }
+
+    let root_folder = if let Some(ref u) = existing {
+        u.root_folder.clone()
+    } else {
+        let base = sanitize_dir_segment(&identity.username);
+        if state.db.find_user_by_root_folder(&base).await?.is_none() {
+            base
+        } else {
+            let mut candidate =
+                sanitize_dir_segment(&format!("{}_{}", identity.provider_id, identity.username));
+            if state
+                .db
+                .find_user_by_root_folder(&candidate)
+                .await?
+                .is_some()
+            {
+                candidate =
+                    sanitize_dir_segment(&format!("{}_{}", base, &Uuid::new_v4().to_string()[..8]));
+            }
+            candidate
+        }
+    };
+
+    // Preserve existing admin role if manually promoted in UI, or promote if IdP admin group matched
+    let role = if identity.is_admin || existing.as_ref().map(|u| u.is_admin()).unwrap_or(false) {
+        "admin".to_string()
+    } else {
+        "user".to_string()
+    };
+
+    let groups_json = serde_json::to_string(&identity.groups).unwrap_or_else(|_| "[]".to_string());
+
+    let user = User {
+        id: existing
+            .as_ref()
+            .map(|u| u.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        subject: identity.subject,
+        username: identity.username,
+        email: identity.email,
+        display_name: identity.display_name,
+        auth_provider: identity.provider_kind,
+        password_hash: existing.as_ref().and_then(|u| u.password_hash.clone()),
+        root_folder,
+        role,
+        disabled: false,
+        groups_json,
+        idp_id: Some(identity.provider_id),
+        preferences_json: existing
+            .as_ref()
+            .map(|u| u.preferences_json.clone())
+            .unwrap_or_else(|| r#"{"theme":"system","viewMode":"list"}"#.to_string()),
+        created_at: existing
+            .as_ref()
+            .map(|u| u.created_at.clone())
+            .unwrap_or_else(|| Utc::now().to_rfc3339()),
+    };
+
+    state.db.upsert_user(&user).await?;
+    let root = user_root_dir(&state.config, &user);
+    ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    Ok(user)
+}
 
 /// Hashes a password with Argon2id (PHC string format).
 pub fn hash_password(password: &str) -> AppResult<String> {
@@ -74,15 +192,13 @@ pub fn build_cookie(
     format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}")
 }
 
-/// Computes the filesystem root directory for a user based on `USER_ISOLATION_MODE`.
+/// Computes the filesystem Home directory for a user (`/data/users/<root_folder>`).
 pub fn user_root_dir(config: &Config, user: &User) -> std::path::PathBuf {
-    match config.user_isolation_mode {
-        UserIsolationMode::Shared => config.data_dir.clone(),
-        UserIsolationMode::PerUser => config
-            .data_dir
-            .join("users")
-            .join(sanitize_dir_segment(&user.root_folder)),
-    }
+    let _ = config.user_isolation_mode;
+    config
+        .data_dir
+        .join("users")
+        .join(sanitize_dir_segment(&user.root_folder))
 }
 
 /// Resolves the authenticated user from the `mydrive_session` cookie.
@@ -104,11 +220,27 @@ pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> Ap
         return Err(AppError::unauthorized("Session expired"));
     }
 
-    state
+    let user = state
         .db
         .find_user_by_id(&session.user_id)
         .await?
-        .ok_or_else(|| AppError::unauthorized("User not found"))
+        .ok_or_else(|| AppError::unauthorized("User not found"))?;
+
+    if user.disabled {
+        let _ = state.db.delete_session(&session_id).await;
+        return Err(AppError::forbidden("This account has been disabled"));
+    }
+
+    Ok(user)
+}
+
+/// Resolves the authenticated user and verifies they hold the `admin` role.
+pub async fn require_admin_user(state: &AppState, headers: &HeaderMap) -> AppResult<User> {
+    let user = get_authenticated_user(state, headers).await?;
+    if !user.is_admin() {
+        return Err(AppError::forbidden("Administrator privileges required"));
+    }
+    Ok(user)
 }
 
 /// Signs a share access grant token using HMAC-SHA256 for password-protected share cookies.
@@ -153,5 +285,20 @@ mod tests {
         assert!(verify_share_access(secret, "tok_abc", &sig));
         assert!(!verify_share_access(secret, "tok_other", &sig));
         assert!(!verify_share_access(b"wrong-key", "tok_abc", &sig));
+    }
+
+    #[test]
+    fn test_group_matches_dn_and_cn() {
+        let groups = vec![
+            "CN=MyDrive-Admins,OU=Groups,DC=example,DC=com".to_string(),
+            "engineering".to_string(),
+        ];
+        assert!(group_matches(&groups, "MyDrive-Admins"));
+        assert!(group_matches(
+            &groups,
+            "cn=mydrive-admins,ou=groups,dc=example,dc=com"
+        ));
+        assert!(group_matches(&groups, "ENGINEERING"));
+        assert!(!group_matches(&groups, "finance"));
     }
 }

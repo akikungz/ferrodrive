@@ -1,0 +1,178 @@
+import { expect, test } from '@playwright/test';
+
+const ADMIN_PASS = 'E2eAdminPass!2026';
+
+test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
+  test('login, mkdir, upload markdown, preview modal, view toggle, and dark mode', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'Ferrodrive' })).toBeVisible();
+
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(ADMIN_PASS);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+
+    await expect(page.getByText('This folder is empty')).toBeVisible();
+
+    // Create folder "Docs"
+    await page.getByRole('button', { name: 'New Folder' }).first().click();
+    await page.getByPlaceholder('Untitled folder').fill('Docs');
+    await page.getByRole('button', { name: 'Create' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // Navigate into Docs
+    await page.getByText('Docs', { exact: true }).dblclick();
+    await expect(page.getByText('This folder is empty')).toBeVisible();
+
+    // Upload readme.md via hidden file input
+    const fileInput = page.locator('input[type="file"]:not([webkitdirectory])');
+    await fileInput.setInputFiles({
+      name: 'readme.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from('# Ferrodrive Browser Test\n\nEverything works smoothly!'),
+    });
+
+    await expect(page.getByText('readme.md', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('1 upload complete')).toBeVisible();
+
+    // Open Markdown Preview modal & toggle Raw/Rendered
+    await page.getByText('readme.md', { exact: true }).first().dblclick();
+    await expect(page.getByRole('heading', { name: 'Ferrodrive Browser Test' })).toBeVisible();
+    await page.getByRole('button', { name: 'Raw' }).click();
+    await expect(page.locator('pre')).toContainText('# Ferrodrive Browser Test');
+    await page.getByRole('button', { name: 'Rendered' }).click();
+    await expect(page.getByRole('heading', { name: 'Ferrodrive Browser Test' })).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    // Toggle Grid / List view
+    await page.getByRole('button', { name: 'Grid view' }).click();
+    await expect(page.getByRole('main').getByText('readme.md', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'List view' }).click();
+    await expect(page.locator('table')).toBeVisible();
+
+    // Toggle Dark theme via User menu
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: 'Dark' }).click();
+    await expect(page.locator('html')).toHaveClass(/dark/);
+    await page.getByRole('button', { name: 'Light' }).click();
+    await expect(page.locator('html')).not.toHaveClass(/dark/);
+  });
+
+  test('zero-restart admin settings UI: add OIDC provider, create user bob, rename app', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(ADMIN_PASS);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // Open Admin Settings
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: /Admin Settings/i }).click();
+    await expect(page.getByRole('heading', { name: 'Admin Settings' })).toBeVisible();
+
+    // Add OIDC provider
+    await page.getByRole('button', { name: 'Add OIDC' }).click();
+    await page.getByLabel('Provider ID (slug)').fill('pocket-id');
+    await page.getByLabel('Display Name').fill('Pocket ID');
+    await page.getByLabel('Issuer URL').fill('https://id.example.com');
+    await page.getByLabel('Client ID').fill('ferrodrive-web');
+    await page.getByRole('button', { name: 'Save Provider' }).click();
+    await expect(page.getByText('Pocket ID', { exact: true })).toBeVisible();
+
+    // Create local user bob
+    await page.getByRole('button', { name: /Users & Roles/i }).click();
+    await page.getByRole('button', { name: 'New Local User' }).click();
+    await page.getByPlaceholder('Username (e.g. alice)').fill('bob');
+    await page.getByPlaceholder('Display Name').fill('Bob Collaborator');
+    await page.getByPlaceholder('Password (min 8 chars)').fill('BobPassword!2026');
+    await page.getByRole('button', { name: 'Create User' }).click();
+    await expect(page.getByText('Bob Collaborator')).toBeVisible();
+
+    // Rename app in System tab
+    await page.getByRole('button', { name: 'System' }).click();
+    await page.getByLabel('Application Name').fill('Ferrodrive Cloud');
+    await page.getByRole('button', { name: 'Save System Settings' }).click();
+    await expect(page.getByText(/System settings saved/i)).toBeVisible();
+
+    // Close modal & logout -> verify dynamic app name + Pocket ID button appear immediately
+    await page.keyboard.press('Escape');
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: 'Logout' }).click();
+
+    await expect(page.getByRole('heading', { name: 'Ferrodrive Cloud' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Pocket ID' })).toBeVisible();
+  });
+
+  test('user-to-user sharing (/@shared Editor) and password-protected public share link', async ({
+    browser,
+    page,
+  }) => {
+    // 1. Admin logs in and shares Docs with Bob (Editor) + creates password public link
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(ADMIN_PASS);
+    await page.getByRole('button', { name: 'Sign in' }).click();
+
+    const docsRow = page.locator('tr', { hasText: 'Docs' });
+    await expect(docsRow).toBeVisible();
+    await docsRow.click();
+    await page.getByRole('button', { name: 'Share', exact: true }).first().click();
+    await expect(page.getByRole('heading', { name: 'Share "Docs"' })).toBeVisible();
+
+    // Grant Editor access to Bob Collaborator
+    await page.locator('select').nth(1).selectOption('editor');
+    await page.getByRole('button', { name: 'Grant Access' }).click();
+    await expect(page.getByText('Granted editor access to Bob Collaborator')).toBeVisible();
+
+    // Create password-protected public share link
+    await page.getByRole('button', { name: /Public Links/i }).click();
+    await page.getByPlaceholder('Leave empty for no password').fill('sharepw');
+    await page.getByRole('button', { name: /Create & Copy Link/i }).click();
+    await expect(page.getByText(/Share link created/i)).toBeVisible();
+
+    // Fetch token directly from authenticated admin session API
+    const shareRes = await page.request.get('/api/shares?path=/Docs');
+    const shareData = await shareRes.json();
+    const token: string = shareData.shares[0].token;
+    expect(token).toBeTruthy();
+
+    // 2. Incognito visitor opens /s/{token} -> wrong pw fails, right pw unlocks folder contents
+    const anonCtx = await browser.newContext();
+    const anonPage = await anonCtx.newPage();
+    await anonPage.goto(`/s/${token}`);
+    await expect(anonPage.getByText('This shared link is password protected.')).toBeVisible();
+
+    await anonPage.getByPlaceholder('Enter password').fill('wrongpw');
+    await anonPage.getByRole('button', { name: 'Unlock' }).click();
+    await expect(anonPage.getByText(/Incorrect password/i)).toBeVisible();
+
+    await anonPage.getByPlaceholder('Enter password').fill('sharepw');
+    await anonPage.getByRole('button', { name: 'Unlock' }).click();
+    await expect(anonPage.getByText('readme.md', { exact: true })).toBeVisible();
+    await anonCtx.close();
+
+    // 3. Bob logs in -> sees empty My Home -> opens Shared -> enters Docs -> creates BobNotes subfolder
+    const bobCtx = await browser.newContext();
+    const bobPage = await bobCtx.newPage();
+    await bobPage.goto('/');
+    await bobPage.getByLabel('Username').fill('bob');
+    await bobPage.getByLabel('Password').fill('BobPassword!2026');
+    await bobPage.getByRole('button', { name: 'Sign in' }).click();
+
+    await expect(bobPage.getByText('This folder is empty')).toBeVisible();
+    await bobPage.getByRole('button', { name: 'Shared' }).click();
+    await expect(bobPage.getByText('Docs', { exact: true })).toBeVisible();
+
+    await bobPage.getByText('Docs', { exact: true }).dblclick();
+    await expect(bobPage.getByText('readme.md', { exact: true })).toBeVisible();
+
+    await bobPage.getByRole('button', { name: 'New Folder' }).first().click();
+    await bobPage.getByPlaceholder('Untitled folder').fill('BobNotes');
+    await bobPage.getByRole('button', { name: 'Create' }).click();
+    await expect(bobPage.getByText('BobNotes', { exact: true })).toBeVisible();
+    await bobCtx.close();
+  });
+});

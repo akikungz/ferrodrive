@@ -1,8 +1,10 @@
 [package]
-name = "mydrive"
-version = "1.0.0"
+name = "ferrodrive"
+version = "0.1.0-alpha.1"
 edition = "2021"
-description = "Lightweight self-hosted Google Drive-like file manager in Rust"
+license = "MIT"
+repository = "https://github.com/akikungz/ferrodrive"
+description = "Ferrodrive — Lightweight self-hosted Google Drive-like file manager in Rust"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros", "multipart"] }
@@ -18,6 +20,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 jsonwebtoken = "9.3"
 argon2 = "0.5"
 bcrypt = "0.17"
+aes-gcm = "0.10"
+ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 rand = "0.8"
 sha2 = "0.10"
 hmac = "0.12"
@@ -39,6 +43,7 @@ libc = "0.2"
 [dev-dependencies]
 tempfile = "3"
 http-body-util = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
 
 [profile.release]
 lto = "thin"

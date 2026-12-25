@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -8,11 +9,43 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
 
-use crate::config::Config;
+use crate::auth::{group_matches, ExternalIdentity};
 use crate::error::{AppError, AppResult};
+use crate::security::path::sanitize_dir_segment;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OidcProviderConfig {
+    pub issuer_url: String,
+    pub client_id: String,
+    #[serde(default = "default_scopes")]
+    pub scopes: String,
+    #[serde(default)]
+    pub redirect_url: Option<String>,
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    #[serde(default)]
+    pub allowed_group: Option<String>,
+    #[serde(default)]
+    pub admin_group: Option<String>,
+}
+
+fn default_scopes() -> String {
+    "openid profile email".to_string()
+}
+fn default_username_claim() -> String {
+    "preferred_username".to_string()
+}
+fn default_groups_claim() -> String {
+    "groups".to_string()
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DiscoveryDocument {
+    #[serde(default)]
+    pub issuer: String,
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub jwks_uri: String,
@@ -21,7 +54,7 @@ pub struct DiscoveryDocument {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Jwk {
+pub struct Jwk {
     #[serde(default)]
     kid: Option<String>,
     kty: String,
@@ -40,316 +73,441 @@ struct Jwk {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct Jwks {
-    keys: Vec<Jwk>,
+pub struct Jwks {
+    pub keys: Vec<Jwk>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct TokenResponse {
-    pub access_token: String,
+struct TokenResponse {
+    access_token: String,
     #[serde(default)]
-    pub id_token: Option<String>,
+    id_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IdTokenClaims {
-    pub sub: String,
-    #[serde(default)]
-    pub email: Option<String>,
-    #[serde(default)]
-    pub preferred_username: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub nonce: Option<String>,
+#[derive(Clone, Default)]
+pub struct OidcCache {
+    discovery: Arc<RwLock<HashMap<String, DiscoveryDocument>>>,
+    jwks: Arc<RwLock<HashMap<String, Jwks>>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct UserInfo {
-    sub: String,
-    #[serde(default)]
-    email: Option<String>,
-    #[serde(default)]
-    preferred_username: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-}
-
-pub struct OidcClient {
-    http: reqwest::Client,
-    issuer_url: String,
-    client_id: String,
-    client_secret: String,
-    redirect_url: String,
-    scopes: String,
-    discovery: Arc<RwLock<Option<DiscoveryDocument>>>,
-    jwks: Arc<RwLock<Option<Jwks>>>,
-}
-
-impl OidcClient {
-    pub fn from_config(config: &Config) -> Option<Self> {
-        if !config.oidc_enabled {
-            return None;
-        }
-        if config.oidc_issuer_url.is_empty() || config.oidc_client_id.is_empty() {
-            tracing::warn!("OIDC_ENABLED=true but OIDC_ISSUER_URL or OIDC_CLIENT_ID is empty");
-            return None;
-        }
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .ok()?;
-
-        Some(Self {
-            http,
-            issuer_url: config.oidc_issuer_url.clone(),
-            client_id: config.oidc_client_id.clone(),
-            client_secret: config.oidc_client_secret.clone(),
-            redirect_url: config.oidc_redirect_url.clone(),
-            scopes: config.oidc_scopes.clone(),
-            discovery: Arc::new(RwLock::new(None)),
-            jwks: Arc::new(RwLock::new(None)),
-        })
+impl OidcCache {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn generate_pkce_and_state() -> (String, String, String, String) {
-        let mut buf = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut buf);
-        let state = URL_SAFE_NO_PAD.encode(buf);
-
-        rand::rngs::OsRng.fill_bytes(&mut buf);
-        let nonce = URL_SAFE_NO_PAD.encode(buf);
-
-        rand::rngs::OsRng.fill_bytes(&mut buf);
-        let code_verifier = URL_SAFE_NO_PAD.encode(buf);
-
-        let challenge_hash = Sha256::digest(code_verifier.as_bytes());
-        let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
-
-        (state, nonce, code_verifier, code_challenge)
+    pub async fn invalidate(&self, issuer_url: &str) {
+        let key = issuer_url.trim_end_matches('/').to_string();
+        if let Some(doc) = self.discovery.write().await.remove(&key) {
+            self.jwks.write().await.remove(&doc.jwks_uri);
+        }
     }
 
-    async fn get_discovery(&self) -> AppResult<DiscoveryDocument> {
-        if let Some(doc) = self.discovery.read().await.clone() {
-            return Ok(doc);
+    pub async fn get_discovery(
+        &self,
+        http: &reqwest::Client,
+        issuer_url: &str,
+        force_refresh: bool,
+    ) -> AppResult<DiscoveryDocument> {
+        let key = issuer_url.trim_end_matches('/').to_string();
+        if !force_refresh {
+            if let Some(doc) = self.discovery.read().await.get(&key).cloned() {
+                return Ok(doc);
+            }
         }
-        let url = format!(
-            "{}/.well-known/openid-configuration",
-            self.issuer_url.trim_end_matches('/')
-        );
-        let doc: DiscoveryDocument = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| AppError::internal(format!("OIDC discovery request failed: {e}")))?
-            .error_for_status()
-            .map_err(|e| AppError::internal(format!("OIDC discovery returned error: {e}")))?
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("OIDC discovery JSON parse error: {e}")))?;
-
-        *self.discovery.write().await = Some(doc.clone());
+        let doc = fetch_discovery(http, &key).await?;
+        self.discovery.write().await.insert(key, doc.clone());
         Ok(doc)
     }
 
-    async fn fetch_jwks(&self, jwks_uri: &str, force_refresh: bool) -> AppResult<Jwks> {
+    pub async fn get_jwks(
+        &self,
+        http: &reqwest::Client,
+        jwks_uri: &str,
+        force_refresh: bool,
+    ) -> AppResult<Jwks> {
         if !force_refresh {
-            if let Some(cached) = self.jwks.read().await.clone() {
-                return Ok(cached);
+            if let Some(j) = self.jwks.read().await.get(jwks_uri).cloned() {
+                return Ok(j);
             }
         }
-        let jwks: Jwks = self
-            .http
-            .get(jwks_uri)
-            .send()
+        let j = fetch_jwks(http, jwks_uri).await?;
+        self.jwks
+            .write()
             .await
-            .map_err(|e| AppError::internal(format!("OIDC JWKS fetch failed: {e}")))?
-            .error_for_status()
-            .map_err(|e| AppError::internal(format!("OIDC JWKS error status: {e}")))?
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("OIDC JWKS JSON parse error: {e}")))?;
-        *self.jwks.write().await = Some(jwks.clone());
-        Ok(jwks)
+            .insert(jwks_uri.to_string(), j.clone());
+        Ok(j)
     }
+}
 
-    pub async fn build_authorization_url(
-        &self,
-        state: &str,
-        nonce: &str,
-        code_challenge: &str,
-    ) -> AppResult<String> {
-        let doc = self.get_discovery().await?;
-        let mut url = url::Url::parse(&doc.authorization_endpoint)
-            .map_err(|e| AppError::internal(format!("Invalid authorization_endpoint: {e}")))?;
-        url.query_pairs_mut()
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect_url)
-            .append_pair("scope", &self.scopes)
-            .append_pair("state", state)
-            .append_pair("nonce", nonce)
-            .append_pair("code_challenge", code_challenge)
-            .append_pair("code_challenge_method", "S256");
-        Ok(url.to_string())
+pub async fn fetch_discovery(
+    http: &reqwest::Client,
+    issuer_url: &str,
+) -> AppResult<DiscoveryDocument> {
+    let url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer_url.trim_end_matches('/')
+    );
+    let doc: DiscoveryDocument = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| AppError::bad_request(format!("OIDC discovery failed ({url}): {e}")))?
+        .error_for_status()
+        .map_err(|e| AppError::bad_request(format!("OIDC discovery error status: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("OIDC discovery invalid JSON: {e}")))?;
+    Ok(doc)
+}
+
+pub async fn fetch_jwks(http: &reqwest::Client, jwks_uri: &str) -> AppResult<Jwks> {
+    let jwks: Jwks = http
+        .get(jwks_uri)
+        .send()
+        .await
+        .map_err(|e| AppError::bad_request(format!("OIDC JWKS fetch failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| AppError::bad_request(format!("OIDC JWKS error status: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::bad_request(format!("OIDC JWKS invalid JSON: {e}")))?;
+    Ok(jwks)
+}
+
+pub async fn test_oidc_connection(
+    http: &reqwest::Client,
+    cfg: &OidcProviderConfig,
+) -> AppResult<serde_json::Value> {
+    if cfg.issuer_url.trim().is_empty() {
+        return Err(AppError::bad_request("Issuer URL is required"));
     }
+    let doc = fetch_discovery(http, &cfg.issuer_url).await?;
+    let jwks = fetch_jwks(http, &doc.jwks_uri).await?;
+    Ok(serde_json::json!({
+        "ok": true,
+        "message": format!("Connected to OIDC issuer ({} signing key(s) found)", jwks.keys.len()),
+        "issuer": doc.issuer,
+        "authorizationEndpoint": doc.authorization_endpoint,
+        "keysCount": jwks.keys.len(),
+    }))
+}
 
-    pub async fn exchange_and_verify(
-        &self,
-        code: &str,
-        code_verifier: &str,
-        expected_nonce: &str,
-    ) -> AppResult<IdTokenClaims> {
-        let doc = self.get_discovery().await?;
+pub fn generate_pkce_and_state() -> (String, String, String, String) {
+    let mut buf = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let state = URL_SAFE_NO_PAD.encode(buf);
 
-        let mut form = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", self.redirect_url.as_str()),
-            ("client_id", self.client_id.as_str()),
-            ("code_verifier", code_verifier),
-        ];
-        if !self.client_secret.is_empty() {
-            form.push(("client_secret", self.client_secret.as_str()));
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let nonce = URL_SAFE_NO_PAD.encode(buf);
+
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    let code_verifier = URL_SAFE_NO_PAD.encode(buf);
+
+    let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+    let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
+
+    (state, nonce, code_verifier, code_challenge)
+}
+
+pub fn effective_redirect_url(
+    provider_id: &str,
+    cfg: &OidcProviderConfig,
+    base_url: &str,
+) -> String {
+    if let Some(ref custom) = cfg.redirect_url {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
         }
+    }
+    format!(
+        "{}/api/auth/oidc/{}/callback",
+        base_url.trim_end_matches('/'),
+        provider_id
+    )
+}
 
-        let token_res: TokenResponse = self
-            .http
-            .post(&doc.token_endpoint)
-            .form(&form)
-            .send()
-            .await
-            .map_err(|e| AppError::internal(format!("OIDC token exchange failed: {e}")))?
-            .error_for_status()
-            .map_err(|e| AppError::unauthorized(format!("OIDC token exchange rejected: {e}")))?
-            .json()
-            .await
-            .map_err(|e| AppError::internal(format!("OIDC token JSON parse error: {e}")))?;
+pub async fn build_authorization_url(
+    http: &reqwest::Client,
+    cache: &OidcCache,
+    cfg: &OidcProviderConfig,
+    redirect_url: &str,
+    state: &str,
+    nonce: &str,
+    code_challenge: &str,
+) -> AppResult<String> {
+    let doc = cache.get_discovery(http, &cfg.issuer_url, false).await?;
+    let mut url = url::Url::parse(&doc.authorization_endpoint)
+        .map_err(|e| AppError::internal(format!("Invalid authorization_endpoint: {e}")))?;
+    url.query_pairs_mut()
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &cfg.client_id)
+        .append_pair("redirect_uri", redirect_url)
+        .append_pair("scope", &cfg.scopes)
+        .append_pair("state", state)
+        .append_pair("nonce", nonce)
+        .append_pair("code_challenge", code_challenge)
+        .append_pair("code_challenge_method", "S256");
+    Ok(url.to_string())
+}
 
-        let mut claims = if let Some(id_token) = token_res.id_token.as_deref() {
-            self.verify_id_token(&doc.jwks_uri, id_token, expected_nonce)
-                .await?
-        } else {
-            return Err(AppError::unauthorized("OIDC provider did not return an id_token"));
-        };
+fn extract_claim_strings(obj: &serde_json::Value, claim_path: &str) -> Vec<String> {
+    let mut cur = obj;
+    for part in claim_path.split('.') {
+        match cur.get(part) {
+            Some(next) => cur = next,
+            None => return Vec::new(),
+        }
+    }
+    match cur {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect(),
+        serde_json::Value::String(s) => vec![s.clone()],
+        _ => Vec::new(),
+    }
+}
 
-        // Enrich claims from userinfo if email/preferred_username are missing
-        if (claims.email.is_none() || claims.preferred_username.is_none())
-            && doc.userinfo_endpoint.is_some()
-        {
-            if let Some(ui_url) = doc.userinfo_endpoint.as_deref() {
-                if let Ok(resp) = self
-                    .http
-                    .get(ui_url)
-                    .bearer_auth(&token_res.access_token)
-                    .send()
-                    .await
-                {
-                    if let Ok(ui) = resp.json::<UserInfo>().await {
-                        if ui.sub == claims.sub {
-                            if claims.email.is_none() {
-                                claims.email = ui.email;
-                            }
-                            if claims.preferred_username.is_none() {
-                                claims.preferred_username = ui.preferred_username;
-                            }
-                            if claims.name.is_none() {
-                                claims.name = ui.name;
-                            }
+pub struct OidcExchangeParams<'a> {
+    pub provider_id: &'a str,
+    pub cfg: &'a OidcProviderConfig,
+    pub client_secret: Option<&'a str>,
+    pub redirect_url: &'a str,
+    pub code: &'a str,
+    pub code_verifier: &'a str,
+    pub expected_nonce: &'a str,
+}
+
+pub async fn exchange_and_verify(
+    http: &reqwest::Client,
+    cache: &OidcCache,
+    params: OidcExchangeParams<'_>,
+) -> AppResult<ExternalIdentity> {
+    let OidcExchangeParams {
+        provider_id,
+        cfg,
+        client_secret,
+        redirect_url,
+        code,
+        code_verifier,
+        expected_nonce,
+    } = params;
+    let doc = cache.get_discovery(http, &cfg.issuer_url, false).await?;
+    let mut form = vec![
+        ("grant_type", "authorization_code"),
+        ("code", code),
+        ("redirect_uri", redirect_url),
+        ("client_id", cfg.client_id.as_str()),
+        ("code_verifier", code_verifier),
+    ];
+    if let Some(secret) = client_secret {
+        if !secret.is_empty() {
+            form.push(("client_secret", secret));
+        }
+    }
+
+    let token_res: TokenResponse = http
+        .post(&doc.token_endpoint)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| AppError::internal(format!("OIDC token exchange failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| AppError::unauthorized(format!("OIDC token exchange rejected: {e}")))?
+        .json()
+        .await
+        .map_err(|e| AppError::internal(format!("OIDC token JSON parse error: {e}")))?;
+
+    let id_token = token_res
+        .id_token
+        .as_deref()
+        .ok_or_else(|| AppError::unauthorized("OIDC provider did not return an id_token"))?;
+
+    let claims_val =
+        verify_id_token(http, cache, cfg, &doc.jwks_uri, id_token, expected_nonce).await?;
+
+    let sub = claims_val
+        .get("sub")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::unauthorized("id_token missing sub claim"))?
+        .to_string();
+
+    let mut email = claims_val
+        .get("email")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut username = claims_val
+        .get(&cfg.username_claim)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut display_name = claims_val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let mut groups = extract_claim_strings(&claims_val, &cfg.groups_claim);
+
+    // Enrich missing fields from userinfo endpoint when available
+    if (email.is_none() || username.is_none() || groups.is_empty())
+        && doc.userinfo_endpoint.is_some()
+    {
+        if let Some(ui_url) = doc.userinfo_endpoint.as_deref() {
+            if let Ok(resp) = http
+                .get(ui_url)
+                .bearer_auth(&token_res.access_token)
+                .send()
+                .await
+            {
+                if let Ok(ui_val) = resp.json::<serde_json::Value>().await {
+                    if ui_val.get("sub").and_then(|v| v.as_str()) == Some(sub.as_str()) {
+                        if email.is_none() {
+                            email = ui_val
+                                .get("email")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                        }
+                        if username.is_none() {
+                            username = ui_val
+                                .get(&cfg.username_claim)
+                                .or_else(|| ui_val.get("preferred_username"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                        }
+                        if display_name.is_none() {
+                            display_name = ui_val
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                        }
+                        if groups.is_empty() {
+                            groups = extract_claim_strings(&ui_val, &cfg.groups_claim);
                         }
                     }
                 }
             }
         }
-
-        Ok(claims)
     }
 
-    async fn verify_id_token(
-        &self,
-        jwks_uri: &str,
-        id_token: &str,
-        expected_nonce: &str,
-    ) -> AppResult<IdTokenClaims> {
-        let header = decode_header(id_token)
-            .map_err(|e| AppError::unauthorized(format!("Invalid id_token header: {e}")))?;
-
-        // Try cached JWKS first, then refresh once if kid not found
-        let mut jwk_opt = None;
-        for refresh in [false, true] {
-            let jwks = self.fetch_jwks(jwks_uri, refresh).await?;
-            jwk_opt = jwks.keys.into_iter().find(|k| match (&header.kid, &k.kid) {
-                (Some(hk), Some(jk)) => hk == jk,
-                (None, _) => true,
-                _ => false,
-            });
-            if jwk_opt.is_some() {
-                break;
-            }
+    if let Some(ref required) = cfg.allowed_group {
+        if !required.trim().is_empty() && !group_matches(&groups, required) {
+            return Err(AppError::forbidden(
+                "You are not a member of an allowed group for this application",
+            ));
         }
-
-        let jwk = jwk_opt
-            .ok_or_else(|| AppError::unauthorized("Unable to find matching OIDC signing key"))?;
-
-        let (decoding_key, alg) = match jwk.kty.as_str() {
-            "RSA" => {
-                let n = jwk
-                    .n
-                    .as_deref()
-                    .ok_or_else(|| AppError::unauthorized("RSA JWK missing modulus"))?;
-                let e = jwk
-                    .e
-                    .as_deref()
-                    .ok_or_else(|| AppError::unauthorized("RSA JWK missing exponent"))?;
-                let key = DecodingKey::from_rsa_components(n, e)
-                    .map_err(|err| AppError::unauthorized(format!("Invalid RSA JWK: {err}")))?;
-                let alg = match header.alg {
-                    Algorithm::RS384 => Algorithm::RS384,
-                    Algorithm::RS512 => Algorithm::RS512,
-                    _ => Algorithm::RS256,
-                };
-                (key, alg)
-            }
-            "EC" => {
-                let x = jwk
-                    .x
-                    .as_deref()
-                    .ok_or_else(|| AppError::unauthorized("EC JWK missing x"))?;
-                let y = jwk
-                    .y
-                    .as_deref()
-                    .ok_or_else(|| AppError::unauthorized("EC JWK missing y"))?;
-                let key = DecodingKey::from_ec_components(x, y)
-                    .map_err(|err| AppError::unauthorized(format!("Invalid EC JWK: {err}")))?;
-                let alg = match (jwk.crv.as_deref(), jwk.alg.as_deref(), header.alg) {
-                    (Some("P-384"), _, _) | (_, Some("ES384"), _) | (_, _, Algorithm::ES384) => {
-                        Algorithm::ES384
-                    }
-                    _ => Algorithm::ES256,
-                };
-                (key, alg)
-            }
-            other => {
-                return Err(AppError::unauthorized(format!(
-                    "Unsupported OIDC key type: {other}"
-                )));
-            }
-        };
-
-        let mut validation = Validation::new(alg);
-        validation.set_audience(&[&self.client_id]);
-        validation.set_issuer(&[&self.issuer_url]);
-
-        let token_data = decode::<IdTokenClaims>(id_token, &decoding_key, &validation)
-            .map_err(|e| AppError::unauthorized(format!("Invalid id_token signature/claims: {e}")))?;
-
-        if let Some(ref nonce) = token_data.claims.nonce {
-            if nonce != expected_nonce {
-                return Err(AppError::unauthorized("OIDC nonce mismatch"));
-            }
-        }
-
-        Ok(token_data.claims)
     }
+
+    let is_admin = cfg
+        .admin_group
+        .as_deref()
+        .map(|g| !g.trim().is_empty() && group_matches(&groups, g))
+        .unwrap_or(false);
+
+    let final_username = username
+        .or_else(|| {
+            email
+                .as_deref()
+                .and_then(|e| e.split('@').next())
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| sanitize_dir_segment(&sub));
+    let final_display = display_name.unwrap_or_else(|| final_username.clone());
+
+    Ok(ExternalIdentity {
+        provider_id: provider_id.to_string(),
+        provider_kind: "oidc".to_string(),
+        subject: format!("oidc:{provider_id}:{sub}"),
+        username: final_username,
+        display_name: final_display,
+        email,
+        groups,
+        is_admin,
+    })
+}
+
+async fn verify_id_token(
+    http: &reqwest::Client,
+    cache: &OidcCache,
+    cfg: &OidcProviderConfig,
+    jwks_uri: &str,
+    id_token: &str,
+    expected_nonce: &str,
+) -> AppResult<serde_json::Value> {
+    let header = decode_header(id_token)
+        .map_err(|e| AppError::unauthorized(format!("Invalid id_token header: {e}")))?;
+
+    let mut jwk_opt = None;
+    for refresh in [false, true] {
+        let jwks = cache.get_jwks(http, jwks_uri, refresh).await?;
+        jwk_opt = jwks.keys.into_iter().find(|k| match (&header.kid, &k.kid) {
+            (Some(hk), Some(jk)) => hk == jk,
+            (None, _) => true,
+            _ => false,
+        });
+        if jwk_opt.is_some() {
+            break;
+        }
+    }
+
+    let jwk = jwk_opt
+        .ok_or_else(|| AppError::unauthorized("Unable to find matching OIDC signing key"))?;
+
+    let (decoding_key, alg) = match jwk.kty.as_str() {
+        "RSA" => {
+            let n = jwk
+                .n
+                .as_deref()
+                .ok_or_else(|| AppError::unauthorized("RSA JWK missing modulus"))?;
+            let e = jwk
+                .e
+                .as_deref()
+                .ok_or_else(|| AppError::unauthorized("RSA JWK missing exponent"))?;
+            let key = DecodingKey::from_rsa_components(n, e)
+                .map_err(|err| AppError::unauthorized(format!("Invalid RSA JWK: {err}")))?;
+            let alg = match header.alg {
+                Algorithm::RS384 => Algorithm::RS384,
+                Algorithm::RS512 => Algorithm::RS512,
+                _ => Algorithm::RS256,
+            };
+            (key, alg)
+        }
+        "EC" => {
+            let x = jwk
+                .x
+                .as_deref()
+                .ok_or_else(|| AppError::unauthorized("EC JWK missing x"))?;
+            let y = jwk
+                .y
+                .as_deref()
+                .ok_or_else(|| AppError::unauthorized("EC JWK missing y"))?;
+            let key = DecodingKey::from_ec_components(x, y)
+                .map_err(|err| AppError::unauthorized(format!("Invalid EC JWK: {err}")))?;
+            let alg = match (jwk.crv.as_deref(), jwk.alg.as_deref(), header.alg) {
+                (Some("P-384"), _, _) | (_, Some("ES384"), _) | (_, _, Algorithm::ES384) => {
+                    Algorithm::ES384
+                }
+                _ => Algorithm::ES256,
+            };
+            (key, alg)
+        }
+        other => {
+            return Err(AppError::unauthorized(format!(
+                "Unsupported OIDC key type: {other}"
+            )));
+        }
+    };
+
+    let mut validation = Validation::new(alg);
+    validation.set_audience(&[&cfg.client_id]);
+    validation.set_issuer(&[cfg.issuer_url.trim_end_matches('/')]);
+
+    let token_data = decode::<serde_json::Value>(id_token, &decoding_key, &validation)
+        .map_err(|e| AppError::unauthorized(format!("Invalid id_token signature/claims: {e}")))?;
+
+    if let Some(nonce) = token_data.claims.get("nonce").and_then(|v| v.as_str()) {
+        if nonce != expected_nonce {
+            return Err(AppError::unauthorized("OIDC nonce mismatch"));
+        }
+    }
+
+    Ok(token_data.claims)
 }

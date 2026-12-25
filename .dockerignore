@@ -6,6 +6,10 @@
 backend/target
 frontend/node_modules
 frontend/dist
+frontend/playwright-report
+frontend/test-results
+frontend/e2e
+frontend/tests
 *.tsbuildinfo
 data/
 db/
@@ -14,4 +18,3 @@ temp/
 *.db-shm
 *.db-wal
 README.md
-request.md

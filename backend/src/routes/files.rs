@@ -16,6 +16,9 @@ use tokio_util::io::ReaderStream;
 
 use crate::auth::{get_authenticated_user, user_root_dir};
 use crate::error::{AppError, AppResult};
+use crate::security::access::{
+    ensure_not_reserved_home_name, resolve_virtual_scope, ResolvedScope, SHARED_ROOT_SEGMENT,
+};
 use crate::security::path::{
     apply_ownership, disk_space_info, ensure_root_canon, is_symlink_within_root,
     parse_safe_segments, resolve_existing, resolve_existing_no_follow, resolve_parent_and_new_name,
@@ -42,6 +45,12 @@ pub struct FileEntryDto {
     pub mime_type: String,
     pub extension: String,
     pub category: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_id: Option<String>,
 }
 
 pub fn build_breadcrumbs(virtual_path: &str, root_label: &str) -> Vec<BreadcrumbItem> {
@@ -51,6 +60,33 @@ pub fn build_breadcrumbs(virtual_path: &str, root_label: &str) -> Vec<Breadcrumb
     }];
     let mut running = String::new();
     for seg in virtual_path.split('/').filter(|s| !s.is_empty()) {
+        running.push('/');
+        running.push_str(seg);
+        crumbs.push(BreadcrumbItem {
+            name: seg.to_string(),
+            path: running.clone(),
+        });
+    }
+    crumbs
+}
+
+fn build_shared_breadcrumbs(
+    grant_id: &str,
+    grant_name: &str,
+    subpath: &str,
+) -> Vec<BreadcrumbItem> {
+    let mut crumbs = vec![
+        BreadcrumbItem {
+            name: "Shared with me".to_string(),
+            path: format!("/{SHARED_ROOT_SEGMENT}"),
+        },
+        BreadcrumbItem {
+            name: grant_name.to_string(),
+            path: format!("/{SHARED_ROOT_SEGMENT}/{grant_id}"),
+        },
+    ];
+    let mut running = format!("/{SHARED_ROOT_SEGMENT}/{grant_id}");
+    for seg in subpath.split('/').filter(|s| !s.is_empty()) {
         running.push('/');
         running.push_str(seg);
         crumbs.push(BreadcrumbItem {
@@ -117,14 +153,15 @@ pub fn read_directory_items(
     order: &str,
     search: Option<&str>,
 ) -> AppResult<Vec<FileEntryDto>> {
-    let search_lower = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let search_lower = search
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
     let mut items = Vec::new();
 
     for entry in std::fs::read_dir(dir_canon)? {
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
 
-        // Hide internal atomic upload staging files
         if name.starts_with(".mydrive-tmp-") {
             continue;
         }
@@ -171,19 +208,29 @@ pub fn read_directory_items(
             mime_type,
             extension,
             category,
+            permission: None,
+            shared_by: None,
+            grant_id: None,
         });
     }
 
+    sort_file_entries(&mut items, sort, order);
+    Ok(items)
+}
+
+fn sort_file_entries(items: &mut [FileEntryDto], sort: &str, order: &str) {
     let desc = order.eq_ignore_ascii_case("desc");
     items.sort_by(|a, b| {
-        // Always keep folders grouped before files
         match (a.is_dir, b.is_dir) {
             (true, false) => return std::cmp::Ordering::Less,
             (false, true) => return std::cmp::Ordering::Greater,
             _ => {}
         }
         let cmp = match sort {
-            "size" => a.size.cmp(&b.size).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            "size" => a
+                .size
+                .cmp(&b.size)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             "modified" | "date" => a.modified_at.cmp(&b.modified_at),
             _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
         };
@@ -193,8 +240,6 @@ pub fn read_directory_items(
             cmp
         }
     });
-
-    Ok(items)
 }
 
 #[derive(Deserialize)]
@@ -224,33 +269,154 @@ pub async fn list_files(
     Query(query): Query<ListFilesQuery>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
-
-    let (dir_canon, virtual_dir) = resolve_existing(&root_canon, &query.path)?;
-    if !dir_canon.is_dir() {
-        return Err(AppError::bad_request("Path is not a directory"));
-    }
-
-    let items = read_directory_items(
-        &root_canon,
-        &dir_canon,
-        &virtual_dir,
-        &query.sort,
-        &query.order,
-        query.search.as_deref(),
+    let scope = resolve_virtual_scope(&state, &user, &query.path).await?;
+    let home_root = ensure_root_canon(
+        &user_root_dir(&state.config, &user),
+        state.config.puid,
+        state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&root_canon);
+    let (total_bytes, free_bytes) = disk_space_info(&home_root);
 
-    Ok(Json(json!({
-        "path": virtual_dir,
-        "breadcrumbs": build_breadcrumbs(&virtual_dir, "Home"),
-        "items": items,
-        "storage": {
-            "totalBytes": total_bytes,
-            "freeBytes": free_bytes,
-        },
-    })))
+    match scope {
+        ResolvedScope::Home { root_canon } => {
+            let (dir_canon, virtual_dir) = resolve_existing(&root_canon, &query.path)?;
+            if !dir_canon.is_dir() {
+                return Err(AppError::bad_request("Path is not a directory"));
+            }
+            let items = read_directory_items(
+                &root_canon,
+                &dir_canon,
+                &virtual_dir,
+                &query.sort,
+                &query.order,
+                query.search.as_deref(),
+            )?;
+            Ok(Json(json!({
+                "path": virtual_dir,
+                "scope": "home",
+                "permission": "owner",
+                "breadcrumbs": build_breadcrumbs(&virtual_dir, "My Home"),
+                "items": items,
+                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+            })))
+        }
+        ResolvedScope::SharedVirtualRoot => {
+            let grants = state.db.list_grants_for_grantee(&user.id).await?;
+            let search_lower = query
+                .search
+                .as_deref()
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+
+            let mut items = Vec::new();
+            for item in grants {
+                let g = item.grant;
+                let Ok(Some(owner)) = state.db.find_user_by_id(&g.owner_id).await else {
+                    continue;
+                };
+                if owner.disabled {
+                    continue;
+                }
+                let Ok(owner_root) = ensure_root_canon(
+                    &user_root_dir(&state.config, &owner),
+                    state.config.puid,
+                    state.config.pgid,
+                ) else {
+                    continue;
+                };
+                let Ok((target, _)) = resolve_existing(&owner_root, &g.file_path) else {
+                    continue;
+                };
+                let Ok(meta) = std::fs::metadata(&target) else {
+                    continue;
+                };
+                let name = target
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Shared item")
+                    .to_string();
+
+                if let Some(ref q) = search_lower {
+                    if !name.to_lowercase().contains(q) {
+                        continue;
+                    }
+                }
+
+                let is_dir = meta.is_dir();
+                let (mime_type, extension, category) = classify_file(&name, is_dir);
+                items.push(FileEntryDto {
+                    name,
+                    path: format!("/{SHARED_ROOT_SEGMENT}/{}", g.id),
+                    is_dir,
+                    size: if is_dir { 0 } else { meta.len() },
+                    modified_at: format_system_time(meta.modified()),
+                    mime_type,
+                    extension,
+                    category,
+                    permission: Some(g.permission),
+                    shared_by: Some(item.owner_display_name),
+                    grant_id: Some(g.id),
+                });
+            }
+
+            sort_file_entries(&mut items, &query.sort, &query.order);
+            Ok(Json(json!({
+                "path": format!("/{SHARED_ROOT_SEGMENT}"),
+                "scope": "shared_root",
+                "permission": "viewer",
+                "breadcrumbs": [{ "name": "Shared with me", "path": format!("/{SHARED_ROOT_SEGMENT}") }],
+                "items": items,
+                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+            })))
+        }
+        ResolvedScope::SharedGrant {
+            grant,
+            owner,
+            grant_target_canon,
+            subpath,
+            permission,
+        } => {
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Shared item is not a directory"));
+            }
+            let (dir_canon, clean_sub) = resolve_existing(&grant_target_canon, &subpath)?;
+            if !dir_canon.is_dir() {
+                return Err(AppError::bad_request("Path is not a directory"));
+            }
+            let virtual_prefix = if clean_sub == "/" {
+                format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id)
+            } else {
+                format!("/{SHARED_ROOT_SEGMENT}/{}{clean_sub}", grant.id)
+            };
+            let mut items = read_directory_items(
+                &grant_target_canon,
+                &dir_canon,
+                &virtual_prefix,
+                &query.sort,
+                &query.order,
+                query.search.as_deref(),
+            )?;
+            for item in &mut items {
+                item.permission = Some(permission.as_str().to_string());
+                item.shared_by = Some(owner.display_name.clone());
+                item.grant_id = Some(grant.id.clone());
+            }
+            let grant_name = grant_target_canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Shared folder");
+
+            Ok(Json(json!({
+                "path": virtual_prefix,
+                "scope": "shared_item",
+                "permission": permission.as_str(),
+                "sharedBy": owner.display_name,
+                "breadcrumbs": build_shared_breadcrumbs(&grant.id, grant_name, &clean_sub),
+                "items": items,
+                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+            })))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -306,18 +472,57 @@ pub async fn mkdir(
     Json(payload): Json<MkdirPayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let scope = resolve_virtual_scope(&state, &user, &payload.path).await?;
 
-    let (_, target, virtual_path) =
-        resolve_parent_and_new_name(&root_canon, &payload.path, &payload.name)?;
+    let (base_canon, rel_parent, virtual_base_prefix) = match scope {
+        ResolvedScope::Home { root_canon } => {
+            ensure_not_reserved_home_name(&payload.path, &payload.name)?;
+            (root_canon, payload.path.clone(), String::new())
+        }
+        ResolvedScope::SharedVirtualRoot => {
+            return Err(AppError::forbidden(
+                "Cannot create folders directly inside Shared with me",
+            ));
+        }
+        ResolvedScope::SharedGrant {
+            grant,
+            grant_target_canon,
+            subpath,
+            permission,
+            ..
+        } => {
+            if !permission.can_write() {
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
+            }
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Target is not a folder"));
+            }
+            (
+                grant_target_canon,
+                subpath,
+                format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
+            )
+        }
+    };
+
+    let (_, target, rel_created) =
+        resolve_parent_and_new_name(&base_canon, &rel_parent, &payload.name)?;
     if target.exists() {
-        return Err(AppError::conflict("A file or folder with that name already exists"));
+        return Err(AppError::conflict(
+            "A file or folder with that name already exists",
+        ));
     }
     tokio::fs::create_dir(&target).await?;
     apply_ownership(&target, state.config.puid, state.config.pgid);
 
-    Ok((StatusCode::CREATED, Json(json!({ "path": virtual_path }))))
+    let full_virtual = if virtual_base_prefix.is_empty() {
+        rel_created
+    } else {
+        format!("{virtual_base_prefix}{rel_created}")
+    };
+    Ok((StatusCode::CREATED, Json(json!({ "path": full_virtual }))))
 }
 
 #[derive(Deserialize)]
@@ -333,30 +538,93 @@ pub async fn rename(
     Json(payload): Json<RenamePayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let scope = resolve_virtual_scope(&state, &user, &payload.path).await?;
 
-    let (src_path, src_virtual) = resolve_existing_no_follow(&root_canon, &payload.path)?;
-    let segs = parse_safe_segments(&src_virtual)?;
-    let parent_virtual = segments_to_virtual_path(&segs[..segs.len() - 1]);
+    match scope {
+        ResolvedScope::Home { root_canon } => {
+            let (src_path, src_virtual) = resolve_existing_no_follow(&root_canon, &payload.path)?;
+            let segs = parse_safe_segments(&src_virtual)?;
+            let parent_virtual = segments_to_virtual_path(&segs[..segs.len() - 1]);
+            ensure_not_reserved_home_name(&parent_virtual, &payload.new_name)?;
 
-    let (_, dst_path, dst_virtual) =
-        resolve_parent_and_new_name(&root_canon, &parent_virtual, &payload.new_name)?;
+            let (_, dst_path, dst_virtual) =
+                resolve_parent_and_new_name(&root_canon, &parent_virtual, &payload.new_name)?;
 
-    if src_path == dst_path {
-        return Ok(Json(json!({ "path": dst_virtual })));
+            if src_path == dst_path {
+                return Ok(Json(json!({ "path": dst_virtual })));
+            }
+            if dst_path.exists() {
+                return Err(AppError::conflict(
+                    "An item with the new name already exists",
+                ));
+            }
+
+            tokio::fs::rename(&src_path, &dst_path).await?;
+            let _ = state
+                .db
+                .update_shares_path_prefix(&user.id, &src_virtual, &dst_virtual)
+                .await;
+            let _ = state
+                .db
+                .update_grants_path_prefix(&user.id, &src_virtual, &dst_virtual)
+                .await;
+
+            Ok(Json(json!({ "path": dst_virtual })))
+        }
+        ResolvedScope::SharedVirtualRoot => {
+            Err(AppError::forbidden("Cannot rename Shared with me"))
+        }
+        ResolvedScope::SharedGrant {
+            grant,
+            owner,
+            grant_target_canon,
+            subpath,
+            permission,
+        } => {
+            if !permission.can_write() {
+                return Err(AppError::forbidden("Read-only access to this shared item"));
+            }
+            if subpath == "/" {
+                return Err(AppError::forbidden(
+                    "Only the owner can rename the shared root item",
+                ));
+            }
+            let (src_path, src_rel) = resolve_existing_no_follow(&grant_target_canon, &subpath)?;
+            let segs = parse_safe_segments(&src_rel)?;
+            let parent_rel = segments_to_virtual_path(&segs[..segs.len() - 1]);
+            let (_, dst_path, dst_rel) =
+                resolve_parent_and_new_name(&grant_target_canon, &parent_rel, &payload.new_name)?;
+
+            if src_path == dst_path {
+                return Ok(Json(json!({
+                    "path": format!("/{SHARED_ROOT_SEGMENT}/{}{dst_rel}", grant.id)
+                })));
+            }
+            if dst_path.exists() {
+                return Err(AppError::conflict(
+                    "An item with the new name already exists",
+                ));
+            }
+
+            tokio::fs::rename(&src_path, &dst_path).await?;
+
+            // Keep owner's share/grant paths in sync if nested items were shared
+            let owner_old = format!("{}{src_rel}", grant.file_path.trim_end_matches('/'));
+            let owner_new = format!("{}{dst_rel}", grant.file_path.trim_end_matches('/'));
+            let _ = state
+                .db
+                .update_shares_path_prefix(&owner.id, &owner_old, &owner_new)
+                .await;
+            let _ = state
+                .db
+                .update_grants_path_prefix(&owner.id, &owner_old, &owner_new)
+                .await;
+
+            Ok(Json(json!({
+                "path": format!("/{SHARED_ROOT_SEGMENT}/{}{dst_rel}", grant.id)
+            })))
+        }
     }
-    if dst_path.exists() {
-        return Err(AppError::conflict("An item with the new name already exists"));
-    }
-
-    tokio::fs::rename(&src_path, &dst_path).await?;
-    let _ = state
-        .db
-        .update_shares_path_prefix(&user.id, &src_virtual, &dst_virtual)
-        .await;
-
-    Ok(Json(json!({ "path": dst_virtual })))
 }
 
 #[derive(Deserialize)]
@@ -374,6 +642,13 @@ pub async fn move_items(
     let root = user_root_dir(&state.config, &user);
     let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
 
+    let dst_scope = resolve_virtual_scope(&state, &user, &payload.destination).await?;
+    if !matches!(dst_scope, ResolvedScope::Home { .. }) {
+        return Err(AppError::forbidden(
+            "Moving items into or out of shared folders is not supported (use Copy instead)",
+        ));
+    }
+
     let (dst_dir, dst_virtual_dir) = resolve_existing(&root_canon, &payload.destination)?;
     if !dst_dir.is_dir() {
         return Err(AppError::bad_request("Destination is not a directory"));
@@ -381,6 +656,13 @@ pub async fn move_items(
 
     let mut moved = 0usize;
     for src_rel in &payload.sources {
+        let src_scope = resolve_virtual_scope(&state, &user, src_rel).await?;
+        if !matches!(src_scope, ResolvedScope::Home { .. }) {
+            return Err(AppError::forbidden(
+                "Only items inside your own Home can be moved",
+            ));
+        }
+
         let (src_path, src_virtual) = resolve_existing_no_follow(&root_canon, src_rel)?;
         let file_name = src_path
             .file_name()
@@ -388,7 +670,8 @@ pub async fn move_items(
             .ok_or_else(|| AppError::bad_request("Invalid source name"))?
             .to_string();
 
-        // Prevent moving a folder into itself or a descendant
+        ensure_not_reserved_home_name(&dst_virtual_dir, &file_name)?;
+
         let src_prefix = format!("{}/", src_virtual.trim_end_matches('/'));
         if dst_virtual_dir == src_virtual || dst_virtual_dir.starts_with(&src_prefix) {
             return Err(AppError::bad_request(
@@ -406,7 +689,14 @@ pub async fn move_items(
             )));
         }
 
-        move_path_safe(&src_path, &dst_path, &root_canon, state.config.puid, state.config.pgid).await?;
+        move_path_safe(
+            &src_path,
+            &dst_path,
+            &root_canon,
+            state.config.puid,
+            state.config.pgid,
+        )
+        .await?;
         let new_virtual = if dst_virtual_dir == "/" {
             format!("/{file_name}")
         } else {
@@ -415,6 +705,10 @@ pub async fn move_items(
         let _ = state
             .db
             .update_shares_path_prefix(&user.id, &src_virtual, &new_virtual)
+            .await;
+        let _ = state
+            .db
+            .update_grants_path_prefix(&user.id, &src_virtual, &new_virtual)
             .await;
         moved += 1;
     }
@@ -487,34 +781,71 @@ pub async fn copy_items(
     Json(payload): Json<MultiTargetPayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let home_root = ensure_root_canon(
+        &user_root_dir(&state.config, &user),
+        state.config.puid,
+        state.config.pgid,
+    )?;
 
-    let (dst_dir, dst_virtual_dir) = resolve_existing(&root_canon, &payload.destination)?;
+    let dst_scope = resolve_virtual_scope(&state, &user, &payload.destination).await?;
+    if !matches!(dst_scope, ResolvedScope::Home { .. }) {
+        return Err(AppError::forbidden(
+            "Destination must be inside your own Home directory",
+        ));
+    }
+
+    let (dst_dir, dst_virtual_dir) = resolve_existing(&home_root, &payload.destination)?;
     if !dst_dir.is_dir() {
         return Err(AppError::bad_request("Destination is not a directory"));
     }
 
     let mut copied = 0usize;
     for src_rel in &payload.sources {
-        let (src_path, src_virtual) = resolve_existing(&root_canon, src_rel)?;
-        let src_prefix = format!("{}/", src_virtual.trim_end_matches('/'));
-        if src_path.is_dir()
-            && (dst_virtual_dir == src_virtual || dst_virtual_dir.starts_with(&src_prefix))
-        {
-            return Err(AppError::bad_request(
-                "Cannot copy a folder into itself or a subfolder",
-            ));
+        // Copying FROM a shared item (even as Viewer) INTO your own Home IS allowed!
+        let (src_root, src_path, is_same_home, src_virtual) =
+            match resolve_virtual_scope(&state, &user, src_rel).await? {
+                ResolvedScope::Home { root_canon } => {
+                    let (p, v) = resolve_existing(&root_canon, src_rel)?;
+                    (root_canon, p, true, v)
+                }
+                ResolvedScope::SharedVirtualRoot => {
+                    return Err(AppError::bad_request("Cannot copy the virtual Shared root"));
+                }
+                ResolvedScope::SharedGrant {
+                    grant_target_canon,
+                    subpath,
+                    ..
+                } => {
+                    let (p, _) = resolve_existing(&grant_target_canon, &subpath)?;
+                    (grant_target_canon, p, false, String::new())
+                }
+            };
+
+        if is_same_home && src_path.is_dir() {
+            let src_prefix = format!("{}/", src_virtual.trim_end_matches('/'));
+            if dst_virtual_dir == src_virtual || dst_virtual_dir.starts_with(&src_prefix) {
+                return Err(AppError::bad_request(
+                    "Cannot copy a folder into itself or a subfolder",
+                ));
+            }
         }
 
         let orig_name = src_path
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| AppError::bad_request("Invalid source name"))?;
+        ensure_not_reserved_home_name(&dst_virtual_dir, orig_name)?;
         let new_name = unique_copy_name(&dst_dir, orig_name);
         let dst_path = dst_dir.join(new_name);
 
-        copy_recursive_safe(&src_path, &dst_path, &root_canon, state.config.puid, state.config.pgid).await?;
+        copy_recursive_safe(
+            &src_path,
+            &dst_path,
+            &src_root,
+            state.config.puid,
+            state.config.pgid,
+        )
+        .await?;
         copied += 1;
     }
 
@@ -547,7 +878,11 @@ async fn copy_recursive_safe(
             while let Some(entry) = rd.next_entry().await? {
                 let child_src = entry.path();
                 let child_dst = cur_dst.join(entry.file_name());
-                let is_symlink = entry.file_type().await.map(|t| t.is_symlink()).unwrap_or(false);
+                let is_symlink = entry
+                    .file_type()
+                    .await
+                    .map(|t| t.is_symlink())
+                    .unwrap_or(false);
                 if is_symlink && !is_symlink_within_root(root_canon, &child_src) {
                     continue;
                 }
@@ -572,18 +907,60 @@ pub async fn delete_files(
     Json(payload): Json<DeletePayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
 
     let mut deleted = 0usize;
     for rel in &payload.paths {
-        let (target, virtual_path) = resolve_existing_no_follow(&root_canon, rel)?;
-        delete_no_follow(&target).await?;
-        let _ = state
-            .db
-            .delete_shares_under_path(&user.id, &virtual_path)
-            .await;
-        deleted += 1;
+        match resolve_virtual_scope(&state, &user, rel).await? {
+            ResolvedScope::Home { root_canon } => {
+                let (target, virtual_path) = resolve_existing_no_follow(&root_canon, rel)?;
+                delete_no_follow(&target).await?;
+                let _ = state
+                    .db
+                    .delete_shares_under_path(&user.id, &virtual_path)
+                    .await;
+                let _ = state
+                    .db
+                    .delete_grants_under_path(&user.id, &virtual_path)
+                    .await;
+                deleted += 1;
+            }
+            ResolvedScope::SharedVirtualRoot => {
+                return Err(AppError::forbidden("Cannot delete Shared with me"));
+            }
+            ResolvedScope::SharedGrant {
+                grant,
+                owner,
+                grant_target_canon,
+                subpath,
+                permission,
+            } => {
+                if subpath == "/" {
+                    // Deleting the top-level shared item removes your grant ("leave share") without touching owner's file!
+                    state.db.delete_file_grant(&grant.id).await?;
+                    deleted += 1;
+                } else {
+                    if !permission.can_write() {
+                        return Err(AppError::forbidden(
+                            "Read-only access to this shared folder",
+                        ));
+                    }
+                    let (target, rel_inside) =
+                        resolve_existing_no_follow(&grant_target_canon, &subpath)?;
+                    delete_no_follow(&target).await?;
+                    let owner_path =
+                        format!("{}{rel_inside}", grant.file_path.trim_end_matches('/'));
+                    let _ = state
+                        .db
+                        .delete_shares_under_path(&owner.id, &owner_path)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_grants_under_path(&owner.id, &owner_path)
+                        .await;
+                    deleted += 1;
+                }
+            }
+        }
     }
 
     Ok(Json(json!({ "deleted": deleted })))
@@ -631,7 +1008,6 @@ pub async fn stream_file_with_range(
         .to_string();
     let disp = content_disposition_header(if inline { "inline" } else { "attachment" }, filename);
 
-    // Parse Range header (e.g. `bytes=0-1023`, `bytes=100-`, `bytes=-500`)
     if let Some(range_raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         if let Some((start, end)) = parse_byte_range(range_raw, total_size) {
             if start >= total_size || start > end {
@@ -646,10 +1022,21 @@ pub async fn stream_file_with_range(
             let mut resp = Response::new(Body::from_stream(stream));
             *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
             let h = resp.headers_mut();
-            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")));
-            h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment")));
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(&mime)
+                    .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+            );
+            h.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disp)
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            );
             h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&chunk_len.to_string()).unwrap());
+            h.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&chunk_len.to_string()).unwrap(),
+            );
             h.insert(
                 header::CONTENT_RANGE,
                 HeaderValue::from_str(&format!("bytes {start}-{end}/{total_size}")).unwrap(),
@@ -665,10 +1052,20 @@ pub async fn stream_file_with_range(
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")));
-    h.insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment")));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
     h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(&total_size.to_string()).unwrap());
+    h.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&total_size.to_string()).unwrap(),
+    );
     Ok(resp)
 }
 
@@ -699,16 +1096,37 @@ fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
     }
 }
 
+async fn resolve_readable_target(
+    state: &AppState,
+    user: &crate::db::User,
+    path: &str,
+) -> AppResult<(PathBuf, PathBuf)> {
+    match resolve_virtual_scope(state, user, path).await? {
+        ResolvedScope::Home { root_canon } => {
+            let (target, _) = resolve_existing(&root_canon, path)?;
+            Ok((root_canon, target))
+        }
+        ResolvedScope::SharedVirtualRoot => {
+            Err(AppError::bad_request("Select a specific shared item"))
+        }
+        ResolvedScope::SharedGrant {
+            grant_target_canon,
+            subpath,
+            ..
+        } => {
+            let (target, _) = resolve_existing(&grant_target_canon, &subpath)?;
+            Ok((grant_target_canon, target))
+        }
+    }
+}
+
 pub async fn download_file(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<PathQuery>,
 ) -> AppResult<Response> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
-
-    let (target, _) = resolve_existing(&root_canon, &query.path)?;
+    let (root_canon, target) = resolve_readable_target(&state, &user, &query.path).await?;
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -736,10 +1154,7 @@ pub async fn preview_file(
     Query(query): Query<PathQuery>,
 ) -> AppResult<Response> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
-
-    let (target, _) = resolve_existing(&root_canon, &query.path)?;
+    let (_, target) = resolve_readable_target(&state, &user, &query.path).await?;
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -760,16 +1175,15 @@ pub async fn download_zip(
     Json(payload): Json<ZipPayload>,
 ) -> AppResult<Response> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
-
     if payload.paths.is_empty() {
         return Err(AppError::bad_request("No paths selected for ZIP download"));
     }
 
     let mut sources = Vec::new();
+    let mut base_root = state.config.data_dir.clone();
     for rel in &payload.paths {
-        let (target, _) = resolve_existing(&root_canon, rel)?;
+        let (root_canon, target) = resolve_readable_target(&state, &user, rel).await?;
+        base_root = root_canon;
         let name = target
             .file_name()
             .and_then(|n| n.to_str())
@@ -782,13 +1196,20 @@ pub async fn download_zip(
         });
     }
 
+    // Use common data_dir canonical root when zipping multiple shared items across owners
+    let zip_guard_root = if payload.paths.len() > 1 {
+        std::fs::canonicalize(&state.config.data_dir).unwrap_or(base_root)
+    } else {
+        base_root
+    };
+
     let archive_name = if sources.len() == 1 {
         format!("{}.zip", sources[0].zip_name)
     } else {
-        "mydrive-download.zip".to_string()
+        "ferrodrive-download.zip".to_string()
     };
 
-    stream_zip_response(root_canon, sources, archive_name)
+    stream_zip_response(zip_guard_root, sources, archive_name)
 }
 
 pub fn stream_zip_response(
@@ -810,7 +1231,10 @@ pub fn stream_zip_response(
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
     h.insert(
         header::CONTENT_DISPOSITION,
         HeaderValue::from_str(&disp).unwrap_or_else(|_| HeaderValue::from_static("attachment")),

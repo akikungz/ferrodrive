@@ -12,13 +12,16 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 
-use crate::auth::{get_authenticated_user, user_root_dir};
+use crate::auth::get_authenticated_user;
 use crate::db::UploadSession;
 use crate::error::{AppError, AppResult};
 use crate::routes::files::is_cross_device_error;
+use crate::security::access::{
+    ensure_not_reserved_home_name, resolve_virtual_scope, ResolvedScope, SHARED_ROOT_SEGMENT,
+};
 use crate::security::path::{
-    apply_ownership, ensure_root_canon, parse_safe_segments, resolve_existing,
-    resolve_parent_and_new_name, segments_to_virtual_path, validate_entry_name,
+    apply_ownership, parse_safe_segments, resolve_existing, resolve_parent_and_new_name,
+    segments_to_virtual_path, validate_entry_name,
 };
 use crate::state::AppState;
 
@@ -36,14 +39,52 @@ pub struct InitUploadPayload {
     pub total_chunks: i64,
 }
 
+async fn resolve_writable_upload_target(
+    state: &AppState,
+    user: &crate::db::User,
+    target_dir: &str,
+) -> AppResult<(PathBuf, String, String)> {
+    match resolve_virtual_scope(state, user, target_dir).await? {
+        ResolvedScope::Home { root_canon } => {
+            let (_, virtual_dir) = resolve_existing(&root_canon, target_dir)?;
+            Ok((root_canon, virtual_dir, String::new()))
+        }
+        ResolvedScope::SharedVirtualRoot => Err(AppError::forbidden(
+            "Cannot upload directly into Shared with me",
+        )),
+        ResolvedScope::SharedGrant {
+            grant,
+            grant_target_canon,
+            subpath,
+            permission,
+            ..
+        } => {
+            if !permission.can_write() {
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
+            }
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Target is not a directory"));
+            }
+            Ok((
+                grant_target_canon,
+                subpath,
+                format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
+            ))
+        }
+    }
+}
+
 pub async fn init_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(payload): Json<InitUploadPayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let (base_canon, rel_dir, virtual_prefix) =
+        resolve_writable_upload_target(&state, &user, &payload.target_dir).await?;
+    let _ = resolve_existing(&base_canon, &rel_dir)?;
 
     if payload.total_size < 0 {
         return Err(AppError::bad_request("totalSize must be non-negative"));
@@ -53,7 +94,6 @@ pub async fn init_upload(
     }
 
     let valid_name = validate_entry_name(&payload.filename)?.to_string();
-    let (_, target_virtual_dir) = resolve_existing(&root_canon, &payload.target_dir)?;
 
     // Validate optional relative path (for folder uploads)
     let clean_rel = if let Some(ref rel) = payload.relative_path {
@@ -61,9 +101,15 @@ pub async fn init_upload(
         if segs.is_empty() {
             None
         } else {
+            if virtual_prefix.is_empty() && rel_dir == "/" {
+                ensure_not_reserved_home_name("/", &segs[0])?;
+            }
             Some(segs.join("/"))
         }
     } else {
+        if virtual_prefix.is_empty() && rel_dir == "/" {
+            ensure_not_reserved_home_name("/", &valid_name)?;
+        }
         None
     };
 
@@ -71,13 +117,21 @@ pub async fn init_upload(
     let dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
     tokio::fs::create_dir_all(&dir).await?;
 
+    let stored_target_dir = if virtual_prefix.is_empty() {
+        rel_dir
+    } else if rel_dir == "/" {
+        virtual_prefix
+    } else {
+        format!("{virtual_prefix}{rel_dir}")
+    };
+
     let expires_at = (Utc::now() + Duration::hours(24)).to_rfc3339();
     state
         .db
         .create_upload_session(&UploadSession {
             id: upload_id.clone(),
             user_id: user.id,
-            target_dir: target_virtual_dir,
+            target_dir: stored_target_dir,
             relative_path: clean_rel,
             filename: valid_name,
             total_size: payload.total_size,
@@ -107,7 +161,9 @@ pub async fn upload_chunk(
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
     if session.user_id != user.id {
-        return Err(AppError::forbidden("Not authorized for this upload session"));
+        return Err(AppError::forbidden(
+            "Not authorized for this upload session",
+        ));
     }
     if index as i64 >= session.total_chunks {
         return Err(AppError::bad_request("Chunk index out of bounds"));
@@ -144,22 +200,22 @@ pub async fn complete_upload(
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
     if session.user_id != user.id {
-        return Err(AppError::forbidden("Not authorized for this upload session"));
+        return Err(AppError::forbidden(
+            "Not authorized for this upload session",
+        ));
     }
 
-    let root = user_root_dir(&state.config, &user);
-    let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let (root_canon, rel_target_dir, virtual_prefix) =
+        resolve_writable_upload_target(&state, &user, &session.target_dir).await?;
 
-    // Determine final parent directory and filename (handling folder upload relativePath safely)
     let (final_parent_virtual, final_name) = if let Some(ref rel) = session.relative_path {
-        let mut base_segs = parse_safe_segments(&session.target_dir)?;
+        let mut base_segs = parse_safe_segments(&rel_target_dir)?;
         let rel_segs = parse_safe_segments(rel)?;
         if rel_segs.is_empty() {
-            (session.target_dir.clone(), session.filename.clone())
+            (rel_target_dir.clone(), session.filename.clone())
         } else {
             let file_seg = rel_segs[rel_segs.len() - 1].clone();
             base_segs.extend(rel_segs[..rel_segs.len() - 1].iter().cloned());
-            // Create any intermediate subdirectories safely inside user root
             let mut walk = root_canon.clone();
             for seg in &base_segs {
                 walk.push(seg);
@@ -179,16 +235,15 @@ pub async fn complete_upload(
             (segments_to_virtual_path(&base_segs), file_seg)
         }
     } else {
-        (session.target_dir.clone(), session.filename.clone())
+        (rel_target_dir.clone(), session.filename.clone())
     };
 
-    let (parent_canon, final_target, final_virtual) =
+    let (parent_canon, final_target, final_rel_virtual) =
         resolve_parent_and_new_name(&root_canon, &final_parent_virtual, &final_name)?;
 
     let temp_dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
     let assembled_path = temp_dir.join("assembled.tmp");
 
-    // Verify all chunks exist and assemble sequentially into temp_dir
     let mut out = tokio::fs::File::create(&assembled_path).await?;
     let mut written_total: i64 = 0;
     let mut buf = vec![0u8; 256 * 1024];
@@ -220,7 +275,6 @@ pub async fn complete_upload(
         )));
     }
 
-    // Move atomically to destination. Handles cross-dataset ZFS EXDEV cleanly!
     match tokio::fs::rename(&assembled_path, &final_target).await {
         Ok(()) => {
             apply_ownership(&final_target, state.config.puid, state.config.pgid);
@@ -248,12 +302,17 @@ pub async fn complete_upload(
         Err(e) => return Err(AppError::from(e)),
     }
 
-    // Cleanup temp upload chunks and DB session
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     let _ = state.db.delete_upload_session(&upload_id).await;
 
+    let full_virtual = if virtual_prefix.is_empty() {
+        final_rel_virtual
+    } else {
+        format!("{virtual_prefix}{final_rel_virtual}")
+    };
+
     Ok(Json(json!({
-        "path": final_virtual,
+        "path": full_virtual,
         "size": written_total,
     })))
 }
@@ -266,7 +325,9 @@ pub async fn cancel_upload(
     let user = get_authenticated_user(&state, &headers).await?;
     if let Some(session) = state.db.get_upload_session(&upload_id).await? {
         if session.user_id != user.id {
-            return Err(AppError::forbidden("Not authorized for this upload session"));
+            return Err(AppError::forbidden(
+                "Not authorized for this upload session",
+            ));
         }
         let _ = state.db.delete_upload_session(&upload_id).await;
     }

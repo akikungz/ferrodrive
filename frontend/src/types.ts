@@ -2,6 +2,8 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 export type ViewMode = 'list' | 'grid';
 export type SortField = 'name' | 'size' | 'modified';
 export type SortOrder = 'asc' | 'desc';
+export type AccessPermission = 'owner' | 'editor' | 'viewer';
+export type FileScope = 'home' | 'shared_root' | 'shared_item';
 
 export type FileCategory =
   | 'folder'
@@ -23,13 +25,18 @@ export interface UserProfile {
   username: string;
   email: string | null;
   displayName: string;
-  authProvider: 'local' | 'oidc';
+  authProvider: 'local' | 'oidc' | 'ldap';
+  role?: 'admin' | 'user';
+  rootFolder?: string;
+  groups?: string[];
   preferences: UserPreferences;
 }
 
 export interface AuthMode {
+  appName?: string;
   oidcEnabled: boolean;
   localEnabled: boolean;
+  allowPublicShares?: boolean;
   userIsolationMode: 'per_user' | 'shared';
 }
 
@@ -37,6 +44,20 @@ export interface AuthMeResponse {
   authenticated: boolean;
   user?: UserProfile;
   mode: AuthMode;
+}
+
+export interface AuthProviderOption {
+  id: string;
+  kind: 'oidc' | 'ldap' | 'local';
+  label: string;
+}
+
+export interface AuthProvidersResponse {
+  appName: string;
+  passwordProviders: AuthProviderOption[];
+  ssoProviders: AuthProviderOption[];
+  allowPublicShares: boolean;
+  userIsolationMode: string;
 }
 
 export interface BreadcrumbItem {
@@ -53,6 +74,9 @@ export interface FileItem {
   mimeType: string;
   extension: string;
   category: FileCategory;
+  permission?: AccessPermission;
+  sharedBy?: string;
+  grantId?: string;
 }
 
 export interface StorageInfo {
@@ -62,6 +86,9 @@ export interface StorageInfo {
 
 export interface ListFilesResponse {
   path: string;
+  scope?: FileScope;
+  permission?: AccessPermission;
+  sharedBy?: string;
   breadcrumbs: BreadcrumbItem[];
   items: FileItem[];
   storage: StorageInfo;
@@ -89,6 +116,90 @@ export interface ShareItem {
   expiresAt: string | null;
   maxDownloads: number | null;
   downloadCount: number;
+  createdAt: string;
+}
+
+export interface DirectoryUserDto {
+  id: string;
+  username: string;
+  displayName: string;
+  email: string | null;
+  authProvider: string;
+}
+
+export interface FileGrantDto {
+  id: string;
+  ownerId: string;
+  ownerUsername: string;
+  ownerDisplayName: string;
+  granteeUserId: string;
+  granteeUsername: string;
+  granteeDisplayName: string;
+  granteeEmail: string | null;
+  filePath: string;
+  name: string;
+  isDir: boolean;
+  permission: 'viewer' | 'editor';
+  createdAt: string;
+}
+
+export interface RuntimeSettingsDto {
+  appName: string;
+  appBaseUrl: string;
+  localAuthEnabled: boolean;
+  allowPublicShares: boolean;
+}
+
+export interface OidcConfigDto {
+  issuerUrl: string;
+  clientId: string;
+  scopes: string;
+  redirectUrl?: string | null;
+  usernameClaim: string;
+  groupsClaim: string;
+  allowedGroup?: string | null;
+  adminGroup?: string | null;
+}
+
+export interface LdapConfigDto {
+  url: string;
+  startTls: boolean;
+  skipTlsVerify: boolean;
+  bindDn: string;
+  directBindTemplate: string;
+  userBaseDn: string;
+  userFilter: string;
+  attrUsername: string;
+  attrDisplayName: string;
+  attrEmail: string;
+  attrGroups: string;
+  allowedGroup?: string | null;
+  adminGroup?: string | null;
+}
+
+export interface IdentityProviderDto {
+  id: string;
+  name: string;
+  kind: 'oidc' | 'ldap';
+  enabled: boolean;
+  priority: number;
+  config: OidcConfigDto | LdapConfigDto | Record<string, any>;
+  hasSecret: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminUserDto {
+  id: string;
+  username: string;
+  displayName: string;
+  email: string | null;
+  authProvider: 'local' | 'oidc' | 'ldap';
+  idpId: string | null;
+  rootFolder: string;
+  role: 'admin' | 'user';
+  disabled: boolean;
+  groups: string[];
   createdAt: string;
 }
 

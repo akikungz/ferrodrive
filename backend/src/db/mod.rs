@@ -1,5 +1,7 @@
 pub mod sqlite;
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +43,10 @@ pub struct User {
     pub auth_provider: String,
     pub password_hash: Option<String>,
     pub root_folder: String,
+    pub role: String,
+    pub disabled: bool,
+    pub groups_json: String,
+    pub idp_id: Option<String>,
     pub preferences_json: String,
     pub created_at: String,
 }
@@ -48,6 +54,14 @@ pub struct User {
 impl User {
     pub fn preferences(&self) -> UserPreferences {
         serde_json::from_str(&self.preferences_json).unwrap_or_default()
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.role.eq_ignore_ascii_case("admin")
+    }
+
+    pub fn groups(&self) -> Vec<String> {
+        serde_json::from_str(&self.groups_json).unwrap_or_default()
     }
 }
 
@@ -61,6 +75,7 @@ pub struct Session {
 #[derive(Debug, Clone)]
 pub struct OidcState {
     pub state: String,
+    pub provider_id: String,
     pub code_verifier: String,
     pub nonce: String,
     pub expires_at: String,
@@ -99,13 +114,71 @@ pub struct Share {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct IdentityProviderRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "oidc" | "ldap"
+    pub enabled: bool,
+    pub priority: i64,
+    pub config_json: String,
+    pub secret_enc: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileGrant {
+    pub id: String,
+    pub owner_id: String,
+    pub grantee_user_id: String,
+    pub file_path: String,
+    pub is_dir: bool,
+    pub permission: String, // "viewer" | "editor"
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileGrantWithUsers {
+    pub grant: FileGrant,
+    pub owner_username: String,
+    pub owner_display_name: String,
+    pub grantee_username: String,
+    pub grantee_display_name: String,
+    pub grantee_email: Option<String>,
+}
+
 #[async_trait]
 pub trait MetadataRepository: Send + Sync {
     // Users
     async fn find_user_by_id(&self, id: &str) -> AppResult<Option<User>>;
     async fn find_user_by_subject(&self, subject: &str) -> AppResult<Option<User>>;
+    async fn find_user_by_root_folder(&self, folder: &str) -> AppResult<Option<User>>;
+    async fn list_users(&self) -> AppResult<Vec<User>>;
+    async fn search_users(&self, query: &str, exclude_user_id: &str) -> AppResult<Vec<User>>;
     async fn upsert_user(&self, user: &User) -> AppResult<()>;
     async fn update_user_preferences(&self, user_id: &str, prefs_json: &str) -> AppResult<()>;
+    async fn update_user_admin_fields(
+        &self,
+        user_id: &str,
+        role: &str,
+        disabled: bool,
+    ) -> AppResult<bool>;
+    async fn update_user_password(&self, user_id: &str, password_hash: &str) -> AppResult<bool>;
+    async fn delete_user(&self, user_id: &str) -> AppResult<bool>;
+
+    // Runtime app settings
+    async fn get_all_settings(&self) -> AppResult<HashMap<String, String>>;
+    async fn set_setting(&self, key: &str, value: &str, updated_at: &str) -> AppResult<()>;
+
+    // Identity providers (OIDC / LDAP)
+    async fn list_identity_providers(
+        &self,
+        enabled_only: bool,
+    ) -> AppResult<Vec<IdentityProviderRecord>>;
+    async fn get_identity_provider(&self, id: &str) -> AppResult<Option<IdentityProviderRecord>>;
+    async fn upsert_identity_provider(&self, rec: &IdentityProviderRecord) -> AppResult<()>;
+    async fn delete_identity_provider(&self, id: &str) -> AppResult<bool>;
 
     // Sessions
     async fn create_session(&self, session: &Session) -> AppResult<()>;
@@ -125,7 +198,7 @@ pub trait MetadataRepository: Send + Sync {
     async fn delete_upload_session(&self, id: &str) -> AppResult<()>;
     async fn list_expired_uploads(&self, now_iso: &str) -> AppResult<Vec<String>>;
 
-    // Shares
+    // Public shares
     async fn create_share(&self, share: &Share) -> AppResult<()>;
     async fn get_share_by_token(&self, token: &str) -> AppResult<Option<Share>>;
     async fn list_shares_by_owner(
@@ -134,7 +207,11 @@ pub trait MetadataRepository: Send + Sync {
         file_path_filter: Option<&str>,
     ) -> AppResult<Vec<Share>>;
     async fn delete_share(&self, id: &str, owner_id: &str) -> AppResult<bool>;
-    async fn increment_share_downloads(&self, id: &str, max_downloads: Option<i64>) -> AppResult<bool>;
+    async fn increment_share_downloads(
+        &self,
+        id: &str,
+        max_downloads: Option<i64>,
+    ) -> AppResult<bool>;
     async fn update_shares_path_prefix(
         &self,
         owner_id: &str,
@@ -142,4 +219,25 @@ pub trait MetadataRepository: Send + Sync {
         new_path: &str,
     ) -> AppResult<()>;
     async fn delete_shares_under_path(&self, owner_id: &str, target_path: &str) -> AppResult<()>;
+
+    // Internal user-to-user file access grants
+    async fn upsert_file_grant(&self, grant: &FileGrant) -> AppResult<FileGrant>;
+    async fn get_file_grant(&self, id: &str) -> AppResult<Option<FileGrant>>;
+    async fn list_grants_by_owner(
+        &self,
+        owner_id: &str,
+        file_path_filter: Option<&str>,
+    ) -> AppResult<Vec<FileGrantWithUsers>>;
+    async fn list_grants_for_grantee(
+        &self,
+        grantee_user_id: &str,
+    ) -> AppResult<Vec<FileGrantWithUsers>>;
+    async fn delete_file_grant(&self, id: &str) -> AppResult<bool>;
+    async fn update_grants_path_prefix(
+        &self,
+        owner_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> AppResult<()>;
+    async fn delete_grants_under_path(&self, owner_id: &str, target_path: &str) -> AppResult<()>;
 }

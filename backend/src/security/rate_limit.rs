@@ -43,7 +43,12 @@ impl RateLimiter {
         if deque.len() >= self.max_requests {
             let retry_after = deque
                 .front()
-                .map(|&f| self.window.saturating_sub(now.duration_since(f)).as_secs().max(1))
+                .map(|&f| {
+                    self.window
+                        .saturating_sub(now.duration_since(f))
+                        .as_secs()
+                        .max(1)
+                })
                 .unwrap_or(self.window.as_secs());
             return Err(retry_after);
         }
@@ -78,10 +83,7 @@ fn client_ip(headers: &HeaderMap, connect_info: Option<&ConnectInfo<SocketAddr>>
             return ip.to_string();
         }
     }
-    if let Some(xff) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
         if let Some(first) = xff.split(',').next() {
             let ip = first.trim();
             if !ip.is_empty() {

@@ -33,7 +33,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=backend-builder /app/backend/target/release/mydrive /usr/local/bin/mydrive
+COPY --from=backend-builder /app/backend/target/release/ferrodrive /usr/local/bin/ferrodrive
 
 RUN mkdir -p /data /opt/mydrive/config /opt/mydrive/db /opt/mydrive/temp
 
@@ -47,4 +47,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD curl -fsS http://127.0.0.1:${APP_PORT}/api/health || exit 1
 
-ENTRYPOINT ["/usr/local/bin/mydrive"]
+ENTRYPOINT ["/usr/local/bin/ferrodrive"]

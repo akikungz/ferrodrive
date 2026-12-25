@@ -97,12 +97,13 @@ pub async fn list_shares(
     Query(query): Query<ListSharesQuery>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
+    let base_url = state.effective_base_url(&headers).await;
     let filter = query.path.as_deref().filter(|p| !p.is_empty());
     let shares = state.db.list_shares_by_owner(&user.id, filter).await?;
     let list: Vec<serde_json::Value> = shares
         .iter()
         .filter(|s| !share_is_expired(s))
-        .map(|s| share_to_json(s, &state.config.app_base_url))
+        .map(|s| share_to_json(s, &base_url))
         .collect();
     Ok(Json(json!({ "shares": list })))
 }
@@ -122,12 +123,20 @@ pub async fn create_share(
     Json(payload): Json<CreateSharePayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
+    if !state.runtime_settings.read().await.allow_public_shares {
+        return Err(AppError::forbidden(
+            "Public share links are currently disabled by the administrator",
+        ));
+    }
+    let base_url = state.effective_base_url(&headers).await;
     let root = user_root_dir(&state.config, &user);
     let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
 
     let (target, virtual_path) = resolve_existing(&root_canon, &payload.path)?;
     if virtual_path == "/" {
-        return Err(AppError::bad_request("Sharing the entire root directory is not allowed"));
+        return Err(AppError::bad_request(
+            "Sharing the entire root directory is not allowed",
+        ));
     }
 
     let expires_at = if let Some(ref raw) = payload.expires_at {
@@ -169,7 +178,7 @@ pub async fn create_share(
     };
 
     state.db.create_share(&share).await?;
-    Ok(Json(share_to_json(&share, &state.config.app_base_url)))
+    Ok(Json(share_to_json(&share, &base_url)))
 }
 
 pub async fn delete_share(
@@ -212,7 +221,9 @@ pub async fn get_public_share(
         return Err(AppError::gone("This share link has expired"));
     }
     if share_reached_limit(&share) {
-        return Err(AppError::gone("This share link has reached its download limit"));
+        return Err(AppError::gone(
+            "This share link has reached its download limit",
+        ));
     }
 
     let name = Path::new(&share.file_path)
@@ -310,7 +321,9 @@ pub async fn verify_public_share(
         return Err(AppError::gone("This share link has expired"));
     }
     if share_reached_limit(&share) {
-        return Err(AppError::gone("This share link has reached its download limit"));
+        return Err(AppError::gone(
+            "This share link has reached its download limit",
+        ));
     }
 
     if let Some(ref hash) = share.password_hash {
@@ -370,10 +383,14 @@ pub async fn download_public_share(
             .increment_share_downloads(&share.id, share.max_downloads)
             .await?;
         if !allowed {
-            return Err(AppError::gone("This share link has reached its download limit"));
+            return Err(AppError::gone(
+                "This share link has reached its download limit",
+            ));
         }
     } else if share_reached_limit(&share) {
-        return Err(AppError::gone("This share link has reached its download limit"));
+        return Err(AppError::gone(
+            "This share link has reached its download limit",
+        ));
     }
 
     let owner = state

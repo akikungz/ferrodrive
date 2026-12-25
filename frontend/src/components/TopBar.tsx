@@ -3,6 +3,7 @@ import {
   Cloud,
   FolderPlus,
   FolderUp,
+  KeyRound,
   LayoutGrid,
   Link2,
   List,
@@ -10,6 +11,7 @@ import {
   Monitor,
   Moon,
   Search,
+  Settings,
   Sun,
   Upload,
   X,
@@ -18,7 +20,9 @@ import { formatBytes } from '../api';
 import type { StorageInfo, ThemeMode, UserProfile, ViewMode } from '../types';
 
 interface TopBarProps {
+  appName: string;
   user: UserProfile;
+  canWrite: boolean;
   search: string;
   onSearchChange: (val: string) => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
@@ -32,11 +36,15 @@ interface TopBarProps {
   onUploadFolder: () => void;
   onNewFolder: () => void;
   onOpenShares: () => void;
+  onOpenAdmin: () => void;
+  onOpenChangePassword: () => void;
   onLogout: () => void;
 }
 
 export function TopBar({
+  appName,
   user,
+  canWrite,
   search,
   onSearchChange,
   searchInputRef,
@@ -50,6 +58,8 @@ export function TopBar({
   onUploadFolder,
   onNewFolder,
   onOpenShares,
+  onOpenAdmin,
+  onOpenChangePassword,
   onLogout,
 }: TopBarProps) {
   const [uploadMenuOpen, setUploadMenuOpen] = useState(false);
@@ -77,6 +87,13 @@ export function TopBar({
     .slice(0, 2)
     .toUpperCase();
 
+  const providerBadge =
+    user.authProvider === 'oidc'
+      ? 'OIDC SSO'
+      : user.authProvider === 'ldap'
+      ? 'LDAP'
+      : 'Local';
+
   return (
     <header className="sticky top-0 z-30 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md">
       <div className="h-full px-3 sm:px-5 flex items-center gap-2 sm:gap-4">
@@ -84,13 +101,13 @@ export function TopBar({
         <button
           onClick={onGoHome}
           className="flex items-center gap-2 shrink-0 rounded-lg px-1.5 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-          title="Go to Home"
+          title="Go to My Home"
         >
           <span className="w-8 h-8 rounded-lg bg-blue-600 text-white flex items-center justify-center shadow-sm">
             <Cloud className="w-4 h-4" />
           </span>
           <span className="font-semibold text-[15px] tracking-tight hidden sm:inline">
-            MyDrive
+            {appName}
           </span>
         </button>
 
@@ -139,66 +156,70 @@ export function TopBar({
         {/* Right Actions */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
           {/* Upload Split Button */}
-          <div className="relative" ref={uploadMenuRef}>
-            <div className="flex items-center rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-sm overflow-hidden transition-colors">
-              <button
-                onClick={onUploadFiles}
-                className="h-9 px-2.5 sm:px-3.5 flex items-center gap-1.5 text-sm font-medium"
-                title="Upload files"
-              >
-                <Upload className="w-4 h-4" />
-                <span className="hidden sm:inline">Upload</span>
-              </button>
-              <button
-                onClick={() => setUploadMenuOpen((o) => !o)}
-                className="h-9 px-1.5 border-l border-blue-500/70 hover:bg-blue-700/80 flex items-center"
-                title="Upload options"
-                aria-label="Upload options"
-              >
-                <svg className="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
-                  <path
-                    fillRule="evenodd"
-                    d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-              </button>
-            </div>
-            {uploadMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-44 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-lg py-1 z-40">
+          {canWrite && (
+            <div className="relative" ref={uploadMenuRef}>
+              <div className="flex items-center rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-sm overflow-hidden transition-colors">
                 <button
-                  onClick={() => {
-                    setUploadMenuOpen(false);
-                    onUploadFiles();
-                  }}
-                  className="w-full px-3 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  onClick={onUploadFiles}
+                  className="h-9 px-2.5 sm:px-3.5 flex items-center gap-1.5 text-sm font-medium"
+                  title="Upload files"
                 >
-                  <Upload className="w-4 h-4 text-zinc-500" />
-                  Upload files
+                  <Upload className="w-4 h-4" />
+                  <span className="hidden sm:inline">Upload</span>
                 </button>
                 <button
-                  onClick={() => {
-                    setUploadMenuOpen(false);
-                    onUploadFolder();
-                  }}
-                  className="w-full px-3 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  onClick={() => setUploadMenuOpen((o) => !o)}
+                  className="h-9 px-1.5 border-l border-blue-500/70 hover:bg-blue-700/80 flex items-center"
+                  title="Upload options"
+                  aria-label="Upload options"
                 >
-                  <FolderUp className="w-4 h-4 text-zinc-500" />
-                  Upload folder
+                  <svg className="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
+                    <path
+                      fillRule="evenodd"
+                      d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
                 </button>
               </div>
-            )}
-          </div>
+              {uploadMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-44 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-lg py-1 z-40">
+                  <button
+                    onClick={() => {
+                      setUploadMenuOpen(false);
+                      onUploadFiles();
+                    }}
+                    className="w-full px-3 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <Upload className="w-4 h-4 text-zinc-500" />
+                    Upload files
+                  </button>
+                  <button
+                    onClick={() => {
+                      setUploadMenuOpen(false);
+                      onUploadFolder();
+                    }}
+                    className="w-full px-3 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <FolderUp className="w-4 h-4 text-zinc-500" />
+                    Upload folder
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* New Folder */}
-          <button
-            onClick={onNewFolder}
-            className="h-9 px-2.5 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium flex items-center gap-1.5 transition-colors"
-            title="New folder"
-          >
-            <FolderPlus className="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
-            <span className="hidden md:inline">New Folder</span>
-          </button>
+          {canWrite && (
+            <button
+              onClick={onNewFolder}
+              className="h-9 px-2.5 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium flex items-center gap-1.5 transition-colors"
+              title="New folder"
+            >
+              <FolderPlus className="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
+              <span className="hidden md:inline">New Folder</span>
+            </button>
+          )}
 
           {/* View Toggle */}
           <div className="hidden sm:flex items-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 p-0.5">
@@ -245,8 +266,15 @@ export function TopBar({
                   <div className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
                     {user.email || user.username}
                   </div>
-                  <div className="mt-1.5 inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium uppercase tracking-wide bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
-                    {user.authProvider === 'oidc' ? 'OIDC SSO' : 'Local Admin'}
+                  <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                    <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium uppercase tracking-wide bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                      {providerBadge}
+                    </span>
+                    {user.role === 'admin' && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium uppercase tracking-wide bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300">
+                        Admin
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -287,6 +315,32 @@ export function TopBar({
                   <Link2 className="w-4 h-4 text-zinc-500" />
                   Manage Share Links
                 </button>
+
+                {user.role === 'admin' && (
+                  <button
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      onOpenAdmin();
+                    }}
+                    className="w-full px-3.5 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <Settings className="w-4 h-4 text-blue-500" />
+                    Admin Settings (IdP / Users)
+                  </button>
+                )}
+
+                {user.authProvider === 'local' && (
+                  <button
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      onOpenChangePassword();
+                    }}
+                    className="w-full px-3.5 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <KeyRound className="w-4 h-4 text-zinc-500" />
+                    Change Password
+                  </button>
+                )}
 
                 <div className="px-3.5 py-2 border-y border-zinc-100 dark:border-zinc-800 my-1">
                   <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1.5">
