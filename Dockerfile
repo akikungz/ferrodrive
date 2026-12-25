@@ -27,6 +27,11 @@ RUN cargo build --release --locked || cargo build --release
 # ==============================================================================
 FROM debian:bookworm-slim AS runtime
 
+LABEL org.opencontainers.image.title="Ferrodrive" \
+      org.opencontainers.image.description="Lightweight self-hosted Google Drive-like file manager in Rust" \
+      org.opencontainers.image.source="https://github.com/akikungz/ferrodrive" \
+      org.opencontainers.image.licenses="MIT"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
