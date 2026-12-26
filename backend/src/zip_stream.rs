@@ -23,6 +23,7 @@ struct CentralDirEntry {
 #[derive(Debug, Clone)]
 pub struct ZipSourceItem {
     pub fs_path: PathBuf,
+    pub guard_root: PathBuf,
     pub zip_name: String,
     pub is_dir: bool,
 }
@@ -31,7 +32,6 @@ pub struct ZipSourceItem {
 /// Uses Data Descriptors (flag bit 3) so files do not need to be buffered in memory or read twice.
 pub async fn write_zip_stream<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    root_canon: &Path,
     sources: Vec<ZipSourceItem>,
 ) -> std::io::Result<()> {
     let mut offset: u64 = 0;
@@ -41,7 +41,7 @@ pub async fn write_zip_stream<W: AsyncWrite + Unpin>(
         if source.is_dir {
             write_directory_recursive(
                 writer,
-                root_canon,
+                &source.guard_root,
                 &source.fs_path,
                 &source.zip_name,
                 &mut offset,
@@ -49,6 +49,15 @@ pub async fn write_zip_stream<W: AsyncWrite + Unpin>(
             )
             .await?;
         } else {
+            let sym_meta = match tokio::fs::symlink_metadata(&source.fs_path).await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if sym_meta.file_type().is_symlink()
+                && !is_symlink_within_root(&source.guard_root, &source.fs_path)
+            {
+                continue;
+            }
             write_file_entry(
                 writer,
                 &source.fs_path,
@@ -384,17 +393,19 @@ mod tests {
         std::fs::write(&bin_path, vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]).unwrap();
 
         let mut buf = Vec::new();
+        let guard_root = std::fs::canonicalize(tmp.path()).unwrap();
         write_zip_stream(
             &mut buf,
-            tmp.path(),
             vec![
                 ZipSourceItem {
                     fs_path: dir,
+                    guard_root: guard_root.clone(),
                     zip_name: "folder".to_string(),
                     is_dir: true,
                 },
                 ZipSourceItem {
                     fs_path: bin_path,
+                    guard_root,
                     zip_name: "photo.png".to_string(),
                     is_dir: false,
                 },
@@ -411,5 +422,52 @@ mod tests {
         // Entry count should be 3 (folder/, folder/hello.txt, photo.png)
         let entry_count = u16::from_le_bytes([buf[eocd_pos + 10], buf[eocd_pos + 11]]);
         assert_eq!(entry_count, 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_zip_stream_excludes_cross_user_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_a = tmp.path().join("alice");
+        let user_b = tmp.path().join("bob");
+        let dir_a = user_a.join("docs");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&user_b).unwrap();
+
+        std::fs::write(dir_a.join("ok.txt"), b"alice data").unwrap();
+        let secret = user_b.join("secret.txt");
+        std::fs::write(&secret, b"bob secret").unwrap();
+        std::os::unix::fs::symlink(&secret, dir_a.join("leak.txt")).unwrap();
+
+        let guard_a = std::fs::canonicalize(&user_a).unwrap();
+        let guard_b = std::fs::canonicalize(&user_b).unwrap();
+
+        let mut buf = Vec::new();
+        write_zip_stream(
+            &mut buf,
+            vec![
+                ZipSourceItem {
+                    fs_path: dir_a,
+                    guard_root: guard_a,
+                    zip_name: "docs".to_string(),
+                    is_dir: true,
+                },
+                ZipSourceItem {
+                    fs_path: secret,
+                    guard_root: guard_b,
+                    zip_name: "bob_shared.txt".to_string(),
+                    is_dir: false,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        let eocd_pos = buf.len() - 22;
+        assert_eq!(&buf[eocd_pos..eocd_pos + 4], &[0x50, 0x4b, 0x05, 0x06]);
+        let entry_count = u16::from_le_bytes([buf[eocd_pos + 10], buf[eocd_pos + 11]]);
+        // Only docs/, docs/ok.txt, and bob_shared.txt — leak.txt must be excluded!
+        assert_eq!(entry_count, 3);
+        assert!(!buf.windows(8).any(|w| w == b"leak.txt"));
     }
 }

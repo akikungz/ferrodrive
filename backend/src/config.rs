@@ -75,6 +75,7 @@ pub struct Config {
     pub session_ttl_hours: i64,
     pub rate_limit_max_requests: usize,
     pub rate_limit_window_secs: u64,
+    pub trust_proxy: bool,
 }
 
 impl Config {
@@ -179,6 +180,8 @@ impl Config {
             .filter(|&v| v > 0)
             .unwrap_or(60);
 
+        let trust_proxy = parse_bool(&env::var("TRUST_PROXY").unwrap_or_default());
+
         Self {
             app_port,
             app_base_url,
@@ -203,6 +206,7 @@ impl Config {
             session_ttl_hours,
             rate_limit_max_requests,
             rate_limit_window_secs,
+            trust_proxy,
         }
     }
 }

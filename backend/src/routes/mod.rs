@@ -143,6 +143,10 @@ pub fn build_router(state: AppState) -> Router {
             header::X_FRAME_OPTIONS,
             header::HeaderValue::from_static("SAMEORIGIN"),
         ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::HeaderName::from_static("permissions-policy"),
+            header::HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -188,6 +192,10 @@ async fn static_handler(uri: Uri) -> Response {
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
                 (header::CACHE_CONTROL, "no-cache".to_string()),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'".to_string(),
+                ),
             ],
             index.data.into_owned(),
         )

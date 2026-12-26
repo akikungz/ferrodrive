@@ -73,21 +73,27 @@ impl RateLimiter {
     }
 }
 
-fn client_ip(headers: &HeaderMap, connect_info: Option<&ConnectInfo<SocketAddr>>) -> String {
-    if let Some(cf) = headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-    {
-        let ip = cf.trim();
-        if !ip.is_empty() {
-            return ip.to_string();
-        }
-    }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            let ip = first.trim();
+fn client_ip(
+    headers: &HeaderMap,
+    connect_info: Option<&ConnectInfo<SocketAddr>>,
+    trust_proxy: bool,
+) -> String {
+    if trust_proxy {
+        if let Some(cf) = headers
+            .get("cf-connecting-ip")
+            .and_then(|v| v.to_str().ok())
+        {
+            let ip = cf.trim();
             if !ip.is_empty() {
                 return ip.to_string();
+            }
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff.split(',').next() {
+                let ip = first.trim();
+                if !ip.is_empty() {
+                    return ip.to_string();
+                }
             }
         }
     }
@@ -102,7 +108,7 @@ pub async fn rate_limit_middleware(
     next: Next,
 ) -> Result<Response, AppError> {
     let connect_info = req.extensions().get::<ConnectInfo<SocketAddr>>();
-    let ip = client_ip(req.headers(), connect_info);
+    let ip = client_ip(req.headers(), connect_info, state.config.trust_proxy);
     let bucket_key = format!("{}:{}", ip, req.uri().path());
     if let Err(retry_after) = state.rate_limiter.check(&bucket_key) {
         return Err(AppError::TooManyRequests(retry_after));

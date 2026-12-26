@@ -179,6 +179,25 @@ async fn main() {
                     let _ = cleanup_db.delete_upload_session(&id).await;
                 }
             }
+            // Sweep any orphaned upload staging dirs on disk older than 24 hours
+            let uploads_root = cleanup_config.temp_dir.join("uploads");
+            if let Ok(mut rd) = tokio::fs::read_dir(&uploads_root).await {
+                let cutoff = std::time::SystemTime::now()
+                    .checked_sub(std::time::Duration::from_secs(24 * 60 * 60));
+                if let Some(cutoff_time) = cutoff {
+                    while let Ok(Some(entry)) = rd.next_entry().await {
+                        if let Ok(meta) = entry.metadata().await {
+                            if meta.is_dir() {
+                                if let Ok(modified) = meta.modified() {
+                                    if modified < cutoff_time {
+                                        let _ = tokio::fs::remove_dir_all(entry.path()).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             rate_limiter.cleanup();
         }
     });

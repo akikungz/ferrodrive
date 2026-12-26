@@ -311,6 +311,11 @@ pub async fn verify_public_share(
     AxumPath(token): AxumPath<String>,
     Json(payload): Json<VerifyPasswordPayload>,
 ) -> AppResult<Response> {
+    let token_key = format!("share_verify:{token}");
+    if let Err(retry_after) = state.rate_limiter.check(&token_key) {
+        return Err(AppError::TooManyRequests(retry_after));
+    }
+
     let share = state
         .db
         .get_share_by_token(&token)
@@ -415,9 +420,9 @@ pub async fn download_public_share(
             .to_string();
         if sub_target.is_dir() {
             stream_zip_response(
-                shared_target,
                 vec![ZipSourceItem {
                     fs_path: sub_target,
+                    guard_root: shared_target,
                     zip_name: name.clone(),
                     is_dir: true,
                 }],

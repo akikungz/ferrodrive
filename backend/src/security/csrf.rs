@@ -7,12 +7,16 @@ use url::Url;
 use crate::error::AppError;
 use crate::state::AppState;
 
-/// Extracts host (without port) from `X-Forwarded-Host` or `Host`.
-pub fn request_host(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get(header::HOST))
-        .and_then(|v| v.to_str().ok())?;
+/// Extracts host (without port) from `X-Forwarded-Host` (only when `trust_proxy` is true) or `Host`.
+pub fn request_host(headers: &HeaderMap, trust_proxy: bool) -> Option<String> {
+    let raw = if trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .or_else(|| headers.get(header::HOST))
+    } else {
+        headers.get(header::HOST)
+    }
+    .and_then(|v| v.to_str().ok())?;
     let first = raw.split(',').next()?.trim();
     // Handle IPv6 `[::1]:8080` or regular `host:port`
     if first.starts_with('[') {
@@ -73,7 +77,20 @@ pub async fn csrf_middleware(
     if let Some(ref base_host) = state.config.app_base_host {
         allowed_hosts.push(base_host.clone());
     }
-    if let Some(req_host) = request_host(headers) {
+    {
+        let runtime_url = state.runtime_settings.read().await.app_base_url.clone();
+        if !runtime_url.is_empty() {
+            if let Ok(parsed) = Url::parse(&runtime_url) {
+                if let Some(host) = parsed.host_str() {
+                    let h = host.to_lowercase();
+                    if !allowed_hosts.contains(&h) {
+                        allowed_hosts.push(h);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(req_host) = request_host(headers, state.config.trust_proxy) {
         if !allowed_hosts.contains(&req_host) {
             allowed_hosts.push(req_host);
         }

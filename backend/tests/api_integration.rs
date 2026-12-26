@@ -54,6 +54,7 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
         session_ttl_hours: 24,
         rate_limit_max_requests: rate_limit_max,
         rate_limit_window_secs: 60,
+        trust_proxy: false,
     });
 
     let repo = SqliteRepository::connect(&db_path).await.expect("sqlite");
@@ -719,4 +720,173 @@ async fn test_home_isolation_user_grants_and_public_shares() {
         .await
         .unwrap();
     assert_eq!(dl2.status(), StatusCode::GONE);
+}
+
+#[tokio::test]
+async fn test_security_hardening_regression() {
+    let (base, tmp) = spawn_test_server(4).await;
+    let client = new_client();
+    login(&client, &base, "admin", ADMIN_PASS).await;
+
+    // 1. SPA root has CSP and Permissions-Policy headers
+    let spa_resp = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(spa_resp.status(), StatusCode::OK);
+    let spa_csp = spa_resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .expect("SPA CSP header missing")
+        .to_str()
+        .unwrap();
+    assert!(spa_csp.contains("default-src 'self'"));
+    assert!(spa_resp.headers().contains_key("permissions-policy"));
+
+    // Helper to upload a single small file directly into admin Home
+    let upload_file = |c: Client, b: String, name: &'static str, body: &'static [u8]| async move {
+        let init: Value = c
+            .post(format!("{b}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": name,
+                "totalSize": body.len(),
+                "totalChunks": 1,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = init["uploadId"].as_str().unwrap();
+        assert_eq!(
+            c.put(format!("{b}/api/uploads/{id}/chunk/0"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .body(body.to_vec())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            c.post(format!("{b}/api/uploads/{id}/complete"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    };
+
+    // 2. HTML preview downgraded to text/plain + CSP sandbox
+    upload_file(
+        client.clone(),
+        base.clone(),
+        "xss.html",
+        b"<script>alert(1)</script>",
+    )
+    .await;
+    let html_preview = client
+        .get(format!("{base}/api/files/preview?path=/xss.html"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_preview.status(), StatusCode::OK);
+    assert_eq!(
+        html_preview
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "text/plain; charset=utf-8"
+    );
+    assert_eq!(
+        html_preview
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "sandbox"
+    );
+
+    // 3. SVG preview carries CSP sandbox
+    upload_file(
+        client.clone(),
+        base.clone(),
+        "icon.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+    )
+    .await;
+    let svg_preview = client
+        .get(format!("{base}/api/files/preview?path=/icon.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_preview.status(), StatusCode::OK);
+    assert_eq!(
+        svg_preview
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "sandbox"
+    );
+
+    // 4. Multi-item ZIP excludes symlink pointing into another user's Home
+    #[cfg(unix)]
+    {
+        let admin_dir = tmp.path().join("data/users/admin");
+        let other_dir = tmp.path().join("data/users/victim");
+        let folder = admin_dir.join("bundle");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(folder.join("safe.txt"), b"safe").unwrap();
+        let victim_secret = other_dir.join("victim-secret.txt");
+        std::fs::write(&victim_secret, b"do-not-leak").unwrap();
+        std::os::unix::fs::symlink(&victim_secret, folder.join("escape.txt")).unwrap();
+
+        let zip_resp = client
+            .post(format!("{base}/api/files/zip"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/bundle", "/xss.html"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(zip_resp.status(), StatusCode::OK);
+        let zip_bytes = zip_resp.bytes().await.unwrap();
+        assert!(zip_bytes.windows(8).any(|w| w == b"safe.txt"));
+        assert!(!zip_bytes.windows(10).any(|w| w == b"escape.txt"));
+    }
+
+    // 5. Spoofed CF-Connecting-IP / X-Forwarded-For cannot bypass rate limiter when trust_proxy=false
+    let anon = new_client();
+    let mut got_429 = false;
+    for i in 0..8 {
+        let spoof_ip = format!("203.0.113.{}", i + 1);
+        let res = anon
+            .post(format!("{base}/api/auth/password/login"))
+            .header("CF-Connecting-IP", &spoof_ip)
+            .header("X-Forwarded-For", &spoof_ip)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "providerId": "local",
+                "username": "nonexistent",
+                "password": "wrong"
+            }))
+            .send()
+            .await
+            .unwrap();
+        if res.status() == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(
+        got_429,
+        "Expected 429 even with spoofed proxy headers when trust_proxy=false"
+    );
 }
