@@ -164,6 +164,11 @@ pub async fn password_login(
     headers: HeaderMap,
     Json(payload): Json<PasswordLoginPayload>,
 ) -> AppResult<Response> {
+    let account_key = format!("account:{}", payload.username.trim().to_lowercase());
+    if let Err(retry_after) = state.rate_limiter.check(&account_key) {
+        return Err(AppError::TooManyRequests(retry_after));
+    }
+
     let provider_id = payload
         .provider_id
         .as_deref()

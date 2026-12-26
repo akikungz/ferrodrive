@@ -174,8 +174,21 @@ pub async fn upload_chunk(
     let chunk_path = dir.join(format!("chunk_{index}.part"));
     tokio::fs::write(&chunk_path, &body).await?;
 
-    let mut received: BTreeSet<usize> = session.received_chunks().into_iter().collect();
-    received.insert(index);
+    // Derive authoritative received chunk indices from disk so concurrent chunk uploads cannot lose updates
+    let mut received: BTreeSet<usize> = BTreeSet::new();
+    let mut rd = tokio::fs::read_dir(&dir).await?;
+    while let Some(entry) = rd.next_entry().await? {
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(idx_str) = name
+                .strip_prefix("chunk_")
+                .and_then(|s| s.strip_suffix(".part"))
+            {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    received.insert(idx);
+                }
+            }
+        }
+    }
     let received_vec: Vec<usize> = received.into_iter().collect();
     let json_str = serde_json::to_string(&received_vec)
         .map_err(|e| AppError::internal(format!("Chunk tracking error: {e}")))?;
