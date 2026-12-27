@@ -45,3 +45,56 @@
 .dark ::-webkit-scrollbar-thumb:hover {
   background-color: rgba(113, 113, 122, 0.8);
 }
+
+/* Lightweight syntax highlighting tokens (light + dark) */
+.code-surface {
+  tab-size: 2;
+  -moz-tab-size: 2;
+}
+
+.tok-comment {
+  color: #6b7280;
+  font-style: italic;
+}
+.tok-string {
+  color: #059669;
+}
+.tok-number {
+  color: #d97706;
+}
+.tok-keyword {
+  color: #7c3aed;
+  font-weight: 500;
+}
+.tok-key {
+  color: #0284c7;
+}
+.tok-type {
+  color: #0d9488;
+}
+.tok-heading {
+  color: #2563eb;
+  font-weight: 700;
+}
+
+.dark .tok-comment {
+  color: #71717a;
+}
+.dark .tok-string {
+  color: #34d399;
+}
+.dark .tok-number {
+  color: #fbbf24;
+}
+.dark .tok-keyword {
+  color: #c084fc;
+}
+.dark .tok-key {
+  color: #38bdf8;
+}
+.dark .tok-type {
+  color: #2dd4bf;
+}
+.dark .tok-heading {
+  color: #60a5fa;
+}

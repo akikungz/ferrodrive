@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { formatBytes } from '../api';
 import type { FileItem } from '../types';
+import { CodeEditor } from './CodeEditor';
 import { FileIcon } from './FileIcon';
 
 interface PreviewModalProps {
@@ -369,30 +370,15 @@ export function PreviewModal({
                       {saveError}
                     </div>
                   )}
-                  <textarea
+                  <CodeEditor
                     value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Tab') {
-                        e.preventDefault();
-                        const el = e.currentTarget;
-                        const start = el.selectionStart;
-                        const end = el.selectionEnd;
-                        const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
-                        setDraft(next);
-                        requestAnimationFrame(() => {
-                          el.selectionStart = start + 2;
-                          el.selectionEnd = start + 2;
-                        });
-                      }
-                    }}
-                    spellCheck={false}
-                    aria-label="File editor"
-                    className="w-full min-h-[60vh] p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs sm:text-[13px] font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500/40 resize-y"
+                    filename={item.name}
+                    extension={item.extension}
+                    onChange={setDraft}
+                    ariaLabel="File editor"
                   />
-                  <div className="text-[11px] text-zinc-500 flex items-center justify-between">
+                  <div className="text-[11px] text-zinc-500 flex items-center justify-between px-0.5">
                     <span>{isDirty ? 'Unsaved changes' : 'No changes'}</span>
-                    <span>Ctrl/Cmd+S to save · Tab inserts 2 spaces</span>
                   </div>
                 </div>
               ) : isMarkdown && mdRendered ? (
@@ -401,9 +387,12 @@ export function PreviewModal({
                   dangerouslySetInnerHTML={{ __html: renderSimpleMarkdown(textContent || '') }}
                 />
               ) : (
-                <pre className="text-xs sm:text-[13px] font-mono leading-relaxed whitespace-pre-wrap break-words">
-                  {textContent}
-                </pre>
+                <CodeEditor
+                  value={textContent || ''}
+                  filename={item.name}
+                  extension={item.extension}
+                  readOnly
+                />
               )}
             </div>
           )}
