@@ -19,23 +19,22 @@ use crate::config::Config;
 use crate::db::{MetadataRepository, User};
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
 
-/// Bootstraps the local admin account if no password hash is stored yet.
+/// Bootstraps the local admin account with a random password on first startup if none is stored yet.
+/// Returns `Some(password)` when a new bootstrap password was generated, or `None` when preserved.
 pub async fn bootstrap_local_admin(
     config: &Config,
     db: &Arc<dyn MetadataRepository>,
-) -> error::AppResult<()> {
+) -> error::AppResult<Option<String>> {
     let username = config.admin_username.trim();
     let subject = format!("local:{username}");
     let existing = db.find_user_by_subject(&subject).await?;
 
-    let password_hash = if let Some(ref env_hash) = config.admin_password_hash {
-        Some(env_hash.clone())
-    } else if existing
+    let (password_hash, generated_password) = if existing
         .as_ref()
         .and_then(|u| u.password_hash.as_deref())
         .is_some()
     {
-        None // preserve existing hash via COALESCE in upsert_user
+        (None, None) // preserve existing hash via COALESCE in upsert_user
     } else {
         let generated: String = rand::thread_rng()
             .sample_iter(&Alphanumeric)
@@ -45,9 +44,9 @@ pub async fn bootstrap_local_admin(
         tracing::warn!(
             username = username,
             password = %generated,
-            "Generated bootstrap local admin password (set ADMIN_PASSWORD_HASH in .env to override)"
+            "Generated initial admin password — sign in and change it via Avatar Menu -> Change Password"
         );
-        Some(hash_password(&generated)?)
+        (Some(hash_password(&generated)?), Some(generated))
     };
 
     let user = User {
@@ -85,5 +84,5 @@ pub async fn bootstrap_local_admin(
     db.upsert_user(&user).await?;
     let root = user_root_dir(config, &user);
     ensure_root_canon(&root, config.puid, config.pgid)?;
-    Ok(())
+    Ok(generated_password)
 }

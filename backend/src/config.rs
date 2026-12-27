@@ -71,7 +71,6 @@ pub struct Config {
     pub oidc_redirect_url: String,
     pub oidc_scopes: String,
     pub admin_username: String,
-    pub admin_password_hash: Option<String>,
     pub session_ttl_hours: i64,
     pub rate_limit_max_requests: usize,
     pub rate_limit_window_secs: u64,
@@ -157,11 +156,6 @@ impl Config {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "admin".to_string());
 
-        let admin_password_hash = env::var("ADMIN_PASSWORD_HASH")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
         let session_ttl_hours = env::var("SESSION_TTL_HOURS")
             .ok()
             .and_then(|v| v.parse::<i64>().ok())
@@ -202,7 +196,6 @@ impl Config {
             oidc_redirect_url,
             oidc_scopes,
             admin_username,
-            admin_password_hash,
             session_ttl_hours,
             rate_limit_max_requests,
             rate_limit_window_secs,
