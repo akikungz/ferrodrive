@@ -293,7 +293,7 @@ pub async fn complete_upload(
             apply_ownership(&final_target, state.config.puid, state.config.pgid);
         }
         Err(e) if is_cross_device_error(&e) => {
-            let staging_in_target = parent_canon.join(format!(".mydrive-tmp-{upload_id}"));
+            let staging_in_target = parent_canon.join(format!(".ferrodrive-tmp-{upload_id}"));
             let copy_res = async {
                 let mut src = tokio::fs::File::open(&assembled_path).await?;
                 let mut dst = tokio::fs::File::create(&staging_in_target).await?;

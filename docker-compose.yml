@@ -13,17 +13,17 @@ services:
       - PUID=${PUID:-0}
       - PGID=${PGID:-0}
       - DATA_DIR=/data
-      - DB_PATH=/opt/mydrive/db/app.db
-      - TEMP_DIR=/opt/mydrive/temp
+      - DB_PATH=/opt/ferrodrive/db/app.db
+      - TEMP_DIR=/opt/ferrodrive/temp
     ports:
       - "${APP_PORT:-8080}:${APP_PORT:-8080}"
     volumes:
       # App state, SQLite database (.master.key + app.db) & chunked upload temp area
-      - /opt/mydrive/config:/opt/mydrive/config
-      - /opt/mydrive/db:/opt/mydrive/db
-      - /opt/mydrive/temp:/opt/mydrive/temp
+      - /opt/ferrodrive/config:/opt/ferrodrive/config
+      - /opt/ferrodrive/db:/opt/ferrodrive/db
+      - /opt/ferrodrive/temp:/opt/ferrodrive/temp
       # Raw user Home directories directly on ZFS dataset (tank/data/users/<folder>)
-      - /opt/mydrive/data:/data
+      - /opt/ferrodrive/data:/data
     security_opt:
       - no-new-privileges:true
     logging:

@@ -40,12 +40,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=backend-builder /app/backend/target/release/ferrodrive /usr/local/bin/ferrodrive
 
-RUN mkdir -p /data /opt/mydrive/config /opt/mydrive/db /opt/mydrive/temp
+RUN mkdir -p /data /opt/ferrodrive/config /opt/ferrodrive/db /opt/ferrodrive/temp
 
 ENV APP_PORT=8080 \
     DATA_DIR=/data \
-    DB_PATH=/opt/mydrive/db/app.db \
-    TEMP_DIR=/opt/mydrive/temp
+    DB_PATH=/opt/ferrodrive/db/app.db \
+    TEMP_DIR=/opt/ferrodrive/temp
 
 EXPOSE 8080
 

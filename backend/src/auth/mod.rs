@@ -20,7 +20,7 @@ use crate::security::csrf::is_https_request;
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
 use crate::state::AppState;
 
-pub const SESSION_COOKIE_NAME: &str = "mydrive_session";
+pub const SESSION_COOKIE_NAME: &str = "ferrodrive_session";
 
 /// Unified identity emitted by every authentication provider (Local, OIDC, LDAP/AD).
 #[derive(Debug, Clone)]
@@ -47,7 +47,7 @@ pub fn group_matches(user_groups: &[String], required: &str) -> bool {
         if g_lower == req {
             return true;
         }
-        // Extract CN=... from DN like "CN=MyDrive-Admins,OU=Groups,DC=example,DC=com"
+        // Extract CN=... from DN like "CN=Ferrodrive-Admins,OU=Groups,DC=example,DC=com"
         for part in g_trimmed.split(',') {
             let p = part.trim();
             if p.len() > 3
@@ -201,7 +201,7 @@ pub fn user_root_dir(config: &Config, user: &User) -> std::path::PathBuf {
         .join(sanitize_dir_segment(&user.root_folder))
 }
 
-/// Resolves the authenticated user from the `mydrive_session` cookie.
+/// Resolves the authenticated user from the `ferrodrive_session` cookie.
 pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> AppResult<User> {
     let session_id = extract_cookie(headers, SESSION_COOKIE_NAME)
         .ok_or_else(|| AppError::unauthorized("Authentication required"))?;
@@ -290,13 +290,13 @@ mod tests {
     #[test]
     fn test_group_matches_dn_and_cn() {
         let groups = vec![
-            "CN=MyDrive-Admins,OU=Groups,DC=example,DC=com".to_string(),
+            "CN=Ferrodrive-Admins,OU=Groups,DC=example,DC=com".to_string(),
             "engineering".to_string(),
         ];
-        assert!(group_matches(&groups, "MyDrive-Admins"));
+        assert!(group_matches(&groups, "Ferrodrive-Admins"));
         assert!(group_matches(
             &groups,
-            "cn=mydrive-admins,ou=groups,dc=example,dc=com"
+            "cn=ferrodrive-admins,ou=groups,dc=example,dc=com"
         ));
         assert!(group_matches(&groups, "ENGINEERING"));
         assert!(!group_matches(&groups, "finance"));
