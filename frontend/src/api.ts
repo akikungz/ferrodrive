@@ -9,6 +9,7 @@ import type {
   ListFoldersResponse,
   PublicShareResponse,
   RuntimeSettingsDto,
+  SearchFilesResponse,
   ShareItem,
   SortField,
   SortOrder,
@@ -216,6 +217,44 @@ export const api = {
     const qs = new URLSearchParams({ path, sort, order });
     if (search.trim()) qs.set('search', search.trim());
     return request(`/api/files?${qs.toString()}`);
+  },
+
+  searchFiles(q: string, path = '/', limit = 100): Promise<SearchFilesResponse> {
+    const qs = new URLSearchParams({ q: q.trim(), path, limit: String(limit) });
+    return request(`/api/files/search?${qs.toString()}`);
+  },
+
+  listRecentFiles(limit = 50): Promise<ListFilesResponse> {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    return request(`/api/files/recent?${qs.toString()}`);
+  },
+
+  listStarredFiles(): Promise<ListFilesResponse> {
+    return request('/api/files/starred');
+  },
+
+  starFile(path: string): Promise<{ ok: boolean; path: string; starred: boolean }> {
+    return request('/api/files/star', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+  },
+
+  unstarFile(path: string): Promise<{ ok: boolean; path: string; starred: boolean }> {
+    return request('/api/files/star', {
+      method: 'DELETE',
+      body: JSON.stringify({ path }),
+    });
+  },
+
+  saveFileContent(
+    path: string,
+    content: string
+  ): Promise<{ ok: boolean; path: string; size: number; modifiedAt: string }> {
+    return request('/api/files/content', {
+      method: 'PUT',
+      body: JSON.stringify({ path, content }),
+    });
   },
 
   listFolders(path: string): Promise<ListFoldersResponse> {

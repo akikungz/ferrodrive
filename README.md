@@ -7,7 +7,21 @@
 
 **Ferrodrive** is a fast, lightweight, self-hosted Google Drive-like file manager written in **Rust (Axum + SQLx + `ldap3` rustls)** with an embedded **React + Vite + TypeScript + Tailwind CSS** web UI.
 
-All files are stored as **raw, normal files and directories on disk** (`/data/users/<user>/`) with zero block storage or vendor lock-in—making it directly compatible with ZFS datasets, SMB, Syncthing, and SSH. SQLite stores only lightweight metadata (runtime settings, encrypted IdP configs, users, sessions, share links, and internal access grants).
+All files are stored as **raw, normal files and directories on disk** (`/data/users/<user>/`) with zero block storage or vendor lock-in—making it directly compatible with ZFS datasets, SMB, Syncthing, and SSH. SQLite stores only lightweight metadata (runtime settings, encrypted IdP configs, users, sessions, stars, share links, and internal access grants).
+
+---
+
+## Screenshots
+
+![Ferrodrive Dark Mode with Slim Collapsible Sidebar](docs/screenshots/home-dark.png)
+
+| Grid View & Collapsed Rail (`56px`) | In-Browser Markdown / Code Editor |
+| :---: | :---: |
+| ![Grid View with Collapsed Sidebar](docs/screenshots/home-light-grid.png) | ![In-Browser Text and Markdown Editor](docs/screenshots/editor-dark.png) |
+
+| Zero-Restart Admin Settings (Multi-IdP) | Multi-IdP Login (OIDC + LDAP + Local) |
+| :---: | :---: |
+| ![Admin Settings Multi-IdP UI](docs/screenshots/admin-idp-dark.png) | ![Multi-IdP Login Screen](docs/screenshots/login.png) |
 
 ---
 
@@ -20,11 +34,16 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
   - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot traverse into another user's Home.
   - Share any file or folder internally with other Ferrodrive users (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
   - Create external **public share links** (`/s/{token}`) with optional expiration date, password protection, and max download count.
-- **Google Drive-Like UX (No Heavy Sidebar):**
-  - Slim fixed top bar, interactive breadcrumbs, List / Grid view toggle (with lazy image thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
+- **Clean Google Drive-Like UX (Slim Collapsible Sidebar):**
+  - Lightweight collapsible navigation rail (`204px` expanded / `56px` icon-only rail / mobile slide-over drawer) with **My Home**, **Shared with me**, **Starred**, **Recent**, and **Share Links**.
+  - **Recursive search (`Ctrl+K` / `All` toggle)** across subfolders, **List / Grid view** toggle (with lazy image thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
+  - **In-browser Text / Markdown / Code Editor** with raw/rendered Markdown toggle, `Tab` indentation, `Ctrl+S` / `Cmd+S` save shortcut, and atomic disk writes (respects Home ownership & shared `Editor` permissions).
   - **5 MB chunked / resumable uploads** (bypasses Cloudflare Tunnel / reverse proxy size limits; handles cross-dataset ZFS `EXDEV` moves atomically).
   - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 video/audio seeking, constant-memory streaming **`.zip`** archives, and inline previews (Images with zoom, Video, Audio, PDF, Text/Code/Markdown).
-- **Security Built-In:** Canonical path & symlink escape prevention (`403 Forbidden`), reverse-proxy-aware CSRF validation, per-IP rate limiting, Argon2id/Bcrypt password verification, and RFC 4515 LDAP filter escaping.
+- **Security Hardened:**
+  - Canonical path & symlink escape prevention (`403 Forbidden`), including per-item symlink guard roots in multi-item ZIP streams.
+  - Stored XSS hardening: inline scriptable files (`.html`, `.htm`, `.xhtml`, `.xml`, `.js`, `.mjs`) downgraded to `text/plain; charset=utf-8` plus `Content-Security-Policy: sandbox` on previews/downloads (and strict CSP + `Permissions-Policy` on the SPA).
+  - Reverse-proxy-aware CSRF validation, opt-in proxy header trust (`TRUST_PROXY`), per-IP / per-account / per-share-token rate limiting, Argon2id/Bcrypt password verification, and RFC 4515 LDAP filter escaping.
 
 ---
 
@@ -115,7 +134,25 @@ drive.example.com {
 ```
 
 ### Cloudflare Tunnel
-Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically, and Ferrodrive honors `X-Forwarded-Proto`, `X-Forwarded-Host`, and `CF-Connecting-IP`.
+Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically.
+
+> **Important:** Set `TRUST_PROXY=true` in `.env` **only** when Ferrodrive sits behind a trusted reverse proxy (Nginx, Caddy, Traefik, or Cloudflare Tunnel) so `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` are honored for rate limiting and CSRF checks.
+
+---
+
+## Minimal Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `APP_PORT` | `8080` | HTTP port exposed inside the container |
+| `DATA_DIR` | `/data` | Root directory for per-user Home folders (`users/<user>/`) |
+| `DB_PATH` | `/opt/mydrive/db/app.db` | SQLite database file path (WAL mode) |
+| `TEMP_DIR` | `/opt/mydrive/temp` | Staging directory for chunked uploads (auto-cleaned after 24h) |
+| `TRUST_PROXY` | `false` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` headers |
+| `PUID` / `PGID` | `0` / `0` | Optional file ownership UID/GID for SMB/Syncthing compatibility |
+| `SESSION_SECRET` | *(auto)* | Optional hex key for sessions & encrypted IdP secrets (`.master.key` auto-generated if empty) |
+| `ADMIN_USERNAME` | `admin` | Initial bootstrap admin username |
+| `ADMIN_PASSWORD_HASH` | *(auto)* | Optional Argon2id/Bcrypt hash (`ferrodrive hash-password '<pw>'`) |
 
 ---
 

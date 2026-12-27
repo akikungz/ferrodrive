@@ -240,4 +240,9 @@ pub trait MetadataRepository: Send + Sync {
         new_path: &str,
     ) -> AppResult<()>;
     async fn delete_grants_under_path(&self, owner_id: &str, target_path: &str) -> AppResult<()>;
+
+    // User-scoped starred paths (Home directory bookmarks)
+    async fn list_stars(&self, user_id: &str) -> AppResult<Vec<String>>;
+    async fn add_star(&self, user_id: &str, file_path: &str, created_at: &str) -> AppResult<()>;
+    async fn remove_star(&self, user_id: &str, file_path: &str) -> AppResult<bool>;
 }

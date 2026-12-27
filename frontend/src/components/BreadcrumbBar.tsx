@@ -4,12 +4,10 @@ import {
   Download,
   Eye,
   FolderInput,
-  Home,
   Link2,
   Pencil,
   RefreshCw,
   Trash2,
-  Users,
   X,
 } from 'lucide-react';
 import type { AccessPermission, BreadcrumbItem, FileScope } from '../types';
@@ -126,41 +124,12 @@ export function BreadcrumbBar({
       ) : (
         <>
           <div className="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto no-scrollbar">
-            {/* Scope Switcher: Linux-style Home vs Shared with me */}
-            <div className="inline-flex items-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800/80 p-0.5 shrink-0">
-              <button
-                onClick={() => onNavigate('/')}
-                className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition-colors ${
-                  isOwner
-                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-                }`}
-                title="My Home (~)"
-              >
-                <Home className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">My Home</span>
-              </button>
-              <button
-                onClick={() => onNavigate('/@shared')}
-                className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1 transition-colors ${
-                  !isOwner
-                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-                }`}
-                title="Shared with me"
-              >
-                <Users className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Shared</span>
-              </button>
-            </div>
-
             <nav aria-label="Breadcrumb" className="flex items-center gap-0.5 min-w-0">
-              {breadcrumbs.slice(isOwner ? 1 : 0).map((crumb, idx) => {
-                const list = breadcrumbs.slice(isOwner ? 1 : 0);
-                const isLast = idx === list.length - 1;
+              {breadcrumbs.map((crumb, idx) => {
+                const isLast = idx === breadcrumbs.length - 1;
                 return (
                   <div key={crumb.path} className="flex items-center shrink-0">
-                    {(isOwner || idx > 0) && (
+                    {idx > 0 && (
                       <ChevronRight className="w-4 h-4 text-zinc-400 dark:text-zinc-600 mx-0.5" />
                     )}
                     <button

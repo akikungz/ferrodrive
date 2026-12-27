@@ -36,16 +36,45 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(page.getByText('readme.md', { exact: true }).first()).toBeVisible();
     await expect(page.getByText('1 upload complete')).toBeVisible();
 
-    // Open Markdown Preview modal & toggle Raw/Rendered
+    // Open Markdown Preview modal & toggle Raw/Rendered + edit & save
     await page.getByText('readme.md', { exact: true }).first().dblclick();
     await expect(page.getByRole('heading', { name: 'Ferrodrive Browser Test' })).toBeVisible();
     await page.getByRole('button', { name: 'Raw' }).click();
     await expect(page.locator('pre')).toContainText('# Ferrodrive Browser Test');
     await page.getByRole('button', { name: 'Rendered' }).click();
     await expect(page.getByRole('heading', { name: 'Ferrodrive Browser Test' })).toBeVisible();
+
+    // Edit & save inline markdown content
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await page
+      .getByLabel('File editor')
+      .fill('# Ferrodrive Browser Test\n\nEdited inline in browser!');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByText('Edited inline in browser!')).toBeVisible();
     await page.keyboard.press('Escape');
 
-    // Toggle Grid / List view
+    // Star readme.md and verify via Sidebar Starred & Recent + collapse toggle
+    await page.getByRole('button', { name: 'Star readme.md' }).click();
+    await page.getByRole('button', { name: 'Starred' }).click();
+    await expect(page.getByRole('main').getByText('readme.md', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Recent' }).click();
+    await expect(page.getByRole('main').getByText('readme.md', { exact: true })).toBeVisible();
+
+    // Collapse and re-expand slim sidebar
+    await page.getByRole('button', { name: 'Collapse sidebar' }).click();
+    await page.getByRole('button', { name: 'Expand sidebar' }).click();
+
+    // Recursive search from My Home finds /Docs/readme.md
+    await page.getByRole('button', { name: 'My Home' }).click();
+    await page.getByRole('button', { name: 'Toggle recursive search' }).click();
+    await page.getByPlaceholder('Search all subfolders (Ctrl+K)...').fill('readme');
+    await expect(page.getByRole('main').getByText('readme.md', { exact: true })).toBeVisible();
+    await expect(page.getByRole('main').getByText('/Docs')).toBeVisible();
+    await page.getByRole('button', { name: 'Clear search' }).click();
+    await page.getByRole('button', { name: 'Toggle recursive search' }).click();
+
+    // Toggle Grid / List view inside Docs
+    await page.getByText('Docs', { exact: true }).dblclick();
     await page.getByRole('button', { name: 'Grid view' }).click();
     await expect(page.getByRole('main').getByText('readme.md', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'List view' }).click();
@@ -163,7 +192,7 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await bobPage.getByRole('button', { name: 'Sign in' }).click();
 
     await expect(bobPage.getByText('This folder is empty')).toBeVisible();
-    await bobPage.getByRole('button', { name: 'Shared' }).click();
+    await bobPage.getByRole('button', { name: 'Shared with me' }).click();
     await expect(bobPage.getByText('Docs', { exact: true })).toBeVisible();
 
     await bobPage.getByText('Docs', { exact: true }).dblclick();

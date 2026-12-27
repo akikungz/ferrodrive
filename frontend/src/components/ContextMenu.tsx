@@ -8,6 +8,7 @@ import {
   FolderPlus,
   Link2,
   Pencil,
+  Star,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -26,6 +27,7 @@ interface ContextMenuProps {
   onOpen: (item: FileItem) => void;
   onDownload: () => void;
   onShare: (item: FileItem) => void;
+  onToggleStar?: (item: FileItem) => void;
   onRename: (item: FileItem) => void;
   onMove: () => void;
   onCopy: () => void;
@@ -41,6 +43,7 @@ export function ContextMenu({
   onOpen,
   onDownload,
   onShare,
+  onToggleStar,
   onRename,
   onMove,
   onCopy,
@@ -113,6 +116,21 @@ export function ContextMenu({
             >
               <Link2 className="w-4 h-4 text-zinc-500" />
               <span>Share link</span>
+            </button>
+          )}
+          {selectedCount <= 1 && onToggleStar && menu.item.starred !== undefined && (
+            <button
+              onClick={() => {
+                onClose();
+                onToggleStar(menu.item!);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <Star
+                className={`w-4 h-4 ${menu.item.starred ? 'text-amber-500' : 'text-zinc-500'}`}
+                fill={menu.item.starred ? 'currentColor' : 'none'}
+              />
+              <span>{menu.item.starred ? 'Unstar' : 'Star'}</span>
             </button>
           )}
           <div className="my-1 border-t border-zinc-100 dark:border-zinc-800" />

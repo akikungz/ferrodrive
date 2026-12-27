@@ -9,6 +9,10 @@
     height: 100%;
   }
 
+  html.dark {
+    color-scheme: dark;
+  }
+
   button:not(:disabled),
   [role="button"]:not(:disabled) {
     cursor: pointer;

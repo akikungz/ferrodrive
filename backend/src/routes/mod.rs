@@ -98,6 +98,17 @@ pub fn build_router(state: AppState) -> Router {
             "/api/files",
             get(files::list_files).delete(files::delete_files),
         )
+        .route("/api/files/search", get(files::search_files))
+        .route("/api/files/recent", get(files::list_recent_files))
+        .route("/api/files/starred", get(files::list_starred_files))
+        .route(
+            "/api/files/star",
+            post(files::star_file).delete(files::unstar_file),
+        )
+        .route(
+            "/api/files/content",
+            put(files::save_file_content).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
         .route("/api/files/folders", get(files::list_folders))
         .route("/api/files/mkdir", post(files::mkdir))
         .route("/api/files/rename", post(files::rename))

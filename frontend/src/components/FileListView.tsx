@@ -5,6 +5,7 @@ import {
   Eye,
   Link2,
   MoreHorizontal,
+  Star,
 } from 'lucide-react';
 import { formatBytes, formatDate } from '../api';
 import type { FileItem, SortField, SortOrder } from '../types';
@@ -21,7 +22,9 @@ interface FileListViewProps {
   onOpenItem: (item: FileItem) => void;
   onDownloadItem: (item: FileItem) => void;
   onShareItem: (item: FileItem) => void;
+  onToggleStar?: (item: FileItem) => void;
   onContextMenu: (e: React.MouseEvent, item: FileItem) => void;
+  showParentPath?: boolean;
   readOnly?: boolean;
 }
 
@@ -36,7 +39,9 @@ export function FileListView({
   onOpenItem,
   onDownloadItem,
   onShareItem,
+  onToggleStar,
   onContextMenu,
+  showParentPath = false,
   readOnly = false,
 }: FileListViewProps) {
   const allSelected = items.length > 0 && items.every((i) => selectedPaths.has(i.path));
@@ -142,17 +147,24 @@ export function FileListView({
                       extension={item.extension}
                       className="w-5 h-5 shrink-0"
                     />
-                    <span
-                      className="truncate font-medium text-zinc-900 dark:text-zinc-100"
-                      onClick={(e) => {
-                        if (!readOnly && (window.innerWidth < 768 || item.isDir) && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
-                          // Allow single click on folder name or mobile tap to open quickly
-                        }
-                      }}
-                      title={item.name}
-                    >
-                      {item.name}
-                    </span>
+                    <div className="min-w-0">
+                      <span
+                        className="block truncate font-medium text-zinc-900 dark:text-zinc-100"
+                        onClick={(e) => {
+                          if (!readOnly && (window.innerWidth < 768 || item.isDir) && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                            // Allow single click on folder name or mobile tap to open quickly
+                          }
+                        }}
+                        title={item.name}
+                      >
+                        {item.name}
+                      </span>
+                      {showParentPath && (
+                        <span className="block truncate text-[11px] text-zinc-400 dark:text-zinc-500">
+                          {item.path.slice(0, item.path.lastIndexOf('/')) || '/'}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </td>
                 <td className="py-2.5 px-3 text-zinc-500 dark:text-zinc-400 tabular-nums hidden sm:table-cell">
@@ -184,6 +196,23 @@ export function FileListView({
                     </button>
                     {!readOnly && (
                       <>
+                        {onToggleStar && item.starred !== undefined && (
+                          <button
+                            onClick={() => onToggleStar(item)}
+                            className={`p-1.5 rounded-md transition-colors ${
+                              item.starred
+                                ? 'text-amber-500 hover:text-amber-600'
+                                : 'text-zinc-500 hover:text-amber-500'
+                            } hover:bg-zinc-200/70 dark:hover:bg-zinc-800`}
+                            title={item.starred ? 'Remove from Starred' : 'Add to Starred'}
+                            aria-label={item.starred ? `Unstar ${item.name}` : `Star ${item.name}`}
+                          >
+                            <Star
+                              className="w-4 h-4"
+                              fill={item.starred ? 'currentColor' : 'none'}
+                            />
+                          </button>
+                        )}
                         <button
                           onClick={() => onShareItem(item)}
                           className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"

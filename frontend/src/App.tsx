@@ -20,6 +20,7 @@ import { LoginView } from './components/LoginView';
 import { PreviewModal } from './components/PreviewModal';
 import { PublicShareView } from './components/PublicShareView';
 import { ShareModal } from './components/ShareModal';
+import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { UploadTray } from './components/UploadTray';
 import type {
@@ -147,6 +148,11 @@ function DriveApp() {
   const [sort, setSort] = useState<SortField>('name');
   const [order, setOrder] = useState<SortOrder>('asc');
   const [search, setSearch] = useState('');
+  const [recursiveSearch, setRecursiveSearch] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(
+    () => localStorage.getItem('ferrodrive_sidebar_collapsed') === '1'
+  );
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const lastSelectedRef = useRef<string | null>(null);
@@ -175,7 +181,17 @@ function DriveApp() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const canWrite = scope !== 'shared_root' && (permission === 'owner' || permission === 'editor');
+  const canWrite =
+    scope !== 'shared_root' &&
+    scope !== 'starred' &&
+    scope !== 'recent' &&
+    scope !== 'search' &&
+    (permission === 'owner' || permission === 'editor');
+  const canEditPreview =
+    previewItem !== null &&
+    (previewItem.permission === 'owner' ||
+      previewItem.permission === 'editor' ||
+      (previewItem.permission === undefined && permission === 'owner'));
   const appName = authMode.appName || 'Ferrodrive';
 
   useEffect(() => {
@@ -221,12 +237,40 @@ function DriveApp() {
       if (!user) return;
       setLoadingFiles(true);
       try {
-        const res = await api.listFiles(pathToLoad, sort, order, search);
+        const trimmedSearch = search.trim();
+        let res;
+        if (recursiveSearch && trimmedSearch && pathToLoad !== '/@shared') {
+          const searchBase =
+            pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
+          const sres = await api.searchFiles(trimmedSearch, searchBase);
+          setScope('search');
+          setPermission('owner');
+          setBreadcrumbs([
+            { name: 'My Home', path: '/' },
+            { name: `Search: "${sres.query}"`, path: searchBase },
+          ]);
+          setItems(sres.items);
+          setStorage(sres.storage);
+          return;
+        }
+        if (pathToLoad === '/@starred') {
+          res = await api.listStarredFiles();
+        } else if (pathToLoad === '/@recent') {
+          res = await api.listRecentFiles();
+        } else {
+          res = await api.listFiles(pathToLoad, sort, order, trimmedSearch);
+        }
+        const filteredItems =
+          trimmedSearch && (pathToLoad === '/@starred' || pathToLoad === '/@recent')
+            ? res.items.filter((i) =>
+                i.name.toLowerCase().includes(trimmedSearch.toLowerCase())
+              )
+            : res.items;
         setCurrentPath(res.path);
         setScope(res.scope || 'home');
         setPermission(res.permission || 'owner');
         setBreadcrumbs(res.breadcrumbs);
-        setItems(res.items);
+        setItems(filteredItems);
         setStorage(res.storage);
         const url = new URL(window.location.href);
         if (res.path === '/') {
@@ -245,17 +289,49 @@ function DriveApp() {
         setLoadingFiles(false);
       }
     },
-    [user, currentPath, sort, order, search, notify]
+    [user, currentPath, sort, order, search, recursiveSearch, notify]
   );
 
   useEffect(() => {
     if (!user) return;
     const t = setTimeout(() => {
       loadFiles(currentPath);
-    }, search ? 160 : 0);
+    }, search ? 180 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, currentPath, sort, order, search]);
+  }, [user, currentPath, sort, order, search, recursiveSearch]);
+
+  const handleToggleStar = useCallback(
+    async (item: FileItem) => {
+      const next = !item.starred;
+      try {
+        if (next) {
+          await api.starFile(item.path);
+          notify('success', `Starred "${item.name}"`);
+        } else {
+          await api.unstarFile(item.path);
+          notify('info', `Removed "${item.name}" from Starred`);
+        }
+        setItems((prev) => {
+          if (scope === 'starred' && !next) {
+            return prev.filter((i) => i.path !== item.path);
+          }
+          return prev.map((i) => (i.path === item.path ? { ...i, starred: next } : i));
+        });
+      } catch (err: any) {
+        notify('error', err?.message || 'Failed to update star');
+      }
+    },
+    [scope, notify]
+  );
+
+  const handleToggleSidebarCollapse = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      localStorage.setItem('ferrodrive_sidebar_collapsed', next ? '1' : '0');
+      return next;
+    });
+  }, []);
 
   const navigate = useCallback((path: string) => {
     setSelectedPaths(new Set());
@@ -490,8 +566,11 @@ function DriveApp() {
         return;
       }
 
-      if (e.key === '/') {
+      if (e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) {
         e.preventDefault();
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+          setRecursiveSearch(true);
+        }
         searchInputRef.current?.focus();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
@@ -632,12 +711,15 @@ function DriveApp() {
         canWrite={canWrite}
         search={search}
         onSearchChange={setSearch}
+        recursiveSearch={recursiveSearch}
+        onToggleRecursiveSearch={() => setRecursiveSearch((r) => !r)}
         searchInputRef={searchInputRef}
         viewMode={viewMode}
         onViewModeChange={handleViewModeChange}
         theme={theme}
         onThemeChange={handleThemeChange}
         storage={storage}
+        onToggleMobileMenu={() => setMobileMenuOpen((o) => !o)}
         onGoHome={() => navigate('/')}
         onUploadFiles={() => fileInputRef.current?.click()}
         onUploadFolder={() => folderInputRef.current?.click()}
@@ -653,126 +735,153 @@ function DriveApp() {
         }}
       />
 
-      <BreadcrumbBar
-        scope={scope}
-        permission={permission}
-        breadcrumbs={breadcrumbs}
-        onNavigate={navigate}
-        onRefresh={() => loadFiles(currentPath)}
-        loading={loadingFiles}
-        itemCount={items.length}
-        selectedCount={selectedItems.length}
-        onClearSelection={() => setSelectedPaths(new Set())}
-        onDownloadSelected={() => handleDownloadPaths(selectedItems)}
-        onShareSelected={() => {
-          if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
-        }}
-        onMoveSelected={() =>
-          setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
-        }
-        onCopySelected={() =>
-          setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
-        }
-        onRenameSelected={() => {
-          if (selectedItems[0]) setRenameTarget(selectedItems[0]);
-        }}
-        onDeleteSelected={() => setDeleteTargets(selectedItems)}
-      />
+      <div className="flex-1 flex min-h-0">
+        <Sidebar
+          scope={scope}
+          collapsed={sidebarCollapsed}
+          mobileOpen={mobileMenuOpen}
+          storage={storage}
+          onToggleCollapse={handleToggleSidebarCollapse}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+          onNavigate={navigate}
+          onOpenShares={() => setShareState({ open: true, item: null })}
+        />
 
-      <main
-        className="flex-1 flex flex-col min-h-0"
-        onClick={() => {
-          if (contextMenu) setContextMenu(null);
-        }}
-        onContextMenu={(e) => {
-          if (!canWrite) return;
-          e.preventDefault();
-          setContextMenu({ x: e.clientX, y: e.clientY, item: null });
-        }}
-      >
-        {loadingFiles && items.length === 0 ? (
-          <div className="flex-1 flex items-center justify-center py-20 text-zinc-500 text-sm gap-2">
-            <Loader2 className="w-5 h-5 animate-spin" />
-            Loading files...
-          </div>
-        ) : items.length === 0 ? (
-          <div className="flex-1 flex flex-col items-center justify-center py-24 px-4 text-center">
-            <div className="w-16 h-16 rounded-2xl bg-zinc-200/70 dark:bg-zinc-800/80 flex items-center justify-center mb-4">
-              <FolderOpen className="w-8 h-8 text-zinc-400" />
-            </div>
-            <h2 className="text-base font-medium text-zinc-700 dark:text-zinc-300">
-              {search
-                ? 'No matching files found'
-                : scope === 'shared_root'
-                ? 'Nothing shared with you yet'
-                : 'This folder is empty'}
-            </h2>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 max-w-xs">
-              {search
-                ? 'Try clearing your filter keyword.'
-                : scope === 'shared_root'
-                ? 'When other users grant you access to files or folders, they will appear here.'
-                : canWrite
-                ? 'Drag and drop files here, or click Upload to add files to this directory.'
-                : 'This shared folder has no items.'}
-            </p>
-            {!search && canWrite && (
-              <div className="mt-5 flex items-center gap-2">
-                <button
-                  onClick={() => fileInputRef.current?.click()}
-                  className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium flex items-center gap-1.5"
-                >
-                  <Upload className="w-4 h-4" />
-                  Upload files
-                </button>
-                <button
-                  onClick={() => setShowNewFolder(true)}
-                  className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
-                >
-                  New Folder
-                </button>
+        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+          <BreadcrumbBar
+            scope={scope}
+            permission={permission}
+            breadcrumbs={breadcrumbs}
+            onNavigate={navigate}
+            onRefresh={() => loadFiles(currentPath)}
+            loading={loadingFiles}
+            itemCount={items.length}
+            selectedCount={selectedItems.length}
+            onClearSelection={() => setSelectedPaths(new Set())}
+            onDownloadSelected={() => handleDownloadPaths(selectedItems)}
+            onShareSelected={() => {
+              if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
+            }}
+            onMoveSelected={() =>
+              setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
+            }
+            onCopySelected={() =>
+              setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
+            }
+            onRenameSelected={() => {
+              if (selectedItems[0]) setRenameTarget(selectedItems[0]);
+            }}
+            onDeleteSelected={() => setDeleteTargets(selectedItems)}
+          />
+
+          <main
+            className="flex-1 flex flex-col min-h-0"
+            onClick={() => {
+              if (contextMenu) setContextMenu(null);
+            }}
+            onContextMenu={(e) => {
+              if (!canWrite) return;
+              e.preventDefault();
+              setContextMenu({ x: e.clientX, y: e.clientY, item: null });
+            }}
+          >
+            {loadingFiles && items.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center py-20 text-zinc-500 text-sm gap-2">
+                <Loader2 className="w-5 h-5 animate-spin" />
+                Loading files...
               </div>
+            ) : items.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center py-24 px-4 text-center">
+                <div className="w-16 h-16 rounded-2xl bg-zinc-200/70 dark:bg-zinc-800/80 flex items-center justify-center mb-4">
+                  <FolderOpen className="w-8 h-8 text-zinc-400" />
+                </div>
+                <h2 className="text-base font-medium text-zinc-700 dark:text-zinc-300">
+                  {search
+                    ? 'No matching files found'
+                    : scope === 'shared_root'
+                    ? 'Nothing shared with you yet'
+                    : scope === 'starred'
+                    ? 'No starred items yet'
+                    : scope === 'recent'
+                    ? 'No recent files yet'
+                    : 'This folder is empty'}
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 max-w-xs">
+                  {search
+                    ? 'Try clearing your filter keyword.'
+                    : scope === 'shared_root'
+                    ? 'When other users grant you access to files or folders, they will appear here.'
+                    : scope === 'starred'
+                    ? 'Click the star icon on any file or folder in My Home to pin it here.'
+                    : scope === 'recent'
+                    ? 'Files you upload or modify will appear here.'
+                    : canWrite
+                    ? 'Drag and drop files here, or click Upload to add files to this directory.'
+                    : 'This shared folder has no items.'}
+                </p>
+                {!search && canWrite && (
+                  <div className="mt-5 flex items-center gap-2">
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium flex items-center gap-1.5"
+                    >
+                      <Upload className="w-4 h-4" />
+                      Upload files
+                    </button>
+                    <button
+                      onClick={() => setShowNewFolder(true)}
+                      className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
+                    >
+                      New Folder
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : viewMode === 'list' ? (
+              <FileListView
+                items={items}
+                selectedPaths={selectedPaths}
+                sort={sort}
+                order={order}
+                onSortChange={handleSortChange}
+                onToggleSelect={handleToggleSelect}
+                onToggleSelectAll={handleToggleSelectAll}
+                onOpenItem={handleOpenItem}
+                onDownloadItem={(item) => handleDownloadPaths([item])}
+                onShareItem={(item) => setShareState({ open: true, item })}
+                onToggleStar={handleToggleStar}
+                showParentPath={scope === 'search' || scope === 'recent' || scope === 'starred'}
+                onContextMenu={(e, item) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!selectedPaths.has(item.path)) {
+                    setSelectedPaths(new Set([item.path]));
+                  }
+                  setContextMenu({ x: e.clientX, y: e.clientY, item });
+                }}
+                readOnly={false}
+              />
+            ) : (
+              <FileGridView
+                items={items}
+                selectedPaths={selectedPaths}
+                onToggleSelect={handleToggleSelect}
+                onOpenItem={handleOpenItem}
+                onToggleStar={handleToggleStar}
+                showParentPath={scope === 'search' || scope === 'recent' || scope === 'starred'}
+                onContextMenu={(e, item) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!selectedPaths.has(item.path)) {
+                    setSelectedPaths(new Set([item.path]));
+                  }
+                  setContextMenu({ x: e.clientX, y: e.clientY, item });
+                }}
+              />
             )}
-          </div>
-        ) : viewMode === 'list' ? (
-          <FileListView
-            items={items}
-            selectedPaths={selectedPaths}
-            sort={sort}
-            order={order}
-            onSortChange={handleSortChange}
-            onToggleSelect={handleToggleSelect}
-            onToggleSelectAll={handleToggleSelectAll}
-            onOpenItem={handleOpenItem}
-            onDownloadItem={(item) => handleDownloadPaths([item])}
-            onShareItem={(item) => setShareState({ open: true, item })}
-            onContextMenu={(e, item) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!selectedPaths.has(item.path)) {
-                setSelectedPaths(new Set([item.path]));
-              }
-              setContextMenu({ x: e.clientX, y: e.clientY, item });
-            }}
-            readOnly={false}
-          />
-        ) : (
-          <FileGridView
-            items={items}
-            selectedPaths={selectedPaths}
-            onToggleSelect={handleToggleSelect}
-            onOpenItem={handleOpenItem}
-            onContextMenu={(e, item) => {
-              e.preventDefault();
-              e.stopPropagation();
-              if (!selectedPaths.has(item.path)) {
-                setSelectedPaths(new Set([item.path]));
-              }
-              setContextMenu({ x: e.clientX, y: e.clientY, item });
-            }}
-          />
-        )}
-      </main>
+          </main>
+        </div>
+      </div>
 
       <ContextMenu
         menu={contextMenu}
@@ -781,6 +890,7 @@ function DriveApp() {
         onOpen={handleOpenItem}
         onDownload={() => handleDownloadPaths(selectedItems)}
         onShare={(item) => setShareState({ open: true, item })}
+        onToggleStar={handleToggleStar}
         onRename={(item) => setRenameTarget(item)}
         onMove={() =>
           setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
@@ -799,6 +909,23 @@ function DriveApp() {
           previewUrl={api.previewUrl(previewItem.path)}
           downloadUrl={api.downloadUrl(previewItem.path)}
           fetchText={() => api.fetchPreviewText(previewItem.path)}
+          canEdit={canEditPreview}
+          onSave={async (content) => {
+            const saved = await api.saveFileContent(previewItem.path, content);
+            setItems((prev) =>
+              prev.map((i) =>
+                i.path === previewItem.path
+                  ? { ...i, size: saved.size, modifiedAt: saved.modifiedAt }
+                  : i
+              )
+            );
+            setPreviewItem((prev) =>
+              prev && prev.path === previewItem.path
+                ? { ...prev, size: saved.size, modifiedAt: saved.modifiedAt }
+                : prev
+            );
+            notify('success', `Saved "${previewItem.name}"`);
+          }}
           onClose={() => setPreviewItem(null)}
           onPrev={
             previewIndex > 0 ? () => setPreviewItem(previewableItems[previewIndex - 1]) : undefined
