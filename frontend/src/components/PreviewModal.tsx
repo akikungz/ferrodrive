@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
   Download,
   ExternalLink,
   Loader2,
+  Pencil,
+  Save,
   X,
   ZoomIn,
   ZoomOut,
@@ -18,6 +20,8 @@ interface PreviewModalProps {
   previewUrl: string;
   downloadUrl: string;
   fetchText: () => Promise<string>;
+  canEdit?: boolean;
+  onSave?: (content: string) => Promise<void>;
   onClose: () => void;
   onPrev?: () => void;
   onNext?: () => void;
@@ -72,6 +76,8 @@ export function PreviewModal({
   previewUrl,
   downloadUrl,
   fetchText,
+  canEdit = false,
+  onSave,
   onClose,
   onPrev,
   onNext,
@@ -81,13 +87,36 @@ export function PreviewModal({
   const [textError, setTextError] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [mdRendered, setMdRendered] = useState(true);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const isMarkdown = item.extension.toLowerCase() === 'md' || item.extension.toLowerCase() === 'markdown';
+  const isDirty = editing && textContent !== null && draft !== textContent;
+
+  const handleSave = useCallback(async () => {
+    if (!onSave || saving) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await onSave(draft);
+      setTextContent(draft);
+      setEditing(false);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to save file');
+    } finally {
+      setSaving(false);
+    }
+  }, [draft, onSave, saving]);
 
   useEffect(() => {
     setZoom(1);
     setTextContent(null);
     setTextError(null);
+    setEditing(false);
+    setDraft('');
+    setSaveError(null);
 
     if (item.category === 'text') {
       if (item.size > 5 * 1024 * 1024) {
@@ -114,13 +143,20 @@ export function PreviewModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (editing) {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          void handleSave();
+        }
+        return;
+      }
       if (e.key === 'Escape') onClose();
       else if (e.key === 'ArrowLeft' && onPrev) onPrev();
       else if (e.key === 'ArrowRight' && onNext) onNext();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, onPrev, onNext]);
+  }, [editing, handleSave, onClose, onPrev, onNext]);
 
   return (
     <div
@@ -165,13 +201,54 @@ export function PreviewModal({
             </div>
           )}
 
-          {isMarkdown && textContent !== null && (
+          {isMarkdown && textContent !== null && !editing && (
             <button
               onClick={() => setMdRendered((r) => !r)}
               className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
             >
               {mdRendered ? 'Raw' : 'Rendered'}
             </button>
+          )}
+
+          {item.category === 'text' && canEdit && onSave && textContent !== null && !editing && (
+            <button
+              onClick={() => {
+                setDraft(textContent);
+                setSaveError(null);
+                setEditing(true);
+              }}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-100 flex items-center gap-1.5"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+              <span>Edit</span>
+            </button>
+          )}
+
+          {editing && (
+            <>
+              <button
+                onClick={() => {
+                  setEditing(false);
+                  setSaveError(null);
+                }}
+                disabled={saving}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={() => void handleSave()}
+                disabled={saving || !isDirty}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {saving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>{saving ? 'Saving...' : 'Save'}</span>
+              </button>
+            </>
           )}
 
           <a
@@ -277,7 +354,7 @@ export function PreviewModal({
           )}
 
           {item.category === 'text' && (
-            <div className="w-full max-w-4xl max-h-[84vh] overflow-auto rounded-xl bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200 dark:border-zinc-800 shadow-2xl p-5">
+            <div className="w-full max-w-4xl max-h-[84vh] overflow-auto rounded-xl bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 border border-zinc-200 dark:border-zinc-800 shadow-2xl p-5 flex flex-col">
               {textLoading ? (
                 <div className="flex items-center justify-center py-16 text-zinc-500 gap-2">
                   <Loader2 className="w-5 h-5 animate-spin" />
@@ -285,6 +362,39 @@ export function PreviewModal({
                 </div>
               ) : textError ? (
                 <div className="text-center py-12 text-red-500 text-sm">{textError}</div>
+              ) : editing ? (
+                <div className="flex flex-col gap-2">
+                  {saveError && (
+                    <div className="px-3 py-2 rounded-lg text-xs bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-300 border border-red-200 dark:border-red-900">
+                      {saveError}
+                    </div>
+                  )}
+                  <textarea
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Tab') {
+                        e.preventDefault();
+                        const el = e.currentTarget;
+                        const start = el.selectionStart;
+                        const end = el.selectionEnd;
+                        const next = `${draft.slice(0, start)}  ${draft.slice(end)}`;
+                        setDraft(next);
+                        requestAnimationFrame(() => {
+                          el.selectionStart = start + 2;
+                          el.selectionEnd = start + 2;
+                        });
+                      }
+                    }}
+                    spellCheck={false}
+                    aria-label="File editor"
+                    className="w-full min-h-[60vh] p-3 rounded-lg bg-zinc-50 dark:bg-zinc-950 border border-zinc-200 dark:border-zinc-800 text-xs sm:text-[13px] font-mono leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500/40 resize-y"
+                  />
+                  <div className="text-[11px] text-zinc-500 flex items-center justify-between">
+                    <span>{isDirty ? 'Unsaved changes' : 'No changes'}</span>
+                    <span>Ctrl/Cmd+S to save · Tab inserts 2 spaces</span>
+                  </div>
+                </div>
               ) : isMarkdown && mdRendered ? (
                 <div
                   className="text-sm max-w-none"

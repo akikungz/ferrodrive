@@ -141,6 +141,14 @@ impl SqliteRepository {
             );",
             "CREATE INDEX IF NOT EXISTS idx_file_grants_owner ON file_grants(owner_id);",
             "CREATE INDEX IF NOT EXISTS idx_file_grants_grantee ON file_grants(grantee_user_id);",
+            "CREATE TABLE IF NOT EXISTS user_stars (
+                user_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, file_path),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_user_stars_user ON user_stars(user_id);",
         ];
 
         for stmt in statements {
@@ -913,5 +921,41 @@ impl MetadataRepository for SqliteRepository {
             }
         }
         Ok(())
+    }
+
+    async fn list_stars(&self, user_id: &str) -> AppResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT file_path FROM user_stars WHERE user_id = ? ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.get::<String, _>("file_path"))
+            .collect())
+    }
+
+    async fn add_star(&self, user_id: &str, file_path: &str, created_at: &str) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO user_stars (user_id, file_path, created_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(user_id, file_path) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(file_path)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn remove_star(&self, user_id: &str, file_path: &str) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM user_stars WHERE user_id = ? AND file_path = ?")
+            .bind(user_id)
+            .bind(file_path)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 }

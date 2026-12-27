@@ -6,10 +6,18 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 
 PORT="${E2E_PORT:-18180}"
-if [ -x "$BACKEND_DIR/target/release/ferrodrive" ]; then
-  BIN="$BACKEND_DIR/target/release/ferrodrive"
+if [ -n "${E2E_BIN:-}" ] && [ -x "$E2E_BIN" ]; then
+  BIN="$E2E_BIN"
+elif [ -x "$BACKEND_DIR/target/debug/ferrodrive" ] && [ -x "$BACKEND_DIR/target/release/ferrodrive" ]; then
+  if [ "$BACKEND_DIR/target/debug/ferrodrive" -nt "$BACKEND_DIR/target/release/ferrodrive" ]; then
+    BIN="$BACKEND_DIR/target/debug/ferrodrive"
+  else
+    BIN="$BACKEND_DIR/target/release/ferrodrive"
+  fi
 elif [ -x "$BACKEND_DIR/target/debug/ferrodrive" ]; then
   BIN="$BACKEND_DIR/target/debug/ferrodrive"
+elif [ -x "$BACKEND_DIR/target/release/ferrodrive" ]; then
+  BIN="$BACKEND_DIR/target/release/ferrodrive"
 else
   (cd "$BACKEND_DIR" && cargo build)
   BIN="$BACKEND_DIR/target/debug/ferrodrive"

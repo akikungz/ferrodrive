@@ -890,3 +890,276 @@ async fn test_security_hardening_regression() {
         "Expected 429 even with spoofed proxy headers when trust_proxy=false"
     );
 }
+
+#[tokio::test]
+async fn test_search_stars_recent_and_content_editor() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", ADMIN_PASS).await;
+
+    // Create nested folder structure & files
+    for (p, n) in [("/", "Work"), ("/Work", "Deep")] {
+        assert_eq!(
+            admin
+                .post(format!("{base}/api/files/mkdir"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .json(&json!({ "path": p, "name": n }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    let upload = |c: Client, dir: &str, name: &str, body: &'static [u8]| {
+        let base = base.clone();
+        let dir = dir.to_string();
+        let name = name.to_string();
+        async move {
+            let init: Value = c
+                .post(format!("{base}/api/uploads/init"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .json(&json!({
+                    "targetDir": dir,
+                    "filename": name,
+                    "totalSize": body.len(),
+                    "totalChunks": 1,
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let id = init["uploadId"].as_str().unwrap();
+            assert_eq!(
+                c.put(format!("{base}/api/uploads/{id}/chunk/0"))
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .body(body.to_vec())
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+            assert_eq!(
+                c.post(format!("{base}/api/uploads/{id}/complete"))
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK
+            );
+        }
+    };
+
+    upload(admin.clone(), "/", "top.txt", b"top").await;
+    upload(
+        admin.clone(),
+        "/Work/Deep",
+        "needle-report.md",
+        b"# Original",
+    )
+    .await;
+
+    // Plant an escaping symlink whose name also contains "needle"
+    #[cfg(unix)]
+    {
+        let other = tmp.path().join("data/users/other");
+        std::fs::create_dir_all(&other).unwrap();
+        let secret = other.join("needle-secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(
+            &secret,
+            tmp.path().join("data/users/admin/needle-escape.txt"),
+        )
+        .unwrap();
+    }
+
+    // 1. Recursive search finds nested match & excludes escaping symlink
+    let sres: Value = admin
+        .get(format!("{base}/api/files/search?q=NEEDLE&path=/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found = sres["items"].as_array().unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["path"], "/Work/Deep/needle-report.md");
+
+    // 2. Star / list_starred / list_files flag / unstar
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/star"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Work/Deep/needle-report.md" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let starred: Value = admin
+        .get(format!("{base}/api/files/starred"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred["items"].as_array().unwrap().len(), 1);
+    assert_eq!(starred["items"][0]["starred"], true);
+
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/files/star"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Work/Deep/needle-report.md" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let starred_after: Value = admin
+        .get(format!("{base}/api/files/starred"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred_after["items"].as_array().unwrap().len(), 0);
+
+    // 3. Recent files lists both regular files
+    let recent: Value = admin
+        .get(format!("{base}/api/files/recent?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let recent_items = recent["items"].as_array().unwrap();
+    assert_eq!(recent_items.len(), 2);
+
+    // 4. Inline content editor: Owner OK, Shared Viewer 403, Shared Editor OK
+    let save_ok = admin
+        .put(format!("{base}/api/files/content"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/Work/Deep/needle-report.md",
+            "content": "# Updated by Owner"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(save_ok.status(), StatusCode::OK);
+    let preview: String = admin
+        .get(format!(
+            "{base}/api/files/preview?path=/Work/Deep/needle-report.md"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(preview, "# Updated by Owner");
+
+    // Create bob and grant viewer -> 403, then editor -> 200
+    let bob_user: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "bob",
+            "password": "BobPassword!2026",
+            "displayName": "Bob",
+            "role": "user"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_user["id"].as_str().unwrap();
+
+    let grant_v: Value = admin
+        .post(format!("{base}/api/grants"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/Work/Deep/needle-report.md",
+            "granteeUserId": bob_id,
+            "permission": "viewer"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gid = grant_v["id"].as_str().unwrap();
+
+    let bob = new_client();
+    login(&bob, &base, "bob", "BobPassword!2026").await;
+
+    assert_eq!(
+        bob.put(format!("{base}/api/files/content"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "path": format!("/@shared/{gid}"),
+                "content": "hacked"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Promote grant to editor
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/grants"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "path": "/Work/Deep/needle-report.md",
+                "granteeUserId": bob_id,
+                "permission": "editor"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.put(format!("{base}/api/files/content"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "path": format!("/@shared/{gid}"),
+                "content": "# Edited by Bob"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let preview2: String = admin
+        .get(format!(
+            "{base}/api/files/preview?path=/Work/Deep/needle-report.md"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(preview2, "# Edited by Bob");
+}

@@ -1,4 +1,4 @@
-import { Check, MoreHorizontal } from 'lucide-react';
+import { Check, MoreHorizontal, Star } from 'lucide-react';
 import { useState } from 'react';
 import { api, formatBytes } from '../api';
 import type { FileItem } from '../types';
@@ -9,7 +9,9 @@ interface FileGridViewProps {
   selectedPaths: Set<string>;
   onToggleSelect: (path: string, event: React.MouseEvent) => void;
   onOpenItem: (item: FileItem) => void;
+  onToggleStar?: (item: FileItem) => void;
   onContextMenu: (e: React.MouseEvent, item: FileItem) => void;
+  showParentPath?: boolean;
 }
 
 function GridThumbnail({ item }: { item: FileItem }) {
@@ -39,7 +41,9 @@ export function FileGridView({
   selectedPaths,
   onToggleSelect,
   onOpenItem,
+  onToggleStar,
   onContextMenu,
+  showParentPath = false,
 }: FileGridViewProps) {
   return (
     <div className="p-3 sm:p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
@@ -91,11 +95,34 @@ export function FileGridView({
 
             {/* Label */}
             <div className="px-2.5 py-2 border-t border-zinc-100 dark:border-zinc-800">
-              <div className="text-xs font-medium truncate" title={item.name}>
-                {item.name}
+              <div className="flex items-center gap-1 min-w-0">
+                <div className="text-xs font-medium truncate flex-1" title={item.name}>
+                  {item.name}
+                </div>
+                {onToggleStar && item.starred !== undefined && (
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleStar(item);
+                    }}
+                    className={`p-0.5 rounded shrink-0 transition-opacity ${
+                      item.starred
+                        ? 'text-amber-500 opacity-100'
+                        : 'text-zinc-400 opacity-0 group-hover:opacity-100 hover:text-amber-500'
+                    }`}
+                    title={item.starred ? 'Remove from Starred' : 'Add to Starred'}
+                    aria-label={item.starred ? `Unstar ${item.name}` : `Star ${item.name}`}
+                  >
+                    <Star className="w-3.5 h-3.5" fill={item.starred ? 'currentColor' : 'none'} />
+                  </button>
+                )}
               </div>
               <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 truncate">
-                {item.isDir ? 'Folder' : formatBytes(item.size)}
+                {showParentPath
+                  ? item.path.slice(0, item.path.lastIndexOf('/')) || '/'
+                  : item.isDir
+                  ? 'Folder'
+                  : formatBytes(item.size)}
               </div>
             </div>
           </div>

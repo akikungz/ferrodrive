@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   FolderPlus,
+  FolderSearch,
   FolderUp,
   KeyRound,
   LayoutGrid,
   Link2,
   List,
   LogOut,
+  Menu,
   Monitor,
   Moon,
   Search,
@@ -25,12 +27,15 @@ interface TopBarProps {
   canWrite: boolean;
   search: string;
   onSearchChange: (val: string) => void;
+  recursiveSearch: boolean;
+  onToggleRecursiveSearch: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
   storage: StorageInfo | null;
+  onToggleMobileMenu: () => void;
   onGoHome: () => void;
   onUploadFiles: () => void;
   onUploadFolder: () => void;
@@ -47,12 +52,15 @@ export function TopBar({
   canWrite,
   search,
   onSearchChange,
+  recursiveSearch,
+  onToggleRecursiveSearch,
   searchInputRef,
   viewMode,
   onViewModeChange,
   theme,
   onThemeChange,
   storage,
+  onToggleMobileMenu,
   onGoHome,
   onUploadFiles,
   onUploadFolder,
@@ -97,6 +105,15 @@ export function TopBar({
   return (
     <header className="sticky top-0 z-30 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md">
       <div className="h-full px-3 sm:px-5 flex items-center gap-2 sm:gap-4">
+        {/* Mobile sidebar menu trigger */}
+        <button
+          onClick={onToggleMobileMenu}
+          className="md:hidden p-2 -ml-1 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
+          aria-label="Open navigation menu"
+        >
+          <Menu className="w-5 h-5" />
+        </button>
+
         {/* Brand */}
         <button
           onClick={onGoHome}
@@ -138,18 +155,37 @@ export function TopBar({
               type="text"
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="Filter current folder..."
-              className="w-full h-9 pl-9 pr-8 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus:border-blue-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none transition-colors placeholder:text-zinc-400 dark:placeholder:text-zinc-500"
+              placeholder={
+                recursiveSearch ? 'Search all subfolders (Ctrl+K)...' : 'Filter current folder...'
+              }
+              className="w-full h-9 pl-9 pr-20 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus:border-blue-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none transition-colors placeholder:text-zinc-400 dark:placeholder:text-zinc-500"
             />
-            {search && (
+            <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+              {search && (
+                <button
+                  onClick={() => onSearchChange('')}
+                  className="p-0.5 rounded text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                  aria-label="Clear search"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
-                onClick={() => onSearchChange('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
-                aria-label="Clear search"
+                type="button"
+                onClick={onToggleRecursiveSearch}
+                title="Search all subfolders (Ctrl+K)"
+                aria-label="Toggle recursive search"
+                aria-pressed={recursiveSearch}
+                className={`h-6 px-1.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                  recursiveSearch
+                    ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                    : 'text-zinc-500 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80'
+                }`}
               >
-                <X className="w-3.5 h-3.5" />
+                <FolderSearch className="w-3 h-3" />
+                <span>All</span>
               </button>
-            )}
+            </div>
           </div>
         </div>
 

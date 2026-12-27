@@ -3,7 +3,7 @@ export type ViewMode = 'list' | 'grid';
 export type SortField = 'name' | 'size' | 'modified';
 export type SortOrder = 'asc' | 'desc';
 export type AccessPermission = 'owner' | 'editor' | 'viewer';
-export type FileScope = 'home' | 'shared_root' | 'shared_item';
+export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search';
 
 export type FileCategory =
   | 'folder'
@@ -77,6 +77,7 @@ export interface FileItem {
   permission?: AccessPermission;
   sharedBy?: string;
   grantId?: string;
+  starred?: boolean;
 }
 
 export interface StorageInfo {
@@ -91,6 +92,15 @@ export interface ListFilesResponse {
   sharedBy?: string;
   breadcrumbs: BreadcrumbItem[];
   items: FileItem[];
+  storage: StorageInfo;
+}
+
+export interface SearchFilesResponse {
+  query: string;
+  basePath: string;
+  scope: 'search';
+  items: FileItem[];
+  truncated: boolean;
   storage: StorageInfo;
 }
 
