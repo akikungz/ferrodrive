@@ -23,22 +23,33 @@ else
   BIN="$BACKEND_DIR/target/debug/ferrodrive"
 fi
 
+LOG_FILE="${E2E_LOG_FILE:-/tmp/ferrodrive-e2e.log}"
+: > "$LOG_FILE"
+
 TMPDIR="$(mktemp -d /tmp/ferrodrive-e2e-XXXXXX)"
+BIN_PID=""
 cleanup() {
+  if [ -n "$BIN_PID" ]; then
+    kill "$BIN_PID" 2>/dev/null || true
+    wait "$BIN_PID" 2>/dev/null || true
+  fi
   rm -rf "$TMPDIR"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
-PW_HASH="$("$BIN" hash-password 'E2eAdminPass!2026')"
-
-APP_PORT="$PORT" \
-APP_BASE_URL="http://127.0.0.1:${PORT}" \
-SESSION_SECRET="e2e-test-session-secret-0123456789abcdef" \
-DATA_DIR="$TMPDIR/data" \
-DB_PATH="$TMPDIR/db/app.db" \
-TEMP_DIR="$TMPDIR/temp" \
-ADMIN_USERNAME="admin" \
-ADMIN_PASSWORD_HASH="$PW_HASH" \
-RATE_LIMIT_MAX_REQUESTS="200" \
-RATE_LIMIT_WINDOW_SECS="60" \
-"$BIN"
+(
+  cd "$TMPDIR"
+  RUST_LOG="ferrodrive=info,tower_http=info" \
+  APP_PORT="$PORT" \
+  APP_BASE_URL="http://127.0.0.1:${PORT}" \
+  SESSION_SECRET="e2e-test-session-secret-0123456789abcdef" \
+  DATA_DIR="$TMPDIR/data" \
+  DB_PATH="$TMPDIR/db/app.db" \
+  TEMP_DIR="$TMPDIR/temp" \
+  ADMIN_USERNAME="admin" \
+  RATE_LIMIT_MAX_REQUESTS="200" \
+  RATE_LIMIT_WINDOW_SECS="60" \
+  exec "$BIN"
+) >"$LOG_FILE" 2>&1 &
+BIN_PID=$!
+wait "$BIN_PID"

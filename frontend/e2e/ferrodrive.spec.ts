@@ -1,6 +1,17 @@
+import fs from 'node:fs';
 import { expect, test } from '@playwright/test';
 
-const ADMIN_PASS = 'E2eAdminPass!2026';
+function readBootstrapPassword(): string {
+  const logFile = process.env.E2E_LOG_FILE || '/tmp/ferrodrive-e2e.log';
+  const raw = fs.readFileSync(logFile, 'utf8');
+  const ansiRegex = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*m`, 'g');
+  const clean = raw.replace(ansiRegex, '');
+  const match = clean.match(/password=([A-Za-z0-9]+)/);
+  if (!match) {
+    throw new Error(`Bootstrap admin password not found in ${logFile}`);
+  }
+  return match[1];
+}
 
 test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
   test('login, mkdir, upload markdown, preview modal, view toggle, and dark mode', async ({
@@ -10,7 +21,7 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(page.getByRole('heading', { name: 'Ferrodrive' })).toBeVisible();
 
     await page.getByLabel('Username').fill('admin');
-    await page.getByLabel('Password').fill(ADMIN_PASS);
+    await page.getByLabel('Password').fill(readBootstrapPassword());
     await page.getByRole('button', { name: 'Sign in' }).click();
 
     await expect(page.getByText('This folder is empty')).toBeVisible();
@@ -95,7 +106,7 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
   }) => {
     await page.goto('/');
     await page.getByLabel('Username').fill('admin');
-    await page.getByLabel('Password').fill(ADMIN_PASS);
+    await page.getByLabel('Password').fill(readBootstrapPassword());
     await page.getByRole('button', { name: 'Sign in' }).click();
     await expect(page.getByText('Docs', { exact: true })).toBeVisible();
 
@@ -144,7 +155,7 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     // 1. Admin logs in and shares Docs with Bob (Editor) + creates password public link
     await page.goto('/');
     await page.getByLabel('Username').fill('admin');
-    await page.getByLabel('Password').fill(ADMIN_PASS);
+    await page.getByLabel('Password').fill(readBootstrapPassword());
     await page.getByRole('button', { name: 'Sign in' }).click();
 
     const docsRow = page.locator('tr', { hasText: 'Docs' });

@@ -64,7 +64,10 @@ docker compose up -d --build
 docker compose logs ferrodrive
 ```
 
-On first startup without `ADMIN_PASSWORD_HASH`, Ferrodrive generates a random bootstrap password for `admin` and prints it in `docker compose logs ferrodrive`.
+On first startup, Ferrodrive automatically generates a random initial password for `admin` and prints it in the container logs:
+```bash
+docker compose logs ferrodrive | grep -i password
+```
 
 After signing in at `http://<host>:8080`:
 1. Open **Avatar Menu → Change Password** to set your preferred local admin password.
@@ -151,8 +154,7 @@ Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **
 | `TRUST_PROXY` | `false` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` headers |
 | `PUID` / `PGID` | `0` / `0` | Optional file ownership UID/GID for SMB/Syncthing compatibility |
 | `SESSION_SECRET` | *(auto)* | Optional hex key for sessions & encrypted IdP secrets (`.master.key` auto-generated if empty) |
-| `ADMIN_USERNAME` | `admin` | Initial bootstrap admin username |
-| `ADMIN_PASSWORD_HASH` | *(auto)* | Optional Argon2id/Bcrypt hash (`ferrodrive hash-password '<pw>'`) |
+| `ADMIN_USERNAME` | `admin` | Initial bootstrap admin username (random password is printed in logs on first startup) |
 
 ---
 

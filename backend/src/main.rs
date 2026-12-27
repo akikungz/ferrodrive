@@ -4,7 +4,6 @@ use std::sync::Arc;
 use chrono::Utc;
 use tracing_subscriber::EnvFilter;
 
-use ferrodrive::auth::hash_password;
 use ferrodrive::auth::oidc::{OidcCache, OidcProviderConfig};
 use ferrodrive::bootstrap_local_admin;
 use ferrodrive::config::{Config, RuntimeSettings};
@@ -19,24 +18,6 @@ use ferrodrive::state::AppState;
 async fn main() {
     // Load .env if present (silently ignored in container where env vars are injected)
     let _ = dotenvy::dotenv();
-
-    let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|s| s.as_str()) == Some("hash-password") {
-        let pw = args.get(2).cloned().unwrap_or_else(|| {
-            eprintln!("Usage: ferrodrive hash-password <password>");
-            std::process::exit(1);
-        });
-        match hash_password(&pw) {
-            Ok(h) => {
-                println!("{h}");
-                return;
-            }
-            Err(e) => {
-                eprintln!("Failed to hash password: {e:?}");
-                std::process::exit(1);
-            }
-        }
-    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -69,7 +50,7 @@ async fn main() {
     let db: Arc<dyn MetadataRepository> = Arc::new(db_repo);
 
     // Bootstrap local fallback admin if no admin exists yet
-    bootstrap_local_admin(&config, &db)
+    let _ = bootstrap_local_admin(&config, &db)
         .await
         .expect("Failed to bootstrap local admin account");
 

@@ -50,7 +50,6 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
         oidc_redirect_url: String::new(),
         oidc_scopes: "openid profile email".to_string(),
         admin_username: "admin".to_string(),
-        admin_password_hash: Some(admin_hash),
         session_ttl_hours: 24,
         rate_limit_max_requests: rate_limit_max,
         rate_limit_window_secs: 60,
@@ -59,9 +58,19 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
 
     let repo = SqliteRepository::connect(&db_path).await.expect("sqlite");
     let db: Arc<dyn MetadataRepository> = Arc::new(repo);
-    bootstrap_local_admin(&config, &db)
+    let generated = bootstrap_local_admin(&config, &db)
         .await
-        .expect("bootstrap admin");
+        .expect("bootstrap admin")
+        .expect("expected generated bootstrap password on fresh DB");
+    assert_eq!(generated.len(), 20);
+    let admin_user = db
+        .find_user_by_subject("local:admin")
+        .await
+        .expect("find admin")
+        .expect("admin user exists");
+    db.update_user_password(&admin_user.id, &admin_hash)
+        .await
+        .expect("set deterministic test password");
 
     let state = AppState {
         config: config.clone(),
