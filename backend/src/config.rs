@@ -110,10 +110,11 @@ impl Config {
 
         let data_dir = PathBuf::from(env::var("DATA_DIR").unwrap_or_else(|_| "/data".to_string()));
         let db_path = PathBuf::from(
-            env::var("DB_PATH").unwrap_or_else(|_| "/opt/mydrive/db/app.db".to_string()),
+            env::var("DB_PATH").unwrap_or_else(|_| "/opt/ferrodrive/db/app.db".to_string()),
         );
-        let temp_dir =
-            PathBuf::from(env::var("TEMP_DIR").unwrap_or_else(|_| "/opt/mydrive/temp".to_string()));
+        let temp_dir = PathBuf::from(
+            env::var("TEMP_DIR").unwrap_or_else(|_| "/opt/ferrodrive/temp".to_string()),
+        );
 
         let puid = env::var("PUID").ok().and_then(|v| {
             let trimmed = v.trim();

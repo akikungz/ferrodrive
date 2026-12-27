@@ -164,7 +164,7 @@ pub fn read_directory_items(
         let Ok(entry) = entry else { continue };
         let name = entry.file_name().to_string_lossy().to_string();
 
-        if name.starts_with(".mydrive-tmp-") {
+        if name.starts_with(".ferrodrive-tmp-") {
             continue;
         }
 
@@ -1406,7 +1406,7 @@ pub async fn search_files(
                 break 'walk;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".mydrive-tmp-") {
+            if name.starts_with(".ferrodrive-tmp-") {
                 continue;
             }
             let entry_path = entry.path();
@@ -1520,7 +1520,7 @@ pub async fn list_recent_files(
                 break 'walk;
             }
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".mydrive-tmp-") {
+            if name.starts_with(".ferrodrive-tmp-") {
                 continue;
             }
             let entry_path = entry.path();
@@ -1725,7 +1725,7 @@ pub async fn save_file_content(
     let parent = target
         .parent()
         .ok_or_else(|| AppError::bad_request("Invalid target file path"))?;
-    let tmp_path = parent.join(format!(".mydrive-tmp-edit-{}", uuid::Uuid::new_v4()));
+    let tmp_path = parent.join(format!(".ferrodrive-tmp-edit-{}", uuid::Uuid::new_v4()));
 
     let write_res = async {
         tokio::fs::write(&tmp_path, payload.content.as_bytes()).await?;

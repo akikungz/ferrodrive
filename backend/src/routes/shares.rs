@@ -33,7 +33,7 @@ fn generate_share_token() -> String {
 }
 
 fn share_cookie_name(token: &str) -> String {
-    format!("mydrive_share_{token}")
+    format!("ferrodrive_share_{token}")
 }
 
 fn share_is_expired(share: &Share) -> bool {

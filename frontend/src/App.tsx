@@ -108,7 +108,7 @@ export default function App() {
 
 function PublicShareRoute({ token }: { token: string }) {
   useEffect(() => {
-    const saved = (localStorage.getItem('mydrive_theme') as ThemeMode) || 'system';
+    const saved = (localStorage.getItem('ferrodrive_theme') as ThemeMode) || 'system';
     applyTheme(saved);
   }, []);
   return <PublicShareView token={token} />;
@@ -126,10 +126,10 @@ function DriveApp() {
   });
 
   const [theme, setTheme] = useState<ThemeMode>(
-    () => (localStorage.getItem('mydrive_theme') as ThemeMode) || 'system'
+    () => (localStorage.getItem('ferrodrive_theme') as ThemeMode) || 'system'
   );
   const [viewMode, setViewMode] = useState<ViewMode>(
-    () => (localStorage.getItem('mydrive_view') as ViewMode) || 'list'
+    () => (localStorage.getItem('ferrodrive_view') as ViewMode) || 'list'
   );
 
   const [currentPath, setCurrentPath] = useState(() => {
@@ -208,7 +208,7 @@ function DriveApp() {
 
   useEffect(() => {
     applyTheme(theme);
-    localStorage.setItem('mydrive_theme', theme);
+    localStorage.setItem('ferrodrive_theme', theme);
     if (theme === 'system') {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
       const handler = () => applyTheme('system');
@@ -347,7 +347,7 @@ function DriveApp() {
 
   const handleViewModeChange = (next: ViewMode) => {
     setViewMode(next);
-    localStorage.setItem('mydrive_view', next);
+    localStorage.setItem('ferrodrive_view', next);
     api.updatePreferences({ viewMode: next }).catch(() => {});
   };
 

@@ -59,7 +59,7 @@ docker pull ghcr.io/akikungz/ferrodrive:latest
 git clone https://github.com/akikungz/ferrodrive.git
 cd ferrodrive
 cp .env.example .env
-mkdir -p /opt/mydrive/{config,db,temp,data}
+mkdir -p /opt/ferrodrive/{config,db,temp,data}
 docker compose up -d --build
 docker compose logs ferrodrive
 ```
@@ -76,12 +76,12 @@ After signing in at `http://<host>:8080`:
 ### Proxmox VE Unprivileged LXC Storage Layout
 
 ```text
-tank/app/mydrive  ->  /opt/mydrive
+tank/app/ferrodrive  ->  /opt/ferrodrive
   ├── config/         (optional config)
   ├── db/app.db       (SQLite WAL database + auto-generated .master.key)
   └── temp/           (chunked upload staging)
 
-tank/data         ->  /opt/mydrive/data  (mounted to /data inside container)
+tank/data           ->  /opt/ferrodrive/data  (mounted to /data inside container)
   └── users/<user>/   (raw Linux-style Home directories)
 ```
 
@@ -149,8 +149,8 @@ Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **
 | :--- | :--- | :--- |
 | `APP_PORT` | `8080` | HTTP port exposed inside the container |
 | `DATA_DIR` | `/data` | Root directory for per-user Home folders (`users/<user>/`) |
-| `DB_PATH` | `/opt/mydrive/db/app.db` | SQLite database file path (WAL mode) |
-| `TEMP_DIR` | `/opt/mydrive/temp` | Staging directory for chunked uploads (auto-cleaned after 24h) |
+| `DB_PATH` | `/opt/ferrodrive/db/app.db` | SQLite database file path (WAL mode) |
+| `TEMP_DIR` | `/opt/ferrodrive/temp` | Staging directory for chunked uploads (auto-cleaned after 24h) |
 | `TRUST_PROXY` | `false` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` headers |
 | `PUID` / `PGID` | `0` / `0` | Optional file ownership UID/GID for SMB/Syncthing compatibility |
 | `SESSION_SECRET` | *(auto)* | Optional hex key for sessions & encrypted IdP secrets (`.master.key` auto-generated if empty) |

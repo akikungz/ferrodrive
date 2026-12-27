@@ -114,7 +114,7 @@ pub async fn csrf_middleware(
     let has_session_cookie = headers
         .get(header::COOKIE)
         .and_then(|v| v.to_str().ok())
-        .map(|c| c.contains("mydrive_session="))
+        .map(|c| c.contains("ferrodrive_session="))
         .unwrap_or(false);
 
     if has_session_cookie {
