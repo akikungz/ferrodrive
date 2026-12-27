@@ -52,7 +52,7 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
       .getByLabel('File editor')
       .fill('# Ferrodrive Browser Test\n\nEdited inline in browser!');
     await page.getByRole('button', { name: 'Save' }).click();
-    await expect(page.getByText('Edited inline in browser!')).toBeVisible();
+    await expect(page.locator('p', { hasText: 'Edited inline in browser!' })).toBeVisible();
     await page.keyboard.press('Escape');
 
     // Star readme.md and verify via Sidebar Starred & Recent + collapse toggle
