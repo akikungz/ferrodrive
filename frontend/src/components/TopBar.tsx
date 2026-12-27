@@ -6,7 +6,6 @@ import {
   FolderUp,
   KeyRound,
   LayoutGrid,
-  Link2,
   List,
   LogOut,
   Menu,
@@ -18,8 +17,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { formatBytes } from '../api';
-import type { StorageInfo, ThemeMode, UserProfile, ViewMode } from '../types';
+import type { ThemeMode, UserProfile, ViewMode } from '../types';
 
 interface TopBarProps {
   appName: string;
@@ -34,13 +32,11 @@ interface TopBarProps {
   onViewModeChange: (mode: ViewMode) => void;
   theme: ThemeMode;
   onThemeChange: (mode: ThemeMode) => void;
-  storage: StorageInfo | null;
   onToggleMobileMenu: () => void;
   onGoHome: () => void;
   onUploadFiles: () => void;
   onUploadFolder: () => void;
   onNewFolder: () => void;
-  onOpenShares: () => void;
   onOpenAdmin: () => void;
   onOpenChangePassword: () => void;
   onLogout: () => void;
@@ -59,13 +55,11 @@ export function TopBar({
   onViewModeChange,
   theme,
   onThemeChange,
-  storage,
   onToggleMobileMenu,
   onGoHome,
   onUploadFiles,
   onUploadFolder,
   onNewFolder,
-  onOpenShares,
   onOpenAdmin,
   onOpenChangePassword,
   onLogout,
@@ -127,24 +121,6 @@ export function TopBar({
             {appName}
           </span>
         </button>
-
-        {/* Storage badge (desktop) */}
-        {storage && storage.totalBytes > 0 && (
-          <div className="hidden lg:flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 bg-zinc-100 dark:bg-zinc-800/70 px-2.5 py-1 rounded-full shrink-0">
-            <span className="w-16 h-1.5 rounded-full bg-zinc-200 dark:bg-zinc-700 overflow-hidden">
-              <span
-                className="block h-full bg-blue-500 rounded-full"
-                style={{
-                  width: `${Math.min(
-                    100,
-                    Math.max(2, ((storage.totalBytes - storage.freeBytes) / storage.totalBytes) * 100)
-                  )}%`,
-                }}
-              />
-            </span>
-            <span>{formatBytes(storage.freeBytes)} free</span>
-          </div>
-        )}
 
         {/* Center Search */}
         <div className="flex-1 max-w-xl mx-auto min-w-0">
@@ -340,17 +316,6 @@ export function TopBar({
                     </button>
                   </div>
                 </div>
-
-                <button
-                  onClick={() => {
-                    setUserMenuOpen(false);
-                    onOpenShares();
-                  }}
-                  className="w-full px-3.5 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                >
-                  <Link2 className="w-4 h-4 text-zinc-500" />
-                  Manage Share Links
-                </button>
 
                 {user.role === 'admin' && (
                   <button

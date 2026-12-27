@@ -718,13 +718,11 @@ function DriveApp() {
         onViewModeChange={handleViewModeChange}
         theme={theme}
         onThemeChange={handleThemeChange}
-        storage={storage}
         onToggleMobileMenu={() => setMobileMenuOpen((o) => !o)}
         onGoHome={() => navigate('/')}
         onUploadFiles={() => fileInputRef.current?.click()}
         onUploadFolder={() => folderInputRef.current?.click()}
         onNewFolder={() => setShowNewFolder(true)}
-        onOpenShares={() => setShareState({ open: true, item: null })}
         onOpenAdmin={() => setShowAdminModal(true)}
         onOpenChangePassword={() => setShowChangePassword(true)}
         onLogout={async () => {
