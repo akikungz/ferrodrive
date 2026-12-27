@@ -44,8 +44,10 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await page.getByRole('button', { name: 'Rendered' }).click();
     await expect(page.getByRole('heading', { name: 'Ferrodrive Browser Test' })).toBeVisible();
 
-    // Edit & save inline markdown content
+    // Edit & save inline markdown content (with line numbers & syntax footer)
     await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.getByText('Markdown', { exact: true })).toBeVisible();
+    await expect(page.getByText('Ln 1, Col 1')).toBeVisible();
     await page
       .getByLabel('File editor')
       .fill('# Ferrodrive Browser Test\n\nEdited inline in browser!');
