@@ -208,6 +208,8 @@ async fn main() {
                     let _ = cleanup_db.delete_trash_item(&item.id, &item.user_id).await;
                 }
             }
+            routes::thumbnails::cleanup_stale_thumbnails(&cleanup_config.temp_dir, 30 * 24 * 3600)
+                .await;
             rate_limiter.cleanup();
         }
     });

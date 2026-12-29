@@ -363,6 +363,10 @@ export const api = {
     return `/api/files/preview?path=${encodeURIComponent(path)}`;
   },
 
+  thumbnailUrl(path: string, size = 400): string {
+    return `/api/files/thumbnail?path=${encodeURIComponent(path)}&size=${size}`;
+  },
+
   async fetchPreviewText(path: string): Promise<string> {
     const res = await fetch(api.previewUrl(path), {
       credentials: 'include',

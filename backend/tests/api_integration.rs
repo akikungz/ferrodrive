@@ -1940,3 +1940,86 @@ async fn test_per_user_storage_quota_enforcement() {
         StatusCode::CREATED
     );
 }
+
+#[tokio::test]
+async fn test_image_thumbnail_webp_cache_and_etag() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Generate a real 800x600 PNG in memory
+    let mut img = image::RgbImage::new(800, 600);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    let photo_path = tmp.path().join("data/users/admin/photo.png");
+    std::fs::write(&photo_path, &png_bytes).unwrap();
+
+    // First request generates WebP thumbnail & caches it
+    let resp1 = client
+        .get(format!("{base}/api/files/thumbnail?path=/photo.png&size=200"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(
+        resp1
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/webp"
+    );
+    let etag = resp1
+        .headers()
+        .get(header::ETAG)
+        .expect("ETag missing")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let webp_bytes = resp1.bytes().await.unwrap();
+    assert!(webp_bytes.len() > 12);
+    assert_eq!(&webp_bytes[0..4], b"RIFF");
+    assert_eq!(&webp_bytes[8..12], b"WEBP");
+
+    // Second request with If-None-Match returns 304 Not Modified
+    let resp2 = client
+        .get(format!("{base}/api/files/thumbnail?path=/photo.png&size=200"))
+        .header(header::IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+
+    // Cached .webp file exists under temp/thumbnails
+    let thumb_files: Vec<_> = std::fs::read_dir(tmp.path().join("temp/thumbnails"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(thumb_files.len(), 1);
+    assert!(thumb_files[0]
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".webp"));
+
+    // SVG is rejected with 400 Bad Request
+    std::fs::write(
+        tmp.path().join("data/users/admin/icon.svg"),
+        b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/api/files/thumbnail?path=/icon.svg"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}

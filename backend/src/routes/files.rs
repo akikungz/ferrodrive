@@ -1519,7 +1519,7 @@ fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
     }
 }
 
-async fn resolve_readable_target(
+pub(crate) async fn resolve_readable_target(
     state: &AppState,
     user: &crate::db::User,
     path: &str,

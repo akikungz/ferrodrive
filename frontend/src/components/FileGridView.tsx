@@ -18,9 +18,13 @@ function GridThumbnail({ item }: { item: FileItem }) {
   const [failed, setFailed] = useState(false);
 
   if (item.category === 'image' && !failed) {
+    const src =
+      item.extension.toLowerCase() === 'svg'
+        ? api.previewUrl(item.path)
+        : api.thumbnailUrl(item.path, 400);
     return (
       <img
-        src={api.previewUrl(item.path)}
+        src={src}
         alt={item.name}
         loading="lazy"
         onError={() => setFailed(true)}
