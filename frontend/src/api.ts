@@ -548,6 +548,7 @@ export const api = {
     expiresAt?: string | null;
     password?: string | null;
     maxDownloads?: number | null;
+    mode?: 'download' | 'upload';
   }): Promise<ShareItem> {
     return request('/api/shares', {
       method: 'POST',
@@ -588,6 +589,74 @@ export const api = {
     });
     if (!res.ok) throw new ApiError(res.status, 'Failed to load preview');
     return res.text();
+  },
+
+  async publicFileDropUpload(params: {
+    token: string;
+    file: File;
+    signal?: AbortSignal;
+    onProgress?: (loadedBytes: number, totalBytes: number) => void;
+  }): Promise<{ name: string; size: number }> {
+    const { token, file, signal, onProgress } = params;
+    const base = `/api/public/s/${encodeURIComponent(token)}/uploads`;
+    const totalSize = file.size;
+    const totalChunks = totalSize === 0 ? 1 : Math.ceil(totalSize / CHUNK_SIZE);
+
+    const { uploadId } = await request<{ uploadId: string; receivedChunks: number[] }>(
+      `${base}/init`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: file.name,
+          totalSize,
+          totalChunks,
+        }),
+        signal,
+      }
+    );
+
+    let loaded = 0;
+    try {
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(totalSize, start + CHUNK_SIZE);
+        const chunk = file.slice(start, end);
+        const res = await fetch(`${base}/${encodeURIComponent(uploadId)}/chunk/${i}`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            'Content-Type': 'application/octet-stream',
+          },
+          body: chunk,
+          signal,
+        });
+        if (!res.ok) {
+          let msg = `Chunk ${i} failed (${res.status})`;
+          try {
+            const errJson = await res.json();
+            if (errJson?.error) msg = errJson.error;
+          } catch {
+            // ignore
+          }
+          throw new ApiError(res.status, msg);
+        }
+        loaded += chunk.size;
+        onProgress?.(loaded, totalSize);
+      }
+
+      return await request<{ name: string; size: number }>(
+        `${base}/${encodeURIComponent(uploadId)}/complete`,
+        { method: 'POST', signal }
+      );
+    } catch (err) {
+      await fetch(`${base}/${encodeURIComponent(uploadId)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      }).catch(() => {});
+      throw err;
+    }
   },
 };
 

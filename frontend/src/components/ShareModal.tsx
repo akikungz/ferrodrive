@@ -47,6 +47,7 @@ export function ShareModal({
   const [customExpiry, setCustomExpiry] = useState('');
   const [password, setPassword] = useState('');
   const [maxDownloads, setMaxDownloads] = useState('');
+  const [shareMode, setShareMode] = useState<'download' | 'upload'>('download');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // User-to-user grants state
@@ -176,6 +177,7 @@ export function ShareModal({
         expiresAt: computeExpiresAt(),
         password: password.trim() || null,
         maxDownloads: maxDl && maxDl > 0 ? maxDl : null,
+        mode: targetItem.isDir ? shareMode : 'download',
       });
       setShares((prev) => [created, ...prev]);
       setPassword('');
@@ -388,6 +390,41 @@ export function ShareModal({
                       Create Public Link
                     </div>
 
+                    {targetItem.isDir && (
+                      <div className="space-y-1">
+                        <span className="text-xs text-zinc-600 dark:text-zinc-400">Link Mode</span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setShareMode('download')}
+                            className={`h-9 px-2.5 rounded-lg border text-xs font-medium transition-colors ${
+                              shareMode === 'download'
+                                ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                                : 'border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            Download / View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShareMode('upload')}
+                            className={`h-9 px-2.5 rounded-lg border text-xs font-medium transition-colors ${
+                              shareMode === 'upload'
+                                ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-300'
+                                : 'border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            File Drop (Upload Only)
+                          </button>
+                        </div>
+                        {shareMode === 'upload' && (
+                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                            External users can upload files here without viewing or downloading existing contents.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <label className="block">
                         <span className="text-xs text-zinc-600 dark:text-zinc-400">Expiration</span>
@@ -406,7 +443,9 @@ export function ShareModal({
 
                       <label className="block">
                         <span className="text-xs text-zinc-600 dark:text-zinc-400">
-                          Max downloads (optional)
+                          {targetItem.isDir && shareMode === 'upload'
+                            ? 'Max uploads (optional)'
+                            : 'Max downloads (optional)'}
                         </span>
                         <input
                           type="number"
@@ -486,6 +525,11 @@ export function ShareModal({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
                             <span className="text-sm font-medium truncate">{s.name}</span>
+                            {s.mode === 'upload' && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 shrink-0">
+                                File Drop
+                              </span>
+                            )}
                             {s.hasPassword && (
                               <span title="Password protected">
                                 <Lock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
@@ -501,7 +545,7 @@ export function ShareModal({
                               {s.expiresAt ? `Expires ${formatDate(s.expiresAt)}` : 'No expiry'}
                             </span>
                             <span>
-                              Downloads: {s.downloadCount}
+                              {s.mode === 'upload' ? 'Uploads' : 'Downloads'}: {s.downloadCount}
                               {s.maxDownloads ? ` / ${s.maxDownloads}` : ''}
                             </span>
                           </div>

@@ -139,6 +139,7 @@ pub struct Share {
     pub owner_id: String,
     pub file_path: String,
     pub is_dir: bool,
+    pub share_mode: String, // "download" | "upload"
     pub password_hash: Option<String>,
     pub expires_at: Option<String>,
     pub max_downloads: Option<i64>,

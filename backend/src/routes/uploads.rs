@@ -26,11 +26,11 @@ use crate::security::path::{
 use crate::security::quota::enforce_user_quota;
 use crate::state::AppState;
 
-fn parse_upload_uuid(raw: &str) -> AppResult<Uuid> {
+pub fn parse_upload_uuid(raw: &str) -> AppResult<Uuid> {
     Uuid::parse_str(raw.trim()).map_err(|_| AppError::bad_request("Invalid upload session ID"))
 }
 
-fn safe_upload_temp_dir(temp_dir: &Path, upload_uuid: Uuid) -> AppResult<PathBuf> {
+pub fn safe_upload_temp_dir(temp_dir: &Path, upload_uuid: Uuid) -> AppResult<PathBuf> {
     let uploads_root = temp_dir.join("uploads");
     std::fs::create_dir_all(&uploads_root)?;
     let uploads_canon = std::fs::canonicalize(&uploads_root)?;
@@ -224,7 +224,7 @@ pub async fn upload_chunk(
         .await?
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
-    if session.user_id != user.id {
+    if session.user_id != user.id || session.target_dir.starts_with("@filedrop:") {
         return Err(AppError::forbidden(
             "Not authorized for this upload session",
         ));
@@ -281,7 +281,7 @@ pub async fn complete_upload(
         .await?
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
-    if session.user_id != user.id {
+    if session.user_id != user.id || session.target_dir.starts_with("@filedrop:") {
         return Err(AppError::forbidden(
             "Not authorized for this upload session",
         ));

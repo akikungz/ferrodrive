@@ -221,6 +221,7 @@ export interface ShareItem {
   filePath: string;
   name: string;
   isDir: boolean;
+  mode?: 'download' | 'upload';
   hasPassword: boolean;
   expiresAt: string | null;
   maxDownloads: number | null;
@@ -346,6 +347,7 @@ export interface PublicShareResponse {
   token: string;
   name: string;
   isDir: boolean;
+  mode?: 'download' | 'upload';
   requiresPassword: boolean;
   mimeType?: string;
   extension?: string;

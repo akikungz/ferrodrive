@@ -120,6 +120,7 @@ impl SqliteRepository {
                 owner_id TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 is_dir INTEGER NOT NULL DEFAULT 0,
+                share_mode TEXT NOT NULL DEFAULT 'download',
                 password_hash TEXT,
                 expires_at TEXT,
                 max_downloads INTEGER,
@@ -241,6 +242,15 @@ impl SqliteRepository {
             .await?;
         }
 
+        let share_cols = self.table_columns("shares").await?;
+        if !share_cols.contains("share_mode") {
+            sqlx::query(
+                "ALTER TABLE shares ADD COLUMN share_mode TEXT NOT NULL DEFAULT 'download'",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+
         let session_cols = self.table_columns("sessions").await?;
         for (col, ddl) in [
             (
@@ -295,6 +305,7 @@ impl SqliteRepository {
             owner_id: row.get("owner_id"),
             file_path: row.get("file_path"),
             is_dir: row.get::<i64, _>("is_dir") != 0,
+            share_mode: row.get("share_mode"),
             password_hash: row.get("password_hash"),
             expires_at: row.get("expires_at"),
             max_downloads: row.get("max_downloads"),
@@ -870,14 +881,15 @@ impl MetadataRepository for SqliteRepository {
 
     async fn create_share(&self, share: &Share) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO shares (id, token, owner_id, file_path, is_dir, password_hash, expires_at, max_downloads, download_count, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO shares (id, token, owner_id, file_path, is_dir, share_mode, password_hash, expires_at, max_downloads, download_count, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&share.id)
         .bind(&share.token)
         .bind(&share.owner_id)
         .bind(&share.file_path)
         .bind(if share.is_dir { 1i64 } else { 0i64 })
+        .bind(&share.share_mode)
         .bind(&share.password_hash)
         .bind(&share.expires_at)
         .bind(share.max_downloads)

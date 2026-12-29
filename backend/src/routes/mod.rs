@@ -45,6 +45,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/public/s/{token}/verify",
             post(shares::verify_public_share),
         )
+        .route(
+            "/api/public/s/{token}/uploads/init",
+            post(shares::init_public_upload),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             rate_limit_middleware,
@@ -157,6 +161,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/public/s/{token}/download",
             get(shares::download_public_share),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/{upload_id}/chunk/{index}",
+            put(shares::upload_public_chunk).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/{upload_id}/complete",
+            post(shares::complete_public_upload),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/{upload_id}",
+            delete(shares::cancel_public_upload),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
