@@ -326,4 +326,104 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await page.getByRole('button', { name: 'Audit Log' }).click();
     await expect(page.getByText('auth.login').first()).toBeVisible();
   });
+
+  test('v0.4.0 flows: dual quota/shared sidebar, storage analyzer treemap & duplicates, and file drop share', async ({
+    page,
+    browser,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(readBootstrapPassword());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // 1. Sidebar always shows BOTH My usage AND Shared storage
+    const aside = page.locator('aside').first();
+    await expect(aside.getByText('My usage')).toBeVisible();
+    await expect(aside.getByText('Shared storage')).toBeVisible();
+
+    // 2. Upload two identical files so Duplicate Finder detects them
+    const dupContent = Buffer.from('ferrodrive-v040-duplicate-content-'.repeat(40));
+    const fileInput = page.locator('input[type="file"]:not([webkitdirectory])');
+    await fileInput.setInputFiles([
+      { name: 'dup-one.txt', mimeType: 'text/plain', buffer: dupContent },
+      { name: 'dup-two.txt', mimeType: 'text/plain', buffer: dupContent },
+    ]);
+    await expect(page.getByRole('main').getByText('dup-one.txt', { exact: true })).toBeVisible();
+    await expect(page.getByRole('main').getByText('dup-two.txt', { exact: true })).toBeVisible();
+    // Dismiss completed upload tray so it doesn't cover lower buttons
+    await page.getByTitle('Dismiss').click();
+
+    // 3. Navigate to /@storage (Storage Analyzer)
+    await page.getByRole('button', { name: 'Storage', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Storage Analyzer' })).toBeVisible();
+    await expect(page.getByText('My Quota & Usage')).toBeVisible();
+    await expect(page.getByText('Shared Storage (Disk)')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Largest Files' })).toBeVisible();
+    await expect(page.getByRole('cell', { name: /dup-one\.txt/ })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Scan for Duplicates' }).click();
+    await expect(page.getByText(/Found 1 duplicate group/)).toBeVisible();
+    await expect(page.getByText(/Reclaimable:/)).toBeVisible();
+
+    // 4. Create a File Drop (upload-only) public share link on /DropBox and test as anonymous user
+    await aside.getByRole('button', { name: 'My Home' }).click();
+    await page.getByRole('button', { name: 'New Folder' }).first().click();
+    await page.getByPlaceholder('Untitled folder').fill('DropBox');
+    await page.getByRole('button', { name: 'Create' }).click();
+    await expect(page.getByRole('main').getByText('DropBox', { exact: true })).toBeVisible();
+
+    // Put a private file inside DropBox
+    await page.getByRole('main').getByText('DropBox', { exact: true }).dblclick();
+    await page.getByRole('button', { name: 'New File' }).first().click();
+    await page.getByPlaceholder('notes.md').fill('private-existing.txt');
+    await page.getByRole('button', { name: 'Create' }).click();
+    await expect(page.getByLabel('File editor')).toBeVisible();
+    await page.getByLabel('File editor').fill('do not leak');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByLabel('File editor')).toHaveCount(0);
+    await expect(page.getByText('do not leak')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByText('do not leak')).toHaveCount(0);
+    await aside.getByRole('button', { name: 'My Home' }).click();
+    await expect(page.getByRole('main').getByText('DropBox', { exact: true })).toBeVisible();
+
+    // Open Share modal on DropBox -> Public Links -> File Drop (Upload Only)
+    const dropRow = page.locator('tr', { hasText: 'DropBox' });
+    await dropRow.click();
+    await page.getByRole('button', { name: 'Share', exact: true }).first().click();
+    await page.getByRole('button', { name: /Public Links/i }).click();
+    await page.getByRole('button', { name: 'File Drop (Upload Only)' }).click();
+    await page.getByRole('button', { name: /Create & Copy Link/i }).click();
+    await expect(page.getByText('File Drop', { exact: true })).toBeVisible();
+
+    const sharesData = await page.evaluate(async () => {
+      const r = await fetch('/api/shares?path=/DropBox', { credentials: 'include' });
+      return r.json();
+    });
+    const dropToken = sharesData.shares[0].token as string;
+    await page.keyboard.press('Escape');
+
+    // Open /s/<token> in an anonymous context
+    const anonCtx = await browser.newContext();
+    const anonPage = await anonCtx.newPage();
+    await anonPage.goto(`/s/${dropToken}`);
+    await expect(anonPage.getByText(/Upload files to/i)).toBeVisible();
+    await expect(anonPage.getByText('private-existing.txt')).toHaveCount(0);
+    await expect(anonPage.getByRole('link', { name: /Download/i })).toHaveCount(0);
+
+    await anonPage.locator('input[type="file"]').setInputFiles({
+      name: 'guest-upload.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('hello from public file drop'),
+    });
+    await expect(anonPage.getByText('Uploaded', { exact: true })).toBeVisible();
+    await anonCtx.close();
+
+    // Verify owner sees guest-upload.txt inside /DropBox
+    await page.getByRole('main').getByText('DropBox', { exact: true }).dblclick();
+    await expect(
+      page.getByRole('main').getByText('guest-upload.txt', { exact: true })
+    ).toBeVisible();
+  });
 });

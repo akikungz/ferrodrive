@@ -33,13 +33,15 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
 - **Linux-Style Home Isolation + User-to-User Sharing:**
   - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot traverse into another user's Home.
   - Share any file or folder internally with other Ferrodrive users (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
-  - Create external **public share links** (`/s/{token}`) with optional expiration date, password protection, and max download count.
+  - Create external **public share links** (`/s/{token}`) with optional expiration date, password protection, and max download count—plus **File Drop (Upload-Only)** links on folders so external contributors can upload files without viewing or downloading existing contents (enforces owner quota and `Keep Both` collision safety).
 - **Clean Google Drive-Like UX (Slim Collapsible Sidebar):**
-  - Lightweight collapsible navigation rail (`204px` expanded / `56px` icon-only rail / mobile slide-over drawer) with **My Home**, **Shared with me**, **Starred**, **Recent**, **Trash**, and **Share Links**.
+  - Lightweight collapsible navigation rail (`204px` expanded / `56px` icon-only rail / mobile slide-over drawer) with **My Home**, **Shared with me**, **Starred**, **Recent**, **Trash**, **Storage**, and **Share Links**.
+  - **Storage Analyzer (`/@storage`)** with an interactive zero-dependency **Squarified Treemap** (drill down into folders), **Category Breakdown** (images, videos, audio, documents, archives, code, other), **Top 20 Largest Files**, and **SHA-256 Duplicate File Finder** with reclaimable space summary.
   - **Trash / Recycle Bin (`/@trash`)** with soft delete, one-click restore (recreates missing parent folders safely), permanent delete, Empty Trash, and configurable automatic retention purge (1–365 days).
   - **Create New File** directly in the browser (`.md`, `.txt`, `.json`, `.yaml` quick pills) opening immediately in the inline editor.
   - **Conflict Resolution Dialog** on upload, move, and copy (*Keep Both*, *Replace Existing*, or *Skip Conflicting*).
-  - **Per-User & Default Storage Quotas** managed from Admin Settings with HTTP `507 Insufficient Storage` enforcement (counting both Home and Trash) and a live sidebar usage bar.
+  - **Per-User & Default Storage Quotas + Shared Storage Display:** Admin Settings includes an inline quota editor (`Default` / `Unlimited` / custom `MB`/`GB`) with HTTP `507 Insufficient Storage` enforcement (counting both Home and Trash). The sidebar footer always shows **both** personal usage/quota **and** shared host volume free/total capacity.
+  - **Drag-to-Move Inside Web UI:** Drag files/folders (or multi-selections) directly onto folders or ancestor breadcrumbs to move them through the conflict-checked pipeline, without conflicting with OS drag-and-drop uploads.
   - **Server-Side WebP Image Thumbnail Cache** (`/api/files/thumbnail`) with `ETag` / `304 Not Modified` caching for fast Grid view photo browsing (30-day automatic stale cache pruning).
   - **Recursive search (`Ctrl+K` / `All` toggle)** across subfolders, **List / Grid view** toggle (with lazy WebP thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
   - **In-browser Text / Markdown / Code Editor** with raw/rendered Markdown toggle, `Tab` indentation, `Ctrl+S` / `Cmd+S` save shortcut, and atomic disk writes (respects Home ownership & shared `Editor` permissions).
