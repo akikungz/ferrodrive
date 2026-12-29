@@ -78,6 +78,10 @@ async fn main() {
             .and_then(|v| v.parse::<u32>().ok())
             .map(|d| d.clamp(1, 365))
             .unwrap_or(30),
+        default_quota_bytes: stored_settings
+            .get("default_quota_bytes")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0),
     }));
 
     let http_client = reqwest::Client::builder()

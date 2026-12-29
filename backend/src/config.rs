@@ -30,6 +30,8 @@ pub struct RuntimeSettings {
     pub allow_public_shares: bool,
     #[serde(default = "default_trash_retention_days")]
     pub trash_retention_days: u32,
+    #[serde(default)]
+    pub default_quota_bytes: Option<u64>,
 }
 
 fn default_app_name() -> String {
@@ -52,6 +54,7 @@ impl Default for RuntimeSettings {
             local_auth_enabled: true,
             allow_public_shares: true,
             trash_retention_days: default_trash_retention_days(),
+            default_quota_bytes: None,
         }
     }
 }

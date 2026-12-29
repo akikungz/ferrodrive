@@ -103,13 +103,34 @@ export function Sidebar({
     },
   ];
 
-  const usedPercent =
-    storage && storage.totalBytes > 0
-      ? Math.min(
-          100,
-          Math.max(2, ((storage.totalBytes - storage.freeBytes) / storage.totalBytes) * 100)
-        )
-      : 0;
+  const hasQuota = storage?.quotaBytes != null && storage.quotaBytes > 0;
+  const usedBytes = storage?.usedBytes ?? 0;
+  const usedPercent = hasQuota
+    ? Math.min(100, Math.max(0, (usedBytes / storage!.quotaBytes!) * 100))
+    : storage && storage.totalBytes > 0
+    ? Math.min(
+        100,
+        Math.max(2, ((storage.totalBytes - storage.freeBytes) / storage.totalBytes) * 100)
+      )
+    : 0;
+  const barColor =
+    hasQuota && usedPercent >= 95
+      ? 'bg-red-500'
+      : hasQuota && usedPercent >= 80
+      ? 'bg-amber-500'
+      : 'bg-blue-500';
+  const footerLabel = hasQuota
+    ? `${formatBytes(usedBytes)} of ${formatBytes(storage!.quotaBytes!)}`
+    : storage && storage.totalBytes > 0
+    ? `${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}`
+    : '';
+  const footerTooltip = hasQuota
+    ? `Quota: ${formatBytes(usedBytes)} used of ${formatBytes(storage!.quotaBytes!)}`
+    : storage && storage.totalBytes > 0
+    ? `${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}${
+        storage.usedBytes != null ? ` · Your usage: ${formatBytes(storage.usedBytes)}` : ''
+      }`
+    : '';
 
   const renderContent = (isCollapsed: boolean, isMobile = false) => (
     <div className="h-full flex flex-col py-2.5 px-2 select-none">
@@ -174,26 +195,26 @@ export function Sidebar({
         ))}
       </nav>
 
-      {/* Subtle single-line storage footer */}
-      {storage && storage.totalBytes > 0 && (
+      {/* Subtle single-line storage / quota footer */}
+      {storage && (hasQuota || storage.totalBytes > 0) && (
         <div className="pt-2 mt-2 border-t border-zinc-200/80 dark:border-zinc-800/80 px-1.5">
           {isCollapsed ? (
             <div
               className="flex justify-center py-1 text-zinc-400 dark:text-zinc-500"
-              title={`${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}`}
+              title={footerTooltip}
             >
               <HardDrive className="w-4 h-4" />
             </div>
           ) : (
-            <div className="px-1 py-1">
+            <div className="px-1 py-1" title={footerTooltip}>
               <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden mb-1.5">
                 <div
-                  className="h-full bg-blue-500 rounded-full"
+                  className={`h-full rounded-full ${barColor}`}
                   style={{ width: `${usedPercent}%` }}
                 />
               </div>
               <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate tabular-nums">
-                {formatBytes(storage.freeBytes)} free of {formatBytes(storage.totalBytes)}
+                {footerLabel}
               </div>
             </div>
           )}

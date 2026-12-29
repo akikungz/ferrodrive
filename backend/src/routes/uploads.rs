@@ -23,6 +23,7 @@ use crate::security::path::{
     apply_ownership, parse_safe_segments, resolve_existing, resolve_parent_and_new_name,
     segments_to_virtual_path, validate_entry_name,
 };
+use crate::security::quota::enforce_user_quota;
 use crate::state::AppState;
 
 fn parse_upload_uuid(raw: &str) -> AppResult<Uuid> {
@@ -64,21 +65,21 @@ async fn resolve_writable_upload_target(
     state: &AppState,
     user: &crate::db::User,
     target_dir: &str,
-) -> AppResult<(PathBuf, String, String)> {
+) -> AppResult<(PathBuf, String, String, crate::db::User)> {
     match resolve_virtual_scope(state, user, target_dir).await? {
         ResolvedScope::Home { root_canon } => {
             let (_, virtual_dir) = resolve_existing(&root_canon, target_dir)?;
-            Ok((root_canon, virtual_dir, String::new()))
+            Ok((root_canon, virtual_dir, String::new(), user.clone()))
         }
         ResolvedScope::SharedVirtualRoot => Err(AppError::forbidden(
             "Cannot upload directly into Shared with me",
         )),
         ResolvedScope::SharedGrant {
             grant,
+            owner,
             grant_target_canon,
             subpath,
             permission,
-            ..
         } => {
             if !permission.can_write() {
                 return Err(AppError::forbidden(
@@ -92,6 +93,7 @@ async fn resolve_writable_upload_target(
                 grant_target_canon,
                 subpath,
                 format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
+                (*owner).clone(),
             ))
         }
     }
@@ -103,7 +105,7 @@ pub async fn init_upload(
     Json(payload): Json<InitUploadPayload>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let (base_canon, rel_dir, virtual_prefix) =
+    let (base_canon, rel_dir, virtual_prefix, quota_owner) =
         resolve_writable_upload_target(&state, &user, &payload.target_dir).await?;
     let _ = resolve_existing(&base_canon, &rel_dir)?;
 
@@ -134,24 +136,42 @@ pub async fn init_upload(
         None
     };
 
-    if payload.conflict == ConflictStrategy::Fail {
-        let mut check_path = base_canon.clone();
-        for seg in parse_safe_segments(&rel_dir)? {
+    let mut check_path = base_canon.clone();
+    for seg in parse_safe_segments(&rel_dir)? {
+        check_path.push(seg);
+    }
+    if let Some(ref rel) = clean_rel {
+        for seg in parse_safe_segments(rel)? {
             check_path.push(seg);
         }
-        if let Some(ref rel) = clean_rel {
-            for seg in parse_safe_segments(rel)? {
-                check_path.push(seg);
-            }
-        } else {
-            check_path.push(&valid_name);
-        }
-        if check_path.starts_with(&base_canon) && std::fs::symlink_metadata(&check_path).is_ok() {
-            return Err(AppError::conflict(format!(
-                "\"{valid_name}\" already exists"
-            )));
-        }
+    } else {
+        check_path.push(&valid_name);
     }
+    let existing_size = if check_path.starts_with(&base_canon) {
+        std::fs::symlink_metadata(&check_path)
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    if payload.conflict == ConflictStrategy::Fail
+        && check_path.starts_with(&base_canon)
+        && std::fs::symlink_metadata(&check_path).is_ok()
+    {
+        return Err(AppError::conflict(format!(
+            "\"{valid_name}\" already exists"
+        )));
+    }
+
+    let additional_bytes = if payload.conflict == ConflictStrategy::Overwrite {
+        (payload.total_size.max(0) as u64).saturating_sub(existing_size)
+    } else {
+        payload.total_size.max(0) as u64
+    };
+    enforce_user_quota(&state, &quota_owner, additional_bytes).await?;
 
     let upload_uuid = Uuid::new_v4();
     let upload_id = upload_uuid.to_string();
@@ -267,7 +287,7 @@ pub async fn complete_upload(
         ));
     }
 
-    let (root_canon, rel_target_dir, virtual_prefix) =
+    let (root_canon, rel_target_dir, virtual_prefix, quota_owner) =
         resolve_writable_upload_target(&state, &user, &session.target_dir).await?;
 
     let (final_parent_virtual, final_name) = if let Some(ref rel) = session.relative_path {
@@ -380,6 +400,22 @@ pub async fn complete_upload(
             "Assembled size mismatch: expected {}, got {written_total}",
             session.total_size
         )));
+    }
+
+    let replacing_size = if conflict_strategy == ConflictStrategy::Overwrite {
+        std::fs::symlink_metadata(&final_target)
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink())
+            .map(|m| m.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let commit_delta = (written_total.max(0) as u64).saturating_sub(replacing_size);
+    if let Err(quota_err) = enforce_user_quota(&state, &quota_owner, commit_delta).await {
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        let _ = state.db.delete_upload_session(&clean_id).await;
+        return Err(quota_err);
     }
 
     match tokio::fs::rename(&assembled_path, &final_target).await {

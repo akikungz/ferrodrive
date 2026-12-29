@@ -68,6 +68,7 @@ impl SqliteRepository {
                 groups_json TEXT NOT NULL DEFAULT '[]',
                 idp_id TEXT,
                 preferences_json TEXT NOT NULL DEFAULT '{\"theme\":\"system\",\"viewMode\":\"list\"}',
+                quota_bytes INTEGER,
                 created_at TEXT NOT NULL
             );",
             "CREATE TABLE IF NOT EXISTS sessions (
@@ -191,6 +192,11 @@ impl SqliteRepository {
                 .execute(&self.pool)
                 .await?;
         }
+        if !user_cols.contains("quota_bytes") {
+            sqlx::query("ALTER TABLE users ADD COLUMN quota_bytes INTEGER")
+                .execute(&self.pool)
+                .await?;
+        }
 
         // Ensure existing bootstrap local admin keeps admin privileges after migration
         sqlx::query(
@@ -237,6 +243,7 @@ impl SqliteRepository {
             groups_json: row.get("groups_json"),
             idp_id: row.get("idp_id"),
             preferences_json: row.get("preferences_json"),
+            quota_bytes: row.get("quota_bytes"),
             created_at: row.get("created_at"),
         }
     }
@@ -369,8 +376,8 @@ impl MetadataRepository for SqliteRepository {
 
     async fn upsert_user(&self, user: &User) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO users (id, subject, username, email, display_name, auth_provider, password_hash, root_folder, role, disabled, groups_json, idp_id, preferences_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO users (id, subject, username, email, display_name, auth_provider, password_hash, root_folder, role, disabled, groups_json, idp_id, preferences_json, quota_bytes, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(subject) DO UPDATE SET
                username = excluded.username,
                email = excluded.email,
@@ -396,6 +403,7 @@ impl MetadataRepository for SqliteRepository {
         .bind(&user.groups_json)
         .bind(&user.idp_id)
         .bind(&user.preferences_json)
+        .bind(user.quota_bytes)
         .bind(&user.created_at)
         .execute(&self.pool)
         .await?;
@@ -429,6 +437,15 @@ impl MetadataRepository for SqliteRepository {
     async fn update_user_password(&self, user_id: &str, password_hash: &str) -> AppResult<bool> {
         let res = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(password_hash)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn update_user_quota(&self, user_id: &str, quota_bytes: Option<i64>) -> AppResult<bool> {
+        let res = sqlx::query("UPDATE users SET quota_bytes = ? WHERE id = ?")
+            .bind(quota_bytes)
             .bind(user_id)
             .execute(&self.pool)
             .await?;

@@ -1752,3 +1752,183 @@ async fn test_conflict_resolution_upload_move_copy() {
     assert_eq!(mv_kb["moved"], 1);
     assert!(tmp.path().join("data/users/admin/Target/a (2).txt").exists());
 }
+
+#[tokio::test]
+async fn test_per_user_storage_quota_enforcement() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create bob with a strict 100-byte quota
+    let bob_pw = random_test_secret();
+    let bob_user: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "bob",
+            "password": &bob_pw,
+            "role": "user",
+            "quotaBytes": 100
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_user["id"].as_str().unwrap().to_string();
+    assert_eq!(bob_user["effectiveQuotaBytes"], 100);
+
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+
+    // 60-byte file succeeds
+    let content_60 = "a".repeat(60);
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "f1.txt", "content": content_60 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Listing reports usedBytes == 60 and quotaBytes == 100
+    let list: Value = bob
+        .get(format!("{base}/api/files?path=/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["storage"]["usedBytes"], 60);
+    assert_eq!(list["storage"]["quotaBytes"], 100);
+
+    // 50-byte upload exceeds 100-byte quota -> 507 Insufficient Storage
+    assert_eq!(
+        bob.post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": "big.bin",
+                "totalSize": 50,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+
+    // create_file, save_file_content, and copy exceeding quota all return 507
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "f2.txt", "content": "b".repeat(50) }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(
+        bob.put(format!("{base}/api/files/content"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/f1.txt", "content": "c".repeat(120) }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/files/copy"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/f1.txt"], "destination": "/" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+
+    // Soft-delete f1.txt to Trash -> Trash STILL counts toward quota!
+    assert_eq!(
+        bob.delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/f1.txt"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": "still_blocked.bin",
+                "totalSize": 50,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+
+    // Empty Trash -> frees quota -> 50-byte upload succeeds!
+    assert_eq!(
+        bob.post(format!("{base}/api/trash/empty"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": "ok.bin",
+                "totalSize": 50,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Admin sets bob's quota to 0 (unlimited) -> 200-byte create succeeds
+    let updated: Value = admin
+        .put(format!("{base}/api/admin/users/{bob_id}"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "quotaBytes": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(updated["effectiveQuotaBytes"].is_null());
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "huge.txt", "content": "z".repeat(200) }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+}

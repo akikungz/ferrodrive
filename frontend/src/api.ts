@@ -190,6 +190,7 @@ export const api = {
     displayName?: string;
     email?: string;
     role: 'user' | 'admin';
+    quotaBytes?: number | null;
   }): Promise<AdminUserDto> {
     return request('/api/admin/users', {
       method: 'POST',
@@ -199,7 +200,13 @@ export const api = {
 
   updateAdminUser(
     id: string,
-    payload: { role?: 'admin' | 'user'; disabled?: boolean; newPassword?: string }
+    payload: {
+      role?: 'admin' | 'user';
+      disabled?: boolean;
+      newPassword?: string;
+      quotaBytes?: number | null;
+      clearQuota?: boolean;
+    }
   ): Promise<AdminUserDto> {
     return request(`/api/admin/users/${encodeURIComponent(id)}`, {
       method: 'PUT',

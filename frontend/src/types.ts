@@ -91,6 +91,8 @@ export interface FileItem {
 export interface StorageInfo {
   totalBytes: number;
   freeBytes: number;
+  usedBytes?: number;
+  quotaBytes?: number | null;
 }
 
 export interface TrashItemDto {
@@ -190,6 +192,7 @@ export interface RuntimeSettingsDto {
   localAuthEnabled: boolean;
   allowPublicShares: boolean;
   trashRetentionDays?: number;
+  defaultQuotaBytes?: number | null;
 }
 
 export interface OidcConfigDto {
@@ -242,6 +245,9 @@ export interface AdminUserDto {
   role: 'admin' | 'user';
   disabled: boolean;
   groups: string[];
+  quotaBytes?: number | null;
+  effectiveQuotaBytes?: number | null;
+  usedBytes?: number;
   createdAt: string;
 }
 

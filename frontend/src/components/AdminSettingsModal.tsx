@@ -14,7 +14,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, formatBytes } from '../api';
 import type {
   AdminUserDto,
   IdentityProviderDto,
@@ -72,7 +72,10 @@ export function AdminSettingsModal({
     localAuthEnabled: true,
     allowPublicShares: true,
     trashRetentionDays: 30,
+    defaultQuotaBytes: null,
   });
+  const [defaultQuotaValue, setDefaultQuotaValue] = useState('');
+  const [defaultQuotaUnit, setDefaultQuotaUnit] = useState<'MB' | 'GB'>('GB');
   const [savingSettings, setSavingSettings] = useState(false);
 
   const [idps, setIdps] = useState<IdentityProviderDto[]>([]);
@@ -99,6 +102,7 @@ export function AdminSettingsModal({
     email: '',
     password: '',
     role: 'user' as 'user' | 'admin',
+    quotaGb: '',
   });
   const [creatingUser, setCreatingUser] = useState(false);
 
@@ -111,6 +115,20 @@ export function AdminSettingsModal({
         api.listAdminUsers(),
       ]);
       setSettings(sRes);
+      if (sRes.defaultQuotaBytes && sRes.defaultQuotaBytes > 0) {
+        const gb = 1024 * 1024 * 1024;
+        if (sRes.defaultQuotaBytes % gb === 0) {
+          setDefaultQuotaUnit('GB');
+          setDefaultQuotaValue(String(sRes.defaultQuotaBytes / gb));
+        } else {
+          setDefaultQuotaUnit('MB');
+          setDefaultQuotaValue(
+            String(Math.max(1, Math.round(sRes.defaultQuotaBytes / (1024 * 1024))))
+          );
+        }
+      } else {
+        setDefaultQuotaValue('');
+      }
       setIdps(iRes.providers);
       setUsers(uRes.users);
     } catch (err: any) {
@@ -140,7 +158,16 @@ export function AdminSettingsModal({
     e.preventDefault();
     setSavingSettings(true);
     try {
-      const saved = await api.updateAdminSettings(settings);
+      const num = Number(defaultQuotaValue.trim());
+      const multiplier = defaultQuotaUnit === 'GB' ? 1024 * 1024 * 1024 : 1024 * 1024;
+      const defaultQuotaBytes =
+        defaultQuotaValue.trim() !== '' && Number.isFinite(num) && num > 0
+          ? Math.round(num * multiplier)
+          : null;
+      const saved = await api.updateAdminSettings({
+        ...settings,
+        defaultQuotaBytes,
+      });
       setSettings(saved);
       onSettingsChanged(saved);
       onNotify('success', 'System settings saved (no restart required)');
@@ -268,9 +295,28 @@ export function AdminSettingsModal({
     e.preventDefault();
     setCreatingUser(true);
     try {
-      const created = await api.createLocalUser(newUser);
+      const parsedQuotaGb = Number(newUser.quotaGb.trim());
+      const quotaBytes =
+        newUser.quotaGb.trim() !== '' && Number.isFinite(parsedQuotaGb) && parsedQuotaGb >= 0
+          ? Math.round(parsedQuotaGb * 1024 * 1024 * 1024)
+          : null;
+      const created = await api.createLocalUser({
+        username: newUser.username,
+        displayName: newUser.displayName,
+        email: newUser.email,
+        password: newUser.password,
+        role: newUser.role,
+        quotaBytes,
+      });
       setUsers((prev) => [...prev, created]);
-      setNewUser({ username: '', displayName: '', email: '', password: '', role: 'user' });
+      setNewUser({
+        username: '',
+        displayName: '',
+        email: '',
+        password: '',
+        role: 'user',
+        quotaGb: '',
+      });
       setShowNewUser(false);
       onNotify('success', `Created user "${created.username}" with home folder`);
     } catch (err: any) {
@@ -282,7 +328,13 @@ export function AdminSettingsModal({
 
   const handleUpdateUser = async (
     id: string,
-    patch: { role?: 'admin' | 'user'; disabled?: boolean; newPassword?: string }
+    patch: {
+      role?: 'admin' | 'user';
+      disabled?: boolean;
+      newPassword?: string;
+      quotaBytes?: number | null;
+      clearQuota?: boolean;
+    }
   ) => {
     try {
       const updated = await api.updateAdminUser(id, patch);
@@ -944,17 +996,28 @@ export function AdminSettingsModal({
                     onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
                     className="h-9 px-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
                   />
-                  <div className="sm:col-span-2 flex items-center justify-between gap-2">
-                    <select
-                      value={newUser.role}
-                      onChange={(e) =>
-                        setNewUser({ ...newUser, role: e.target.value as 'user' | 'admin' })
-                      }
-                      className="h-9 px-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
-                    >
-                      <option value="user">Role: User</option>
-                      <option value="admin">Role: Admin</option>
-                    </select>
+                  <div className="sm:col-span-2 flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={newUser.role}
+                        onChange={(e) =>
+                          setNewUser({ ...newUser, role: e.target.value as 'user' | 'admin' })
+                        }
+                        className="h-9 px-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                      >
+                        <option value="user">Role: User</option>
+                        <option value="admin">Role: Admin</option>
+                      </select>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.5"
+                        placeholder="Quota GB (blank=default, 0=unlimited)"
+                        value={newUser.quotaGb}
+                        onChange={(e) => setNewUser({ ...newUser, quotaGb: e.target.value })}
+                        className="h-9 w-56 px-2.5 text-xs rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                      />
+                    </div>
                     <div className="flex gap-2">
                       <button
                         type="button"
@@ -983,6 +1046,7 @@ export function AdminSettingsModal({
                       <th className="py-2.5 px-3">User</th>
                       <th className="py-2.5 px-3">Source</th>
                       <th className="py-2.5 px-3">Home Folder</th>
+                      <th className="py-2.5 px-3">Storage / Quota</th>
                       <th className="py-2.5 px-3">Role</th>
                       <th className="py-2.5 px-3">Status</th>
                       <th className="py-2.5 px-3 text-right">Actions</th>
@@ -1008,6 +1072,43 @@ export function AdminSettingsModal({
                           </td>
                           <td className="py-2.5 px-3 font-mono text-zinc-600 dark:text-zinc-400">
                             /users/{u.rootFolder}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const raw = window.prompt(
+                                  `Set storage quota for "${u.username}" in MB (blank = system default, 0 = unlimited):`,
+                                  u.quotaBytes == null
+                                    ? ''
+                                    : u.quotaBytes === 0
+                                    ? '0'
+                                    : String(Math.round(u.quotaBytes / (1024 * 1024)))
+                                );
+                                if (raw === null) return;
+                                const trimmed = raw.trim();
+                                if (trimmed === '') {
+                                  handleUpdateUser(u.id, { clearQuota: true });
+                                } else {
+                                  const mb = Number(trimmed);
+                                  if (Number.isFinite(mb) && mb >= 0) {
+                                    handleUpdateUser(u.id, {
+                                      quotaBytes: Math.round(mb * 1024 * 1024),
+                                    });
+                                  }
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums"
+                              title="Click to edit storage quota"
+                            >
+                              <span>{formatBytes(u.usedBytes ?? 0)}</span>
+                              <span className="text-zinc-400">/</span>
+                              <span>
+                                {u.effectiveQuotaBytes && u.effectiveQuotaBytes > 0
+                                  ? formatBytes(u.effectiveQuotaBytes)
+                                  : 'Unlimited'}
+                              </span>
+                            </button>
                           </td>
                           <td className="py-2.5 px-3">
                             <select
@@ -1154,6 +1255,33 @@ export function AdminSettingsModal({
                   Items moved to Trash are automatically deleted after this many days (1–365).
                 </p>
               </label>
+
+              <div>
+                <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                  Default User Storage Quota (optional)
+                </span>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    placeholder="Unlimited"
+                    value={defaultQuotaValue}
+                    onChange={(e) => setDefaultQuotaValue(e.target.value)}
+                    className="w-36 h-9 px-3 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                  />
+                  <select
+                    value={defaultQuotaUnit}
+                    onChange={(e) => setDefaultQuotaUnit(e.target.value as 'MB' | 'GB')}
+                    className="h-9 px-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                  >
+                    <option value="MB">MB</option>
+                    <option value="GB">GB</option>
+                  </select>
+                </div>
+                <p className="text-[11px] text-zinc-500 mt-1">
+                  Applies to all users without a custom per-user quota. Leave blank for unlimited.
+                </p>
+              </div>
 
               <button
                 type="submit"

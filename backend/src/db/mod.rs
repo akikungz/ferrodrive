@@ -48,6 +48,7 @@ pub struct User {
     pub groups_json: String,
     pub idp_id: Option<String>,
     pub preferences_json: String,
+    pub quota_bytes: Option<i64>,
     pub created_at: String,
 }
 
@@ -178,6 +179,7 @@ pub trait MetadataRepository: Send + Sync {
         disabled: bool,
     ) -> AppResult<bool>;
     async fn update_user_password(&self, user_id: &str, password_hash: &str) -> AppResult<bool>;
+    async fn update_user_quota(&self, user_id: &str, quota_bytes: Option<i64>) -> AppResult<bool>;
     async fn delete_user(&self, user_id: &str) -> AppResult<bool>;
 
     // Runtime app settings

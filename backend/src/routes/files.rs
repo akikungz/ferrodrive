@@ -20,10 +20,11 @@ use crate::security::access::{
     ensure_not_reserved_home_name, resolve_virtual_scope, ResolvedScope, SHARED_ROOT_SEGMENT,
 };
 use crate::security::path::{
-    apply_ownership, disk_space_info, ensure_root_canon, is_symlink_within_root,
-    parse_safe_segments, resolve_existing, resolve_existing_no_follow, resolve_parent_and_new_name,
+    apply_ownership, ensure_root_canon, is_symlink_within_root, parse_safe_segments,
+    resolve_existing, resolve_existing_no_follow, resolve_parent_and_new_name,
     segments_to_virtual_path,
 };
+use crate::security::quota::{enforce_user_quota, storage_info_json};
 use crate::state::AppState;
 use crate::zip_stream::{write_zip_stream, ZipSourceItem};
 
@@ -278,7 +279,7 @@ pub async fn list_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&home_root);
+    let storage = storage_info_json(&state, &user, &home_root).await;
 
     match scope {
         ResolvedScope::Home { root_canon } => {
@@ -310,7 +311,7 @@ pub async fn list_files(
                 "permission": "owner",
                 "breadcrumbs": build_breadcrumbs(&virtual_dir, "My Home"),
                 "items": items,
-                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+                "storage": storage,
             })))
         }
         ResolvedScope::SharedVirtualRoot => {
@@ -380,7 +381,7 @@ pub async fn list_files(
                 "permission": "viewer",
                 "breadcrumbs": [{ "name": "Shared with me", "path": format!("/{SHARED_ROOT_SEGMENT}") }],
                 "items": items,
-                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+                "storage": storage,
             })))
         }
         ResolvedScope::SharedGrant {
@@ -427,7 +428,7 @@ pub async fn list_files(
                 "sharedBy": owner.display_name,
                 "breadcrumbs": build_shared_breadcrumbs(&grant.id, grant_name, &clean_sub),
                 "items": items,
-                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+                "storage": storage,
             })))
         }
     }
@@ -495,51 +496,63 @@ pub async fn create_file(
         ));
     }
 
-    let (base_canon, rel_parent, virtual_base_prefix, is_home, perm_opt, shared_by, grant_id) =
-        match resolve_virtual_scope(&state, &user, &payload.path).await? {
-            ResolvedScope::Home { root_canon } => {
-                ensure_not_reserved_home_name(&payload.path, &payload.name)?;
-                (
-                    root_canon,
-                    payload.path.clone(),
-                    String::new(),
-                    true,
-                    Some("owner".to_string()),
-                    None,
-                    None,
-                )
-            }
-            ResolvedScope::SharedVirtualRoot => {
+    let (
+        base_canon,
+        rel_parent,
+        virtual_base_prefix,
+        is_home,
+        perm_opt,
+        shared_by,
+        grant_id,
+        quota_owner,
+    ) = match resolve_virtual_scope(&state, &user, &payload.path).await? {
+        ResolvedScope::Home { root_canon } => {
+            ensure_not_reserved_home_name(&payload.path, &payload.name)?;
+            (
+                root_canon,
+                payload.path.clone(),
+                String::new(),
+                true,
+                Some("owner".to_string()),
+                None,
+                None,
+                user.clone(),
+            )
+        }
+        ResolvedScope::SharedVirtualRoot => {
+            return Err(AppError::forbidden(
+                "Cannot create files directly inside Shared with me",
+            ));
+        }
+        ResolvedScope::SharedGrant {
+            grant,
+            owner,
+            grant_target_canon,
+            subpath,
+            permission,
+        } => {
+            if !permission.can_write() {
                 return Err(AppError::forbidden(
-                    "Cannot create files directly inside Shared with me",
+                    "Read-only access to this shared folder",
                 ));
             }
-            ResolvedScope::SharedGrant {
-                grant,
-                owner,
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Target is not a folder"));
+            }
+            (
                 grant_target_canon,
                 subpath,
-                permission,
-            } => {
-                if !permission.can_write() {
-                    return Err(AppError::forbidden(
-                        "Read-only access to this shared folder",
-                    ));
-                }
-                if !grant_target_canon.is_dir() {
-                    return Err(AppError::bad_request("Target is not a folder"));
-                }
-                (
-                    grant_target_canon,
-                    subpath,
-                    format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
-                    false,
-                    Some(permission.as_str().to_string()),
-                    Some(owner.display_name),
-                    Some(grant.id),
-                )
-            }
-        };
+                format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
+                false,
+                Some(permission.as_str().to_string()),
+                Some(owner.display_name.clone()),
+                Some(grant.id),
+                (*owner).clone(),
+            )
+        }
+    };
+
+    enforce_user_quota(&state, &quota_owner, payload.content.len() as u64).await?;
 
     let (_, target, rel_created) =
         resolve_parent_and_new_name(&base_canon, &rel_parent, &payload.name)?;
@@ -1172,6 +1185,8 @@ pub async fn copy_items(
             orig_name.to_string()
         };
         let dst_path = dst_dir.join(new_name);
+        let add_bytes = crate::routes::trash::entry_disk_size(&src_path);
+        enforce_user_quota(&state, &user, add_bytes).await?;
 
         copy_recursive_safe(
             &src_path,
@@ -1675,7 +1690,7 @@ pub async fn search_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&home_root);
+    let storage = storage_info_json(&state, &user, &home_root).await;
 
     let (guard_root, start_dir, virtual_prefix, base_path, perm_opt, shared_by, grant_id, is_home) =
         match resolve_virtual_scope(&state, &user, &query.path).await? {
@@ -1827,7 +1842,7 @@ pub async fn search_files(
         "scope": "search",
         "items": items,
         "truncated": truncated,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
@@ -1853,7 +1868,7 @@ pub async fn list_recent_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&root_canon);
+    let storage = storage_info_json(&state, &user, &root_canon).await;
     let stars: std::collections::HashSet<String> = state
         .db
         .list_stars(&user.id)
@@ -1935,7 +1950,7 @@ pub async fn list_recent_files(
         "permission": "owner",
         "breadcrumbs": [{ "name": "Recent", "path": "/@recent" }],
         "items": items,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
@@ -1949,7 +1964,7 @@ pub async fn list_starred_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&root_canon);
+    let storage = storage_info_json(&state, &user, &root_canon).await;
     let star_paths = state.db.list_stars(&user.id).await?;
 
     let mut items = Vec::new();
@@ -1989,7 +2004,7 @@ pub async fn list_starred_files(
         "permission": "owner",
         "breadcrumbs": [{ "name": "Starred", "path": "/@starred" }],
         "items": items,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
@@ -2054,29 +2069,37 @@ pub async fn save_file_content(
         ));
     }
 
-    let (target, virtual_path) = match resolve_virtual_scope(&state, &user, &payload.path).await? {
-        ResolvedScope::Home { root_canon } => resolve_existing(&root_canon, &payload.path)?,
-        ResolvedScope::SharedVirtualRoot => {
-            return Err(AppError::forbidden("Cannot edit items at shared root"));
-        }
-        ResolvedScope::SharedGrant {
-            grant_target_canon,
-            subpath,
-            permission,
-            ..
-        } => {
-            if !permission.can_write() {
-                return Err(AppError::forbidden("Read-only access to this shared file"));
+    let (target, virtual_path, quota_owner) =
+        match resolve_virtual_scope(&state, &user, &payload.path).await? {
+            ResolvedScope::Home { root_canon } => {
+                let (t, v) = resolve_existing(&root_canon, &payload.path)?;
+                (t, v, user.clone())
             }
-            let (t, _) = resolve_existing(&grant_target_canon, &subpath)?;
-            (t, payload.path.clone())
-        }
-    };
+            ResolvedScope::SharedVirtualRoot => {
+                return Err(AppError::forbidden("Cannot edit items at shared root"));
+            }
+            ResolvedScope::SharedGrant {
+                owner,
+                grant_target_canon,
+                subpath,
+                permission,
+                ..
+            } => {
+                if !permission.can_write() {
+                    return Err(AppError::forbidden("Read-only access to this shared file"));
+                }
+                let (t, _) = resolve_existing(&grant_target_canon, &subpath)?;
+                (t, payload.path.clone(), (*owner).clone())
+            }
+        };
 
     let meta = tokio::fs::metadata(&target).await?;
     if !meta.is_file() {
         return Err(AppError::bad_request("Target path is not a regular file"));
     }
+
+    let delta = (payload.content.len() as u64).saturating_sub(meta.len());
+    enforce_user_quota(&state, &quota_owner, delta).await?;
 
     let parent = target
         .parent()

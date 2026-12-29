@@ -18,8 +18,9 @@ use crate::routes::files::{
 };
 use crate::security::access::ensure_not_reserved_home_name;
 use crate::security::path::{
-    apply_ownership, disk_space_info, ensure_root_canon, parse_safe_segments, sanitize_dir_segment,
+    apply_ownership, ensure_root_canon, parse_safe_segments, sanitize_dir_segment,
 };
+use crate::security::quota::storage_info_json;
 use crate::state::AppState;
 
 pub fn parse_trash_uuid(raw: &str) -> AppResult<Uuid> {
@@ -182,7 +183,7 @@ pub async fn list_trash(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&home_root);
+    let storage = storage_info_json(&state, &user, &home_root).await;
     let retention_days = state
         .runtime_settings
         .read()
@@ -217,7 +218,7 @@ pub async fn list_trash(
         "breadcrumbs": [{ "name": "Trash", "path": "/@trash" }],
         "retentionDays": retention_days,
         "items": items,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
