@@ -1048,12 +1048,11 @@ impl MetadataRepository for SqliteRepository {
     }
 
     async fn list_trash_items(&self, user_id: &str) -> AppResult<Vec<TrashItem>> {
-        let rows = sqlx::query(
-            "SELECT * FROM trash_items WHERE user_id = ? ORDER BY deleted_at DESC",
-        )
-        .bind(user_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows =
+            sqlx::query("SELECT * FROM trash_items WHERE user_id = ? ORDER BY deleted_at DESC")
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?;
         Ok(rows.into_iter().map(Self::row_to_trash_item).collect())
     }
 

@@ -217,4 +217,71 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(bobPage.getByText('BobNotes', { exact: true })).toBeVisible();
     await bobCtx.close();
   });
+
+  test('v0.2.0 flows: new file editor, upload conflict keep-both, trash restore/empty, and admin quotas', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(readBootstrapPassword());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // 1. Create new file via UI -> auto-opens inline editor
+    await page.getByRole('button', { name: 'New File' }).click();
+    await page.getByPlaceholder('notes.md').fill('scratch.md');
+    await page.getByRole('button', { name: 'Create' }).click();
+    await expect(page.getByLabel('File editor')).toBeVisible();
+    await page.getByLabel('File editor').fill('# Scratch Note\n\nCreated via New File!');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByRole('heading', { name: 'Scratch Note' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('main').getByText('scratch.md', { exact: true })).toBeVisible();
+
+    // 2. Upload duplicate scratch.md -> ConflictModal -> Keep Both -> scratch (1).md
+    const fileInput = page.locator('input[type="file"]:not([webkitdirectory])');
+    await fileInput.setInputFiles({
+      name: 'scratch.md',
+      mimeType: 'text/markdown',
+      buffer: Buffer.from('# Duplicate Scratch'),
+    });
+    await expect(page.getByText('"scratch.md" already exists')).toBeVisible();
+    await page.getByRole('button', { name: /Keep Both/i }).click();
+    await expect(page.getByRole('main').getByText('scratch (1).md', { exact: true })).toBeVisible();
+
+    // 3. Soft-delete scratch (1).md -> Trash -> Restore -> back in My Home
+    const dupRow = page.locator('tr', { hasText: 'scratch (1).md' });
+    await dupRow.click();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(page.getByText('Move "scratch (1).md" to Trash?')).toBeVisible();
+    await page.getByRole('button', { name: 'Move to Trash' }).click();
+    await expect(page.getByRole('main').getByText('scratch (1).md', { exact: true })).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Trash', exact: true }).click();
+    await expect(page.getByRole('main').getByText('scratch (1).md', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Restore scratch (1).md' }).click();
+    await expect(page.getByText('Trash is empty')).toBeVisible();
+
+    await page.getByRole('button', { name: 'My Home' }).click();
+    await expect(page.getByRole('main').getByText('scratch (1).md', { exact: true })).toBeVisible();
+
+    // 4. Trash scratch (1).md again and Empty Trash
+    await page.locator('tr', { hasText: 'scratch (1).md' }).click();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+    await page.getByRole('button', { name: 'Move to Trash' }).click();
+    await expect(page.getByRole('main').getByText('scratch (1).md', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Trash', exact: true }).click();
+    await page.getByRole('button', { name: 'Empty Trash' }).click();
+    await page.getByRole('button', { name: 'Empty Trash' }).last().click();
+    await expect(page.getByText('Trash is empty')).toBeVisible();
+
+    // 5. Verify Admin Settings shows Storage / Quota column and Trash Retention / Default Quota controls
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: /Admin Settings/i }).click();
+    await page.getByRole('button', { name: /Users & Roles/i }).click();
+    await expect(page.getByRole('columnheader', { name: 'Storage / Quota' })).toBeVisible();
+    await page.getByRole('button', { name: 'System' }).click();
+    await expect(page.getByText('Trash Retention (days)')).toBeVisible();
+    await expect(page.getByText('Default User Storage Quota (optional)')).toBeVisible();
+  });
 });

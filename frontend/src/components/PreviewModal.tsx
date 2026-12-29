@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -94,6 +94,7 @@ export function PreviewModal({
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const appliedInitialEditPathRef = useRef<string | null>(null);
 
   const isMarkdown = item.extension.toLowerCase() === 'md' || item.extension.toLowerCase() === 'markdown';
   const isDirty = editing && textContent !== null && draft !== textContent;
@@ -132,7 +133,12 @@ export function PreviewModal({
         .then((txt) => {
           if (!cancelled) {
             setTextContent(txt);
-            if (initialEditing && canEdit) {
+            if (
+              initialEditing &&
+              canEdit &&
+              appliedInitialEditPathRef.current !== item.path
+            ) {
+              appliedInitialEditPathRef.current = item.path;
               setDraft(txt);
               setEditing(true);
             }

@@ -1073,6 +1073,7 @@ function DriveApp() {
           initialEditing={previewInitialEdit}
           onSave={async (content) => {
             const saved = await api.saveFileContent(previewItem.path, content);
+            setPreviewInitialEdit(false);
             setItems((prev) =>
               prev.map((i) =>
                 i.path === previewItem.path

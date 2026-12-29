@@ -188,7 +188,8 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
             TAG="${{ github.event.release.tag_name }}"
           fi
-          ARCHIVE="ferrodrive-${TAG}-linux-x86_64.tar.gz"
+          SAFE_TAG="${TAG//\//-}"
+          ARCHIVE="ferrodrive-${SAFE_TAG}-linux-x86_64.tar.gz"
           tar -czf "dist-release/${ARCHIVE}" -C dist-release ferrodrive
           (cd dist-release && sha256sum "${ARCHIVE}" > SHA256SUMS.txt)
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"

@@ -1402,7 +1402,10 @@ async fn test_trash_soft_delete_restore_and_permanent_purge() {
         .json()
         .await
         .unwrap();
-    assert_eq!(restore_res2["items"][0]["restoredPath"], "/Docs/note (1).txt");
+    assert_eq!(
+        restore_res2["items"][0]["restoredPath"],
+        "/Docs/note (1).txt"
+    );
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note.txt")).unwrap(),
         "newer"
@@ -1562,7 +1565,9 @@ async fn test_create_new_file_endpoint_and_permissions() {
     assert_eq!(
         bob.post(format!("{base}/api/files/create"))
             .header("X-Requested-With", "XMLHttpRequest")
-            .json(&json!({ "path": format!("/@shared/{gid}"), "name": "todo.txt", "content": "ok" }))
+            .json(
+                &json!({ "path": format!("/@shared/{gid}"), "name": "todo.txt", "content": "ok" })
+            )
             .send()
             .await
             .unwrap()
@@ -1750,7 +1755,10 @@ async fn test_conflict_resolution_upload_move_copy() {
         .await
         .unwrap();
     assert_eq!(mv_kb["moved"], 1);
-    assert!(tmp.path().join("data/users/admin/Target/a (2).txt").exists());
+    assert!(tmp
+        .path()
+        .join("data/users/admin/Target/a (2).txt")
+        .exists());
 }
 
 #[tokio::test]

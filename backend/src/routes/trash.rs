@@ -13,9 +13,7 @@ use crate::auth::{get_authenticated_user, user_root_dir};
 use crate::config::Config;
 use crate::db::{TrashItem, User};
 use crate::error::{AppError, AppResult};
-use crate::routes::files::{
-    classify_file, delete_no_follow, move_path_safe, unique_numbered_name,
-};
+use crate::routes::files::{classify_file, delete_no_follow, move_path_safe, unique_numbered_name};
 use crate::security::access::ensure_not_reserved_home_name;
 use crate::security::path::{
     apply_ownership, ensure_root_canon, parse_safe_segments, sanitize_dir_segment,
