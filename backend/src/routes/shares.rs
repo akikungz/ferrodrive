@@ -640,16 +640,24 @@ pub async fn upload_public_chunk(
         return Err(AppError::bad_request("Chunk index out of bounds"));
     }
 
+    let safe_index = (0..(session.total_chunks as usize))
+        .find(|&i| i == index)
+        .ok_or_else(|| AppError::bad_request("Chunk index out of bounds"))?;
     let dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
     tokio::fs::create_dir_all(&dir).await?;
-    let chunk_path = dir.join(format!("chunk_{index}.part"));
-    if !chunk_path.starts_with(&dir) {
+    let uploads_canon = std::fs::canonicalize(state.config.temp_dir.join("uploads"))?;
+    let dir_canon = std::fs::canonicalize(&dir)?;
+    if !dir_canon.starts_with(&uploads_canon) {
+        return Err(AppError::forbidden("Invalid upload staging path"));
+    }
+    let chunk_path = dir_canon.join(format!("chunk_{safe_index}.part"));
+    if chunk_path.parent() != Some(dir_canon.as_path()) {
         return Err(AppError::forbidden("Invalid chunk path"));
     }
     tokio::fs::write(&chunk_path, &body).await?;
 
     let mut received: BTreeSet<usize> = BTreeSet::new();
-    let mut rd = tokio::fs::read_dir(&dir).await?;
+    let mut rd = tokio::fs::read_dir(&dir_canon).await?;
     while let Some(entry) = rd.next_entry().await? {
         if let Some(name) = entry.file_name().to_str() {
             if let Some(idx_str) = name
