@@ -29,19 +29,21 @@ pub fn request_host(headers: &HeaderMap, trust_proxy: bool) -> Option<String> {
     }
 }
 
-/// Returns true if the request arrived over HTTPS (or behind an HTTPS reverse proxy).
-pub fn is_https_request(headers: &HeaderMap, base_is_https: bool) -> bool {
-    if let Some(proto) = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-    {
-        if proto
-            .split(',')
-            .next()
-            .map(|p| p.trim().eq_ignore_ascii_case("https"))
-            .unwrap_or(false)
+/// Returns true if the request arrived over HTTPS (or behind a trusted HTTPS reverse proxy).
+pub fn is_https_request(headers: &HeaderMap, trust_proxy: bool, base_is_https: bool) -> bool {
+    if trust_proxy {
+        if let Some(proto) = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
         {
-            return true;
+            if proto
+                .split(',')
+                .next()
+                .map(|p| p.trim().eq_ignore_ascii_case("https"))
+                .unwrap_or(false)
+            {
+                return true;
+            }
         }
     }
     base_is_https

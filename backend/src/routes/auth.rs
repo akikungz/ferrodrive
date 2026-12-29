@@ -101,6 +101,7 @@ async fn create_session_response(
         &session_id,
         ttl_secs,
         req_headers,
+        state.config.trust_proxy,
         state.config.app_base_is_https,
     );
 
@@ -535,6 +536,7 @@ async fn finish_oidc_flow(
         &session_id,
         ttl_secs,
         headers,
+        state.config.trust_proxy,
         state.config.app_base_is_https,
     );
 
@@ -585,6 +587,7 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
         "",
         0,
         &headers,
+        state.config.trust_proxy,
         state.config.app_base_is_https,
     );
     let mut resp = Json(json!({ "ok": true })).into_response();

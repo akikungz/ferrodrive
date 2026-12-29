@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  CheckCircle2,
   FolderOpen,
-  Info,
   Loader2,
   Upload,
 } from 'lucide-react';
-import { api, runChunkedUpload } from './api';
+import { api } from './api';
+import { ToastStack } from './components/ToastStack';
+import { useUploadQueue } from './hooks/useUploadQueue';
+import { readDroppedEntries } from './utils/dropEntries';
+import { applyTheme, sanitizeTheme, sanitizeViewMode } from './utils/theme';
 import { AdminSettingsModal } from './components/AdminSettingsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
@@ -41,79 +42,9 @@ import type {
   ThemeMode,
   ToastMessage,
   TrashItemDto,
-  UploadTask,
   UserProfile,
   ViewMode,
 } from './types';
-
-function sanitizeTheme(raw: unknown): ThemeMode {
-  if (raw === 'dark') return 'dark';
-  if (raw === 'light') return 'light';
-  return 'system';
-}
-
-function sanitizeViewMode(raw: unknown): ViewMode {
-  return raw === 'grid' ? 'grid' : 'list';
-}
-
-function applyTheme(mode: ThemeMode) {
-  const root = document.documentElement;
-  if (mode === 'dark') {
-    root.classList.add('dark');
-  } else if (mode === 'light') {
-    root.classList.remove('dark');
-  } else {
-    const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-    root.classList.toggle('dark', prefersDark);
-  }
-}
-
-async function readDroppedEntries(
-  dataTransfer: DataTransfer
-): Promise<Array<{ file: File; relativePath?: string }>> {
-  const results: Array<{ file: File; relativePath?: string }> = [];
-
-  const readEntry = async (entry: FileSystemEntry, prefix = ''): Promise<void> => {
-    if (entry.isFile) {
-      const fileEntry = entry as FileSystemFileEntry;
-      const file = await new Promise<File>((resolve, reject) => fileEntry.file(resolve, reject));
-      results.push({
-        file,
-        relativePath: prefix ? `${prefix}/${file.name}` : undefined,
-      });
-    } else if (entry.isDirectory) {
-      const dirEntry = entry as FileSystemDirectoryEntry;
-      const reader = dirEntry.createReader();
-      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-      while (true) {
-        const entries = await new Promise<FileSystemEntry[]>((resolve, reject) =>
-          reader.readEntries(resolve, reject)
-        );
-        if (entries.length === 0) break;
-        for (const child of entries) {
-          await readEntry(child, nextPrefix);
-        }
-      }
-    }
-  };
-
-  const items = Array.from(dataTransfer.items || []);
-  const entries = items
-    .map((item) => item.webkitGetAsEntry?.())
-    .filter((e): e is FileSystemEntry => e != null);
-
-  if (entries.length > 0) {
-    for (const entry of entries) {
-      await readEntry(entry);
-    }
-    return results;
-  }
-
-  for (const file of Array.from(dataTransfer.files || [])) {
-    results.push({ file });
-  }
-  return results;
-}
 
 export default function App() {
   const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)/);
@@ -202,7 +133,6 @@ function DriveApp() {
     resolve: (choice: ConflictChoice | null) => void;
   } | null>(null);
 
-  const [uploads, setUploads] = useState<UploadTask[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const dragDepthRef = useRef(0);
 
@@ -536,140 +466,13 @@ function DriveApp() {
     []
   );
 
-  const enqueueUploads = useCallback(
-    async (entries: Array<{ file: File; relativePath?: string }>) => {
-      if (entries.length === 0) return;
-      if (!canWrite) {
-        notify('error', 'Read-only access: cannot upload here');
-        return;
-      }
-      const targetDir = currentPath;
-      let filteredEntries = entries;
-      let conflictPolicy: ConflictStrategy = 'overwrite';
-
-      try {
-        const names = entries.map((e) => e.relativePath || e.file.name);
-        const { conflicts } = await api.checkConflicts(targetDir, names);
-        if (conflicts.length > 0) {
-          const choice = await askConflictChoice('upload', targetDir, conflicts);
-          if (!choice) return;
-          if (choice === 'skip') {
-            const conflictNames = new Set(conflicts.map((c) => c.name));
-            filteredEntries = entries.filter(
-              (e) => !conflictNames.has(e.relativePath || e.file.name)
-            );
-            notify('info', `Skipped ${entries.length - filteredEntries.length} conflicting file(s)`);
-            if (filteredEntries.length === 0) return;
-            conflictPolicy = 'skip';
-          } else {
-            conflictPolicy = choice;
-          }
-        }
-      } catch {
-        // Proceed with upload; server enforces conflict handling
-      }
-
-      const newTasks: UploadTask[] = filteredEntries.map((e) => ({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-        file: e.file,
-        targetDir,
-        relativePath: e.relativePath,
-        displayName: e.relativePath || e.file.name,
-        conflict: conflictPolicy,
-        status: 'queued',
-        loadedBytes: 0,
-        totalBytes: e.file.size,
-        progress: 0,
-        abortController: new AbortController(),
-      }));
-
-      setUploads((prev) => [...newTasks, ...prev]);
-
-      const queue = [...newTasks];
-      let completedAny = false;
-
-      const worker = async () => {
-        while (queue.length > 0) {
-          const task = queue.shift()!;
-          if (task.abortController.signal.aborted) continue;
-
-          setUploads((prev) =>
-            prev.map((t) => (t.id === task.id ? { ...t, status: 'uploading' } : t))
-          );
-
-          try {
-            const result = await runChunkedUpload({
-              file: task.file,
-              targetDir: task.targetDir,
-              relativePath: task.relativePath,
-              conflict: task.conflict,
-              signal: task.abortController.signal,
-              onInit: (uploadId) => {
-                setUploads((prev) =>
-                  prev.map((t) => (t.id === task.id ? { ...t, uploadId } : t))
-                );
-              },
-              onProgress: (loadedBytes, totalBytes, status) => {
-                const progress = totalBytes === 0 ? 100 : (loadedBytes / totalBytes) * 100;
-                setUploads((prev) =>
-                  prev.map((t) =>
-                    t.id === task.id ? { ...t, loadedBytes, progress, status } : t
-                  )
-                );
-              },
-            });
-            if (result.skipped) {
-              setUploads((prev) =>
-                prev.map((t) => (t.id === task.id ? { ...t, status: 'skipped' } : t))
-              );
-            } else {
-              completedAny = true;
-              setUploads((prev) =>
-                prev.map((t) =>
-                  t.id === task.id
-                    ? { ...t, status: 'done', progress: 100, loadedBytes: t.totalBytes }
-                    : t
-                )
-              );
-            }
-          } catch (err: any) {
-            if (err?.name === 'AbortError') {
-              setUploads((prev) =>
-                prev.map((t) => (t.id === task.id ? { ...t, status: 'cancelled' } : t))
-              );
-            } else {
-              setUploads((prev) =>
-                prev.map((t) =>
-                  t.id === task.id
-                    ? { ...t, status: 'error', error: err?.message || 'Failed' }
-                    : t
-                )
-              );
-            }
-          }
-        }
-      };
-
-      await Promise.all([worker(), worker()]);
-      if (completedAny) {
-        loadFiles(targetDir);
-      }
-    },
-    [askConflictChoice, canWrite, currentPath, loadFiles, notify]
-  );
-
-  const handleCancelUpload = useCallback((taskId: string) => {
-    setUploads((prev) => {
-      const task = prev.find((t) => t.id === taskId);
-      if (task) {
-        task.abortController.abort();
-        if (task.uploadId) {
-          api.cancelUpload(task.uploadId).catch(() => {});
-        }
-      }
-      return prev.map((t) => (t.id === taskId ? { ...t, status: 'cancelled' } : t));
-    });
-  }, []);
+  const { uploads, enqueueUploads, handleCancelUpload, clearUploads } = useUploadQueue({
+    canWrite,
+    currentPath,
+    askConflictChoice,
+    loadFiles,
+    notify,
+  });
 
   useEffect(() => {
     if (!user) return;
@@ -891,6 +694,7 @@ function DriveApp() {
 
       <TopBar
         appName={appName}
+        scope={scope}
         user={user}
         canWrite={canWrite}
         search={search}
@@ -931,32 +735,34 @@ function DriveApp() {
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
-          <BreadcrumbBar
-            scope={scope}
-            permission={permission}
-            breadcrumbs={breadcrumbs}
-            onNavigate={navigate}
-            onRefresh={() => loadFiles(currentPath)}
-            loading={loadingFiles}
-            itemCount={scope === 'trash' ? trashItems.length : items.length}
-            selectedCount={scope === 'trash' || scope === 'storage' ? 0 : selectedItems.length}
-            onClearSelection={() => setSelectedPaths(new Set())}
-            onDownloadSelected={() => handleDownloadPaths(selectedItems)}
-            onShareSelected={() => {
-              if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
-            }}
-            onMoveSelected={() =>
-              setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
-            }
-            onCopySelected={() =>
-              setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
-            }
-            onRenameSelected={() => {
-              if (selectedItems[0]) setRenameTarget(selectedItems[0]);
-            }}
-            onDeleteSelected={() => setDeleteTargets(selectedItems)}
-            onDropMove={scope === 'home' ? handleDropMove : undefined}
-          />
+          {scope !== 'storage' && (
+            <BreadcrumbBar
+              scope={scope}
+              permission={permission}
+              breadcrumbs={breadcrumbs}
+              onNavigate={navigate}
+              onRefresh={() => loadFiles(currentPath)}
+              loading={loadingFiles}
+              itemCount={scope === 'trash' ? trashItems.length : items.length}
+              selectedCount={scope === 'trash' ? 0 : selectedItems.length}
+              onClearSelection={() => setSelectedPaths(new Set())}
+              onDownloadSelected={() => handleDownloadPaths(selectedItems)}
+              onShareSelected={() => {
+                if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
+              }}
+              onMoveSelected={() =>
+                setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
+              }
+              onCopySelected={() =>
+                setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
+              }
+              onRenameSelected={() => {
+                if (selectedItems[0]) setRenameTarget(selectedItems[0]);
+              }}
+              onDeleteSelected={() => setDeleteTargets(selectedItems)}
+              onDropMove={scope === 'home' ? handleDropMove : undefined}
+            />
+          )}
 
           <main
             className="flex-1 flex flex-col min-h-0"
@@ -1046,32 +852,9 @@ function DriveApp() {
                     : scope === 'recent'
                     ? 'Files you upload or modify will appear here.'
                     : canWrite
-                    ? 'Drag and drop files here, or click Upload to add files to this directory.'
+                    ? 'Drag and drop files or folders here, or use Upload / New in the toolbar above.'
                     : 'This shared folder has no items.'}
                 </p>
-                {!search && canWrite && (
-                  <div className="mt-5 flex items-center gap-2">
-                    <button
-                      onClick={() => fileInputRef.current?.click()}
-                      className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium flex items-center gap-1.5"
-                    >
-                      <Upload className="w-4 h-4" />
-                      Upload files
-                    </button>
-                    <button
-                      onClick={() => setShowNewFile(true)}
-                      className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
-                    >
-                      New File
-                    </button>
-                    <button
-                      onClick={() => setShowNewFolder(true)}
-                      className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
-                    >
-                      New Folder
-                    </button>
-                  </div>
-                )}
               </div>
             ) : viewMode === 'list' ? (
               <FileListView
@@ -1390,28 +1173,10 @@ function DriveApp() {
       <UploadTray
         tasks={uploads}
         onCancel={handleCancelUpload}
-        onDismiss={() => setUploads([])}
+        onDismiss={clearUploads}
       />
 
-      <div className="fixed bottom-4 left-4 z-50 flex flex-col gap-2 pointer-events-none">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 px-3.5 py-2.5 rounded-xl shadow-lg text-xs font-medium border ${
-              t.type === 'success'
-                ? 'bg-emerald-600 text-white border-emerald-500'
-                : t.type === 'error'
-                ? 'bg-red-600 text-white border-red-500'
-                : 'bg-zinc-900 text-white border-zinc-700'
-            }`}
-          >
-            {t.type === 'success' && <CheckCircle2 className="w-4 h-4 shrink-0" />}
-            {t.type === 'error' && <AlertCircle className="w-4 h-4 shrink-0" />}
-            {t.type === 'info' && <Info className="w-4 h-4 shrink-0" />}
-            <span>{t.message}</span>
-          </div>
-        ))}
-      </div>
+      <ToastStack toasts={toasts} />
     </div>
   );
 }

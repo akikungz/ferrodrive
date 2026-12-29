@@ -20,7 +20,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::security::csrf::csrf_middleware;
-use crate::security::rate_limit::rate_limit_middleware;
+use crate::security::rate_limit::{client_ip_middleware, rate_limit_middleware};
 use crate::state::AppState;
 
 #[derive(RustEmbed)]
@@ -177,7 +177,12 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state.clone(),
             csrf_middleware,
-        ));
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            client_ip_middleware,
+        ))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
 
     Router::new()
         .merge(api)
