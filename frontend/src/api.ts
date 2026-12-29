@@ -7,6 +7,7 @@ import type {
   ConflictEntry,
   ConflictStrategy,
   DirectoryUserDto,
+  DuplicatesResponse,
   FileGrantDto,
   IdentityProviderDto,
   ListFilesResponse,
@@ -19,6 +20,7 @@ import type {
   ShareItem,
   SortField,
   SortOrder,
+  StorageMapResponse,
   UserPreferences,
 } from './types';
 
@@ -394,6 +396,15 @@ export const api = {
 
   thumbnailUrl(path: string, size = 400): string {
     return `/api/files/thumbnail?path=${encodeURIComponent(path)}&size=${size}`;
+  },
+
+  getStorageMap(path = '/', depth = 3): Promise<StorageMapResponse> {
+    const qs = new URLSearchParams({ path, depth: String(depth) });
+    return request(`/api/files/storage-map?${qs.toString()}`);
+  },
+
+  getDuplicates(): Promise<DuplicatesResponse> {
+    return request('/api/files/duplicates');
   },
 
   async fetchPreviewText(path: string): Promise<string> {

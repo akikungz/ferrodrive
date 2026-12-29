@@ -2131,3 +2131,121 @@ async fn test_admin_audit_logs_and_session_revocation() {
     assert!(actions.contains(&"admin.user_create"));
     assert!(actions.contains(&"admin.session_revoke"));
 }
+
+#[tokio::test]
+async fn test_storage_map_and_duplicates() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Reserved @storage folder name cannot be created at root
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "@storage" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Create folders & files: two duplicates, one unique, one moved to trash
+    admin
+        .post(format!("{base}/api/files/mkdir"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "Projects" }))
+        .send()
+        .await
+        .unwrap();
+
+    let dup_payload = "ferrodrive-duplicate-payload-0123456789".repeat(20);
+    let unique_payload = "unique-content-code-rs";
+    let trashed_payload = "trashed-bytes-1234567890";
+
+    for (path, name, content) in [
+        ("/Projects", "copy-a.txt", dup_payload.as_str()),
+        ("/", "copy-b.txt", dup_payload.as_str()),
+        ("/Projects", "main.rs", unique_payload),
+        ("/", "old.txt", trashed_payload),
+    ] {
+        assert_eq!(
+            admin
+                .post(format!("{base}/api/files/create"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .json(&json!({ "path": path, "name": name, "content": content }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    // Move /old.txt to trash so trashBytes > 0
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/old.txt"], "permanent": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Check /api/files/storage-map
+    let map_res: Value = admin
+        .get(format!("{base}/api/files/storage-map?path=/&depth=3"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_home = (dup_payload.len() * 2 + unique_payload.len()) as u64;
+    assert_eq!(map_res["totalBytes"].as_u64().unwrap(), expected_home);
+    assert_eq!(map_res["fileCount"].as_u64().unwrap(), 3);
+    assert_eq!(
+        map_res["quota"]["homeBytes"].as_u64().unwrap(),
+        expected_home
+    );
+    assert_eq!(
+        map_res["quota"]["trashBytes"].as_u64().unwrap(),
+        trashed_payload.len() as u64
+    );
+    assert_eq!(
+        map_res["quota"]["usedBytes"].as_u64().unwrap(),
+        expected_home + trashed_payload.len() as u64
+    );
+    assert!(map_res["quota"]["totalBytes"].as_u64().unwrap() > 0);
+    assert!(map_res["largestFiles"].as_array().unwrap().len() == 3);
+    let cats = map_res["categories"].as_array().unwrap();
+    let code_bytes = cats.iter().find(|c| c["id"] == "code").unwrap()["bytes"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(code_bytes, unique_payload.len() as u64);
+
+    // Check /api/files/duplicates
+    let dup_res: Value = admin
+        .get(format!("{base}/api/files/duplicates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let groups = dup_res["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]["wastedBytes"].as_u64().unwrap(),
+        dup_payload.len() as u64
+    );
+    assert_eq!(
+        dup_res["totalWastedBytes"].as_u64().unwrap(),
+        dup_payload.len() as u64
+    );
+    assert_eq!(groups[0]["files"].as_array().unwrap().len(), 2);
+}

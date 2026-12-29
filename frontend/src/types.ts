@@ -11,7 +11,15 @@ export interface ConflictEntry {
   size: number;
   modifiedAt: string;
 }
-export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search' | 'trash';
+export type FileScope =
+  | 'home'
+  | 'shared_root'
+  | 'shared_item'
+  | 'starred'
+  | 'recent'
+  | 'search'
+  | 'trash'
+  | 'storage';
 
 export type FileCategory =
   | 'folder'
@@ -92,7 +100,65 @@ export interface StorageInfo {
   totalBytes: number;
   freeBytes: number;
   usedBytes?: number;
+  homeBytes?: number;
+  trashBytes?: number;
   quotaBytes?: number | null;
+}
+
+export interface StorageNode {
+  name: string;
+  path: string;
+  kind: 'file' | 'dir';
+  size: number;
+  fileCount: number;
+  children?: StorageNode[];
+}
+
+export interface StorageCategory {
+  id: 'images' | 'videos' | 'audio' | 'documents' | 'archives' | 'code' | 'other';
+  label: string;
+  bytes: number;
+  count: number;
+}
+
+export interface LargestFileItem {
+  name: string;
+  path: string;
+  size: number;
+  modified: string;
+  mime: string;
+}
+
+export interface StorageMapResponse {
+  rootPath: string;
+  totalBytes: number;
+  fileCount: number;
+  dirCount: number;
+  truncated: boolean;
+  tree: StorageNode;
+  categories: StorageCategory[];
+  largestFiles: LargestFileItem[];
+  quota: StorageInfo;
+}
+
+export interface DuplicateFileItem {
+  name: string;
+  path: string;
+  modified: string;
+}
+
+export interface DuplicateGroup {
+  hash: string;
+  size: number;
+  wastedBytes: number;
+  files: DuplicateFileItem[];
+}
+
+export interface DuplicatesResponse {
+  groups: DuplicateGroup[];
+  totalWastedBytes: number;
+  scannedFiles: number;
+  truncated: boolean;
 }
 
 export interface TrashItemDto {

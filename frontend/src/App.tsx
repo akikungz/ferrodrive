@@ -23,6 +23,7 @@ import { PublicShareView } from './components/PublicShareView';
 import { ShareModal } from './components/ShareModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { StorageView } from './components/StorageView';
 import { TrashView } from './components/TrashView';
 import { UploadTray } from './components/UploadTray';
 import type {
@@ -215,6 +216,7 @@ function DriveApp() {
     scope !== 'recent' &&
     scope !== 'search' &&
     scope !== 'trash' &&
+    scope !== 'storage' &&
     (permission === 'owner' || permission === 'editor');
   const canEditPreview =
     previewItem !== null &&
@@ -273,7 +275,13 @@ function DriveApp() {
       try {
         const trimmedSearch = search.trim();
         let res;
-        if (recursiveSearch && trimmedSearch && pathToLoad !== '/@shared' && pathToLoad !== '/@trash') {
+        if (
+          recursiveSearch &&
+          trimmedSearch &&
+          pathToLoad !== '/@shared' &&
+          pathToLoad !== '/@trash' &&
+          pathToLoad !== '/@storage'
+        ) {
           const searchBase =
             pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
           const sres = await api.searchFiles(trimmedSearch, searchBase);
@@ -285,6 +293,22 @@ function DriveApp() {
           ]);
           setItems(sres.items);
           setStorage(sres.storage);
+          return;
+        }
+        if (pathToLoad === '/@storage') {
+          const sres = await api.getStorageMap('/', 1);
+          setCurrentPath('/@storage');
+          setScope('storage');
+          setPermission('owner');
+          setBreadcrumbs([
+            { name: 'My Home', path: '/' },
+            { name: 'Storage', path: '/@storage' },
+          ]);
+          setItems([]);
+          setStorage(sres.quota);
+          const url = new URL(window.location.href);
+          url.searchParams.set('path', '/@storage');
+          window.history.replaceState({}, '', url.toString());
           return;
         }
         if (pathToLoad === '/@trash') {
@@ -876,7 +900,7 @@ function DriveApp() {
             onRefresh={() => loadFiles(currentPath)}
             loading={loadingFiles}
             itemCount={scope === 'trash' ? trashItems.length : items.length}
-            selectedCount={scope === 'trash' ? 0 : selectedItems.length}
+            selectedCount={scope === 'trash' || scope === 'storage' ? 0 : selectedItems.length}
             onClearSelection={() => setSelectedPaths(new Set())}
             onDownloadSelected={() => handleDownloadPaths(selectedItems)}
             onShareSelected={() => {
@@ -905,7 +929,20 @@ function DriveApp() {
               setContextMenu({ x: e.clientX, y: e.clientY, item: null });
             }}
           >
-            {scope === 'trash' ? (
+            {scope === 'storage' ? (
+              <StorageView
+                storage={storage}
+                onNavigate={navigate}
+                onOpenTrash={() => navigate('/@trash')}
+                onRefreshStorage={() => {
+                  api
+                    .getStorageMap('/', 1)
+                    .then((res) => setStorage(res.quota))
+                    .catch(() => {});
+                }}
+                onNotify={notify}
+              />
+            ) : scope === 'trash' ? (
               <TrashView
                 items={trashItems}
                 retentionDays={trashRetentionDays}

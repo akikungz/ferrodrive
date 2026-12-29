@@ -61,17 +61,28 @@ pub fn compute_dir_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// Sums bytes in both the user's Home directory and their Recycle Bin.
-pub fn compute_user_used_bytes(config: &Config, user: &User) -> u64 {
+/// Computes `(home_bytes, trash_bytes)` separately for the user.
+pub fn compute_user_storage_breakdown(config: &Config, user: &User) -> (u64, u64) {
     let home = user_root_dir(config, user);
     let trash = user_trash_dir(config, user);
-    compute_dir_bytes(&home).saturating_add(compute_dir_bytes(&trash))
+    (compute_dir_bytes(&home), compute_dir_bytes(&trash))
+}
+
+/// Sums bytes in both the user's Home directory and their Recycle Bin.
+pub fn compute_user_used_bytes(config: &Config, user: &User) -> u64 {
+    let (home_bytes, trash_bytes) = compute_user_storage_breakdown(config, user);
+    home_bytes.saturating_add(trash_bytes)
+}
+
+pub async fn compute_user_storage_breakdown_async(config: Arc<Config>, user: User) -> (u64, u64) {
+    tokio::task::spawn_blocking(move || compute_user_storage_breakdown(&config, &user))
+        .await
+        .unwrap_or((0, 0))
 }
 
 pub async fn compute_user_used_bytes_async(config: Arc<Config>, user: User) -> u64 {
-    tokio::task::spawn_blocking(move || compute_user_used_bytes(&config, &user))
-        .await
-        .unwrap_or(0)
+    let (home_bytes, trash_bytes) = compute_user_storage_breakdown_async(config, user).await;
+    home_bytes.saturating_add(trash_bytes)
 }
 
 pub async fn storage_info_json(
@@ -80,7 +91,9 @@ pub async fn storage_info_json(
     home_root: &Path,
 ) -> serde_json::Value {
     let (total_bytes, free_bytes) = disk_space_info(home_root);
-    let used_bytes = compute_user_used_bytes_async(state.config.clone(), user.clone()).await;
+    let (home_bytes, trash_bytes) =
+        compute_user_storage_breakdown_async(state.config.clone(), user.clone()).await;
+    let used_bytes = home_bytes.saturating_add(trash_bytes);
     let quota_bytes = {
         let settings = state.runtime_settings.read().await;
         effective_user_quota(user, &settings)
@@ -89,6 +102,8 @@ pub async fn storage_info_json(
         "totalBytes": total_bytes,
         "freeBytes": free_bytes,
         "usedBytes": used_bytes,
+        "homeBytes": home_bytes,
+        "trashBytes": trash_bytes,
         "quotaBytes": quota_bytes,
     })
 }

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod files;
 pub mod grants;
 pub mod shares;
+pub mod storage;
 pub mod thumbnails;
 pub mod trash;
 pub mod uploads;
@@ -131,6 +132,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/preview", get(files::preview_file))
         .route("/api/files/thumbnail", get(thumbnails::get_thumbnail))
+        .route("/api/files/storage-map", get(storage::get_storage_map))
+        .route("/api/files/duplicates", get(storage::get_duplicates))
         .route("/api/files/zip", post(files::download_zip))
         .route(
             "/api/trash",
