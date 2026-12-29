@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -22,6 +22,7 @@ interface PreviewModalProps {
   downloadUrl: string;
   fetchText: () => Promise<string>;
   canEdit?: boolean;
+  initialEditing?: boolean;
   onSave?: (content: string) => Promise<void>;
   onClose: () => void;
   onPrev?: () => void;
@@ -78,6 +79,7 @@ export function PreviewModal({
   downloadUrl,
   fetchText,
   canEdit = false,
+  initialEditing = false,
   onSave,
   onClose,
   onPrev,
@@ -92,6 +94,7 @@ export function PreviewModal({
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const appliedInitialEditPathRef = useRef<string | null>(null);
 
   const isMarkdown = item.extension.toLowerCase() === 'md' || item.extension.toLowerCase() === 'markdown';
   const isDirty = editing && textContent !== null && draft !== textContent;
@@ -128,7 +131,18 @@ export function PreviewModal({
       let cancelled = false;
       fetchText()
         .then((txt) => {
-          if (!cancelled) setTextContent(txt);
+          if (!cancelled) {
+            setTextContent(txt);
+            if (
+              initialEditing &&
+              canEdit &&
+              appliedInitialEditPathRef.current !== item.path
+            ) {
+              appliedInitialEditPathRef.current = item.path;
+              setDraft(txt);
+              setEditing(true);
+            }
+          }
         })
         .catch((err) => {
           if (!cancelled) setTextError(err?.message || 'Unable to load preview');
@@ -140,7 +154,7 @@ export function PreviewModal({
         cancelled = true;
       };
     }
-  }, [item, fetchText]);
+  }, [item, fetchText, initialEditing, canEdit]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

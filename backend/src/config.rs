@@ -28,6 +28,10 @@ pub struct RuntimeSettings {
     pub local_auth_enabled: bool,
     #[serde(default = "default_true")]
     pub allow_public_shares: bool,
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u32,
+    #[serde(default)]
+    pub default_quota_bytes: Option<u64>,
 }
 
 fn default_app_name() -> String {
@@ -38,6 +42,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_trash_retention_days() -> u32 {
+    30
+}
+
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
@@ -45,6 +53,8 @@ impl Default for RuntimeSettings {
             app_base_url: String::new(),
             local_auth_enabled: true,
             allow_public_shares: true,
+            trash_retention_days: default_trash_retention_days(),
+            default_quota_bytes: None,
         }
     }
 }

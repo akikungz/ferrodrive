@@ -3,7 +3,15 @@ export type ViewMode = 'list' | 'grid';
 export type SortField = 'name' | 'size' | 'modified';
 export type SortOrder = 'asc' | 'desc';
 export type AccessPermission = 'owner' | 'editor' | 'viewer';
-export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search';
+export type ConflictStrategy = 'fail' | 'overwrite' | 'keep_both' | 'skip';
+
+export interface ConflictEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+  modifiedAt: string;
+}
+export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search' | 'trash';
 
 export type FileCategory =
   | 'folder'
@@ -83,6 +91,31 @@ export interface FileItem {
 export interface StorageInfo {
   totalBytes: number;
   freeBytes: number;
+  usedBytes?: number;
+  quotaBytes?: number | null;
+}
+
+export interface TrashItemDto {
+  id: string;
+  name: string;
+  originalPath: string;
+  isDir: boolean;
+  size: number;
+  deletedAt: string;
+  expiresAt: string;
+  mimeType: string;
+  extension: string;
+  category: FileCategory;
+}
+
+export interface ListTrashResponse {
+  path: string;
+  scope: 'trash';
+  permission: 'owner';
+  breadcrumbs: BreadcrumbItem[];
+  retentionDays: number;
+  items: TrashItemDto[];
+  storage: StorageInfo;
 }
 
 export interface ListFilesResponse {
@@ -158,6 +191,8 @@ export interface RuntimeSettingsDto {
   appBaseUrl: string;
   localAuthEnabled: boolean;
   allowPublicShares: boolean;
+  trashRetentionDays?: number;
+  defaultQuotaBytes?: number | null;
 }
 
 export interface OidcConfigDto {
@@ -210,6 +245,9 @@ export interface AdminUserDto {
   role: 'admin' | 'user';
   disabled: boolean;
   groups: string[];
+  quotaBytes?: number | null;
+  effectiveQuotaBytes?: number | null;
+  usedBytes?: number;
   createdAt: string;
 }
 
@@ -238,7 +276,8 @@ export interface UploadTask {
   targetDir: string;
   relativePath?: string;
   displayName: string;
-  status: 'queued' | 'uploading' | 'assembling' | 'done' | 'error' | 'cancelled';
+  conflict?: ConflictStrategy;
+  status: 'queued' | 'uploading' | 'assembling' | 'done' | 'skipped' | 'error' | 'cancelled';
   loadedBytes: number;
   totalBytes: number;
   progress: number;

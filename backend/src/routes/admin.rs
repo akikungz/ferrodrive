@@ -15,6 +15,7 @@ use crate::db::{IdentityProviderRecord, User};
 use crate::error::{AppError, AppResult};
 use crate::security::crypto::{decrypt_secret, encrypt_secret};
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
+use crate::security::quota::{compute_user_used_bytes_async, effective_user_quota};
 use crate::state::AppState;
 
 fn sanitize_idp_id(raw: &str) -> AppResult<String> {
@@ -105,6 +106,8 @@ pub async fn update_settings(
             .to_string(),
         local_auth_enabled: payload.local_auth_enabled,
         allow_public_shares: payload.allow_public_shares,
+        trash_retention_days: payload.trash_retention_days.clamp(1, 365),
+        default_quota_bytes: payload.default_quota_bytes.filter(|&n| n > 0),
     };
 
     let now = Utc::now().to_rfc3339();
@@ -137,6 +140,25 @@ pub async fn update_settings(
             } else {
                 "false"
             },
+            &now,
+        )
+        .await?;
+    state
+        .db
+        .set_setting(
+            "trash_retention_days",
+            &cleaned.trash_retention_days.to_string(),
+            &now,
+        )
+        .await?;
+    state
+        .db
+        .set_setting(
+            "default_quota_bytes",
+            &cleaned
+                .default_quota_bytes
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
             &now,
         )
         .await?;
@@ -516,7 +538,7 @@ pub async fn test_idp(
 // User Management (Local + Provisioned OIDC/LDAP users)
 // =============================================================================
 
-fn admin_user_json(u: &User) -> serde_json::Value {
+fn admin_user_json(u: &User, used_bytes: u64, effective_quota: Option<u64>) -> serde_json::Value {
     json!({
         "id": u.id,
         "username": u.username,
@@ -528,6 +550,9 @@ fn admin_user_json(u: &User) -> serde_json::Value {
         "role": u.role,
         "disabled": u.disabled,
         "groups": u.groups(),
+        "quotaBytes": u.quota_bytes,
+        "effectiveQuotaBytes": effective_quota,
+        "usedBytes": used_bytes,
         "createdAt": u.created_at,
     })
 }
@@ -538,7 +563,13 @@ pub async fn list_users(
 ) -> AppResult<impl IntoResponse> {
     let _admin = require_admin_user(&state, &headers).await?;
     let users = state.db.list_users().await?;
-    let dto: Vec<serde_json::Value> = users.iter().map(admin_user_json).collect();
+    let settings = state.runtime_settings.read().await.clone();
+    let mut dto = Vec::with_capacity(users.len());
+    for u in &users {
+        let used = compute_user_used_bytes_async(state.config.clone(), u.clone()).await;
+        let eff = effective_user_quota(u, &settings);
+        dto.push(admin_user_json(u, used, eff));
+    }
     Ok(Json(json!({ "users": dto })))
 }
 
@@ -550,6 +581,8 @@ pub struct CreateLocalUserPayload {
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub role: Option<String>,
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
 }
 
 pub async fn create_local_user(
@@ -593,6 +626,11 @@ pub async fn create_local_user(
         Some("admin") => "admin".to_string(),
         _ => "user".to_string(),
     };
+    if let Some(q) = payload.quota_bytes {
+        if q < 0 {
+            return Err(AppError::bad_request("quotaBytes must be non-negative"));
+        }
+    }
     let password_hash = hash_password(&payload.password)?;
     let user = User {
         id: Uuid::new_v4().to_string(),
@@ -611,13 +649,16 @@ pub async fn create_local_user(
         groups_json: "[]".to_string(),
         idp_id: Some("local".to_string()),
         preferences_json: r#"{"theme":"system","viewMode":"list"}"#.to_string(),
+        quota_bytes: payload.quota_bytes,
         created_at: Utc::now().to_rfc3339(),
     };
     state.db.upsert_user(&user).await?;
     let root = user_root_dir(&state.config, &user);
     ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let settings = state.runtime_settings.read().await.clone();
+    let eff = effective_user_quota(&user, &settings);
 
-    Ok(Json(admin_user_json(&user)))
+    Ok(Json(admin_user_json(&user, 0, eff)))
 }
 
 #[derive(Deserialize)]
@@ -626,6 +667,10 @@ pub struct UpdateUserPayload {
     pub role: Option<String>,
     pub disabled: Option<bool>,
     pub new_password: Option<String>,
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub clear_quota: bool,
 }
 
 pub async fn update_user(
@@ -676,12 +721,24 @@ pub async fn update_user(
         }
     }
 
+    if payload.clear_quota {
+        state.db.update_user_quota(&id, None).await?;
+    } else if let Some(q) = payload.quota_bytes {
+        if q < 0 {
+            return Err(AppError::bad_request("quotaBytes must be non-negative"));
+        }
+        state.db.update_user_quota(&id, Some(q)).await?;
+    }
+
     let updated = state
         .db
         .find_user_by_id(&id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
-    Ok(Json(admin_user_json(&updated)))
+    let used = compute_user_used_bytes_async(state.config.clone(), updated.clone()).await;
+    let settings = state.runtime_settings.read().await.clone();
+    let eff = effective_user_quota(&updated, &settings);
+    Ok(Json(admin_user_json(&updated, used, eff)))
 }
 
 pub async fn delete_user(
@@ -713,5 +770,9 @@ pub async fn delete_user(
         }
     }
     state.db.delete_user(&id).await?;
+    let trash_dir = crate::routes::trash::user_trash_dir(&state.config, &target);
+    if trash_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&trash_dir).await;
+    }
     Ok(Json(json!({ "ok": true })))
 }

@@ -35,7 +35,11 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
   - Share any file or folder internally with other Ferrodrive users (`Viewer` read-only or `Editor` read/write), accessible cleanly under **Shared with me** (`/@shared`).
   - Create external **public share links** (`/s/{token}`) with optional expiration date, password protection, and max download count.
 - **Clean Google Drive-Like UX (Slim Collapsible Sidebar):**
-  - Lightweight collapsible navigation rail (`204px` expanded / `56px` icon-only rail / mobile slide-over drawer) with **My Home**, **Shared with me**, **Starred**, **Recent**, and **Share Links**.
+  - Lightweight collapsible navigation rail (`204px` expanded / `56px` icon-only rail / mobile slide-over drawer) with **My Home**, **Shared with me**, **Starred**, **Recent**, **Trash**, and **Share Links**.
+  - **Trash / Recycle Bin (`/@trash`)** with soft delete, one-click restore (recreates missing parent folders safely), permanent delete, Empty Trash, and configurable automatic retention purge (1–365 days).
+  - **Create New File** directly in the browser (`.md`, `.txt`, `.json`, `.yaml` quick pills) opening immediately in the inline editor.
+  - **Conflict Resolution Dialog** on upload, move, and copy (*Keep Both*, *Replace Existing*, or *Skip Conflicting*).
+  - **Per-User & Default Storage Quotas** managed from Admin Settings with HTTP `507 Insufficient Storage` enforcement (counting both Home and Trash) and a live sidebar usage bar.
   - **Recursive search (`Ctrl+K` / `All` toggle)** across subfolders, **List / Grid view** toggle (with lazy image thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
   - **In-browser Text / Markdown / Code Editor** with raw/rendered Markdown toggle, `Tab` indentation, `Ctrl+S` / `Cmd+S` save shortcut, and atomic disk writes (respects Home ownership & shared `Editor` permissions).
   - **5 MB chunked / resumable uploads** (bypasses Cloudflare Tunnel / reverse proxy size limits; handles cross-dataset ZFS `EXDEV` moves atomically).

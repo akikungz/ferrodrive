@@ -8,7 +8,7 @@ use sqlx::{Row, SqlitePool};
 
 use super::{
     FileGrant, FileGrantWithUsers, IdentityProviderRecord, MetadataRepository, OidcState, Session,
-    Share, UploadSession, User,
+    Share, TrashItem, UploadSession, User,
 };
 use crate::error::AppResult;
 
@@ -68,6 +68,7 @@ impl SqliteRepository {
                 groups_json TEXT NOT NULL DEFAULT '[]',
                 idp_id TEXT,
                 preferences_json TEXT NOT NULL DEFAULT '{\"theme\":\"system\",\"viewMode\":\"list\"}',
+                quota_bytes INTEGER,
                 created_at TEXT NOT NULL
             );",
             "CREATE TABLE IF NOT EXISTS sessions (
@@ -93,6 +94,7 @@ impl SqliteRepository {
                 total_size INTEGER NOT NULL,
                 total_chunks INTEGER NOT NULL,
                 received_chunks_json TEXT NOT NULL DEFAULT '[]',
+                conflict_policy TEXT NOT NULL DEFAULT 'overwrite',
                 expires_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );",
@@ -149,6 +151,19 @@ impl SqliteRepository {
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );",
             "CREATE INDEX IF NOT EXISTS idx_user_stars_user ON user_stars(user_id);",
+            "CREATE TABLE IF NOT EXISTS trash_items (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                size INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_trash_user ON trash_items(user_id);",
+            "CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_items(expires_at);",
         ];
 
         for stmt in statements {
@@ -177,6 +192,11 @@ impl SqliteRepository {
                 .execute(&self.pool)
                 .await?;
         }
+        if !user_cols.contains("quota_bytes") {
+            sqlx::query("ALTER TABLE users ADD COLUMN quota_bytes INTEGER")
+                .execute(&self.pool)
+                .await?;
+        }
 
         // Ensure existing bootstrap local admin keeps admin privileges after migration
         sqlx::query(
@@ -191,6 +211,15 @@ impl SqliteRepository {
         if !oidc_cols.contains("provider_id") {
             sqlx::query(
                 "ALTER TABLE oidc_states ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'default'",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+
+        let upload_cols = self.table_columns("upload_sessions").await?;
+        if !upload_cols.contains("conflict_policy") {
+            sqlx::query(
+                "ALTER TABLE upload_sessions ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'overwrite'",
             )
             .execute(&self.pool)
             .await?;
@@ -214,6 +243,7 @@ impl SqliteRepository {
             groups_json: row.get("groups_json"),
             idp_id: row.get("idp_id"),
             preferences_json: row.get("preferences_json"),
+            quota_bytes: row.get("quota_bytes"),
             created_at: row.get("created_at"),
         }
     }
@@ -277,6 +307,19 @@ impl SqliteRepository {
             grantee_email: row.get("grantee_email"),
         }
     }
+
+    fn row_to_trash_item(row: sqlx::sqlite::SqliteRow) -> TrashItem {
+        TrashItem {
+            id: row.get("id"),
+            user_id: row.get("user_id"),
+            original_path: row.get("original_path"),
+            name: row.get("name"),
+            is_dir: row.get::<i64, _>("is_dir") != 0,
+            size: row.get("size"),
+            deleted_at: row.get("deleted_at"),
+            expires_at: row.get("expires_at"),
+        }
+    }
 }
 
 #[async_trait]
@@ -333,8 +376,8 @@ impl MetadataRepository for SqliteRepository {
 
     async fn upsert_user(&self, user: &User) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO users (id, subject, username, email, display_name, auth_provider, password_hash, root_folder, role, disabled, groups_json, idp_id, preferences_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO users (id, subject, username, email, display_name, auth_provider, password_hash, root_folder, role, disabled, groups_json, idp_id, preferences_json, quota_bytes, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(subject) DO UPDATE SET
                username = excluded.username,
                email = excluded.email,
@@ -360,6 +403,7 @@ impl MetadataRepository for SqliteRepository {
         .bind(&user.groups_json)
         .bind(&user.idp_id)
         .bind(&user.preferences_json)
+        .bind(user.quota_bytes)
         .bind(&user.created_at)
         .execute(&self.pool)
         .await?;
@@ -393,6 +437,15 @@ impl MetadataRepository for SqliteRepository {
     async fn update_user_password(&self, user_id: &str, password_hash: &str) -> AppResult<bool> {
         let res = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
             .bind(password_hash)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn update_user_quota(&self, user_id: &str, quota_bytes: Option<i64>) -> AppResult<bool> {
+        let res = sqlx::query("UPDATE users SET quota_bytes = ? WHERE id = ?")
+            .bind(quota_bytes)
             .bind(user_id)
             .execute(&self.pool)
             .await?;
@@ -578,8 +631,8 @@ impl MetadataRepository for SqliteRepository {
 
     async fn create_upload_session(&self, upload: &UploadSession) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO upload_sessions (id, user_id, target_dir, relative_path, filename, total_size, total_chunks, received_chunks_json, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO upload_sessions (id, user_id, target_dir, relative_path, filename, total_size, total_chunks, received_chunks_json, conflict_policy, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&upload.id)
         .bind(&upload.user_id)
@@ -589,6 +642,7 @@ impl MetadataRepository for SqliteRepository {
         .bind(upload.total_size)
         .bind(upload.total_chunks)
         .bind(&upload.received_chunks_json)
+        .bind(&upload.conflict_policy)
         .bind(&upload.expires_at)
         .execute(&self.pool)
         .await?;
@@ -609,6 +663,7 @@ impl MetadataRepository for SqliteRepository {
             total_size: r.get("total_size"),
             total_chunks: r.get("total_chunks"),
             received_chunks_json: r.get("received_chunks_json"),
+            conflict_policy: r.get("conflict_policy"),
             expires_at: r.get("expires_at"),
         }))
     }
@@ -957,5 +1012,72 @@ impl MetadataRepository for SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete_stars_under_path(&self, user_id: &str, target_path: &str) -> AppResult<()> {
+        let stars = self.list_stars(user_id).await?;
+        let prefix = format!("{}/", target_path.trim_end_matches('/'));
+        for fp in stars {
+            if fp == target_path || fp.starts_with(&prefix) {
+                sqlx::query("DELETE FROM user_stars WHERE user_id = ? AND file_path = ?")
+                    .bind(user_id)
+                    .bind(&fp)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn create_trash_item(&self, item: &TrashItem) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO trash_items (id, user_id, original_path, name, is_dir, size, deleted_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&item.id)
+        .bind(&item.user_id)
+        .bind(&item.original_path)
+        .bind(&item.name)
+        .bind(if item.is_dir { 1i64 } else { 0i64 })
+        .bind(item.size)
+        .bind(&item.deleted_at)
+        .bind(&item.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_trash_items(&self, user_id: &str) -> AppResult<Vec<TrashItem>> {
+        let rows =
+            sqlx::query("SELECT * FROM trash_items WHERE user_id = ? ORDER BY deleted_at DESC")
+                .bind(user_id)
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(rows.into_iter().map(Self::row_to_trash_item).collect())
+    }
+
+    async fn get_trash_item(&self, id: &str) -> AppResult<Option<TrashItem>> {
+        let row = sqlx::query("SELECT * FROM trash_items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Self::row_to_trash_item))
+    }
+
+    async fn delete_trash_item(&self, id: &str, user_id: &str) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM trash_items WHERE id = ? AND user_id = ?")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>> {
+        let rows = sqlx::query("SELECT * FROM trash_items WHERE expires_at <= ?")
+            .bind(now_iso)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Self::row_to_trash_item).collect())
     }
 }

@@ -20,10 +20,11 @@ use crate::security::access::{
     ensure_not_reserved_home_name, resolve_virtual_scope, ResolvedScope, SHARED_ROOT_SEGMENT,
 };
 use crate::security::path::{
-    apply_ownership, disk_space_info, ensure_root_canon, is_symlink_within_root,
-    parse_safe_segments, resolve_existing, resolve_existing_no_follow, resolve_parent_and_new_name,
+    apply_ownership, ensure_root_canon, is_symlink_within_root, parse_safe_segments,
+    resolve_existing, resolve_existing_no_follow, resolve_parent_and_new_name,
     segments_to_virtual_path,
 };
+use crate::security::quota::{enforce_user_quota, storage_info_json};
 use crate::state::AppState;
 use crate::zip_stream::{write_zip_stream, ZipSourceItem};
 
@@ -278,7 +279,7 @@ pub async fn list_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&home_root);
+    let storage = storage_info_json(&state, &user, &home_root).await;
 
     match scope {
         ResolvedScope::Home { root_canon } => {
@@ -310,7 +311,7 @@ pub async fn list_files(
                 "permission": "owner",
                 "breadcrumbs": build_breadcrumbs(&virtual_dir, "My Home"),
                 "items": items,
-                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+                "storage": storage,
             })))
         }
         ResolvedScope::SharedVirtualRoot => {
@@ -380,7 +381,7 @@ pub async fn list_files(
                 "permission": "viewer",
                 "breadcrumbs": [{ "name": "Shared with me", "path": format!("/{SHARED_ROOT_SEGMENT}") }],
                 "items": items,
-                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+                "storage": storage,
             })))
         }
         ResolvedScope::SharedGrant {
@@ -427,7 +428,7 @@ pub async fn list_files(
                 "sharedBy": owner.display_name,
                 "breadcrumbs": build_shared_breadcrumbs(&grant.id, grant_name, &clean_sub),
                 "items": items,
-                "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+                "storage": storage,
             })))
         }
     }
@@ -472,6 +473,145 @@ pub async fn list_folders(
         "parent": parent,
         "folders": folders,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFilePayload {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+pub async fn create_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateFilePayload>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    if payload.content.len() > MAX_EDITABLE_BYTES {
+        return Err(AppError::bad_request(
+            "File content exceeds the 5 MB inline editor limit",
+        ));
+    }
+
+    let (
+        base_canon,
+        rel_parent,
+        virtual_base_prefix,
+        is_home,
+        perm_opt,
+        shared_by,
+        grant_id,
+        quota_owner,
+    ) = match resolve_virtual_scope(&state, &user, &payload.path).await? {
+        ResolvedScope::Home { root_canon } => {
+            ensure_not_reserved_home_name(&payload.path, &payload.name)?;
+            (
+                root_canon,
+                payload.path.clone(),
+                String::new(),
+                true,
+                Some("owner".to_string()),
+                None,
+                None,
+                user.clone(),
+            )
+        }
+        ResolvedScope::SharedVirtualRoot => {
+            return Err(AppError::forbidden(
+                "Cannot create files directly inside Shared with me",
+            ));
+        }
+        ResolvedScope::SharedGrant {
+            grant,
+            owner,
+            grant_target_canon,
+            subpath,
+            permission,
+        } => {
+            if !permission.can_write() {
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
+            }
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Target is not a folder"));
+            }
+            (
+                grant_target_canon,
+                subpath,
+                format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
+                false,
+                Some(permission.as_str().to_string()),
+                Some(owner.display_name.clone()),
+                Some(grant.id),
+                (*owner).clone(),
+            )
+        }
+    };
+
+    enforce_user_quota(&state, &quota_owner, payload.content.len() as u64).await?;
+
+    let (_, target, rel_created) =
+        resolve_parent_and_new_name(&base_canon, &rel_parent, &payload.name)?;
+
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::conflict("A file or folder with that name already exists")
+            } else {
+                AppError::from(e)
+            }
+        })?;
+    if let Err(err) = async {
+        file.write_all(payload.content.as_bytes()).await?;
+        file.flush().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await
+    {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Err(AppError::from(err));
+    }
+    drop(file);
+    apply_ownership(&target, state.config.puid, state.config.pgid);
+
+    let meta = tokio::fs::metadata(&target).await?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&payload.name)
+        .to_string();
+    let (mime_type, extension, category) = classify_file(&name, false);
+    let full_virtual = if virtual_base_prefix.is_empty() {
+        rel_created
+    } else {
+        format!("{virtual_base_prefix}{rel_created}")
+    };
+
+    let entry = FileEntryDto {
+        name,
+        path: full_virtual,
+        is_dir: false,
+        size: meta.len(),
+        modified_at: format_system_time(meta.modified()),
+        mime_type,
+        extension,
+        category,
+        permission: perm_opt,
+        shared_by,
+        grant_id,
+        starred: if is_home { Some(false) } else { None },
+    };
+
+    Ok((StatusCode::CREATED, Json(entry)))
 }
 
 #[derive(Deserialize)]
@@ -641,10 +781,124 @@ pub async fn rename(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictStrategy {
+    Fail,
+    Overwrite,
+    KeepBoth,
+    Skip,
+}
+
+impl ConflictStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictStrategy::Fail => "fail",
+            ConflictStrategy::Overwrite => "overwrite",
+            ConflictStrategy::KeepBoth => "keep_both",
+            ConflictStrategy::Skip => "skip",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "fail" => ConflictStrategy::Fail,
+            "keep_both" => ConflictStrategy::KeepBoth,
+            "skip" => ConflictStrategy::Skip,
+            _ => ConflictStrategy::Overwrite,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CheckConflictsPayload {
+    pub destination: String,
+    pub names: Vec<String>,
+}
+
+pub async fn check_conflicts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CheckConflictsPayload>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let (base_canon, rel_dir) = match resolve_virtual_scope(&state, &user, &payload.destination)
+        .await?
+    {
+        ResolvedScope::Home { root_canon } => resolve_existing(&root_canon, &payload.destination)?,
+        ResolvedScope::SharedVirtualRoot => {
+            return Err(AppError::forbidden(
+                "Cannot write directly into Shared with me",
+            ));
+        }
+        ResolvedScope::SharedGrant {
+            grant_target_canon,
+            subpath,
+            permission,
+            ..
+        } => {
+            if !permission.can_write() {
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
+            }
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Target is not a directory"));
+            }
+            resolve_existing(&grant_target_canon, &subpath)?
+        }
+    };
+
+    if !base_canon.is_dir() {
+        return Err(AppError::bad_request("Destination is not a directory"));
+    }
+    let _ = rel_dir;
+
+    let mut conflicts = Vec::new();
+    for raw_name in payload.names.iter().take(1_000) {
+        let Ok(segs) = parse_safe_segments(raw_name) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        let mut candidate = base_canon.clone();
+        let mut escaped = false;
+        for seg in &segs {
+            candidate.push(seg);
+            if !candidate.starts_with(&base_canon) {
+                escaped = true;
+                break;
+            }
+        }
+        if escaped {
+            continue;
+        }
+        if let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) {
+            let meta = if sym_meta.file_type().is_symlink() {
+                std::fs::metadata(&candidate).unwrap_or(sym_meta)
+            } else {
+                sym_meta
+            };
+            let is_dir = meta.is_dir();
+            conflicts.push(json!({
+                "name": raw_name,
+                "isDir": is_dir,
+                "size": if is_dir { 0 } else { meta.len() },
+                "modifiedAt": format_system_time(meta.modified()),
+            }));
+        }
+    }
+
+    Ok(Json(json!({ "conflicts": conflicts })))
+}
+
 #[derive(Deserialize)]
 pub struct MultiTargetPayload {
     pub sources: Vec<String>,
     pub destination: String,
+    #[serde(default)]
+    pub conflict: Option<ConflictStrategy>,
 }
 
 pub async fn move_items(
@@ -655,6 +909,7 @@ pub async fn move_items(
     let user = get_authenticated_user(&state, &headers).await?;
     let root = user_root_dir(&state.config, &user);
     let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let strategy = payload.conflict.unwrap_or(ConflictStrategy::Fail);
 
     let dst_scope = resolve_virtual_scope(&state, &user, &payload.destination).await?;
     if !matches!(dst_scope, ResolvedScope::Home { .. }) {
@@ -669,6 +924,7 @@ pub async fn move_items(
     }
 
     let mut moved = 0usize;
+    let mut skipped = 0usize;
     for src_rel in &payload.sources {
         let src_scope = resolve_virtual_scope(&state, &user, src_rel).await?;
         if !matches!(src_scope, ResolvedScope::Home { .. }) {
@@ -693,14 +949,60 @@ pub async fn move_items(
             ));
         }
 
-        let dst_path = dst_dir.join(&file_name);
+        let mut final_name = file_name.clone();
+        let mut dst_path = dst_dir.join(&final_name);
         if src_path == dst_path {
             continue;
         }
-        if dst_path.exists() {
-            return Err(AppError::conflict(format!(
-                "\"{file_name}\" already exists in destination"
-            )));
+        if std::fs::symlink_metadata(&dst_path).is_ok() {
+            match strategy {
+                ConflictStrategy::Fail => {
+                    return Err(AppError::conflict(format!(
+                        "\"{file_name}\" already exists in destination"
+                    )));
+                }
+                ConflictStrategy::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                ConflictStrategy::KeepBoth => {
+                    final_name = unique_numbered_name(&dst_dir, &file_name);
+                    dst_path = dst_dir.join(&final_name);
+                }
+                ConflictStrategy::Overwrite => {
+                    let src_is_dir = tokio::fs::symlink_metadata(&src_path)
+                        .await
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let dst_is_dir = tokio::fs::symlink_metadata(&dst_path)
+                        .await
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if src_is_dir != dst_is_dir {
+                        return Err(AppError::conflict(format!(
+                            "Cannot overwrite \"{file_name}\": type mismatch between file and folder"
+                        )));
+                    }
+                    let existing_virtual = if dst_virtual_dir == "/" {
+                        format!("/{final_name}")
+                    } else {
+                        format!("{dst_virtual_dir}/{final_name}")
+                    };
+                    delete_no_follow(&dst_path).await?;
+                    let _ = state
+                        .db
+                        .delete_shares_under_path(&user.id, &existing_virtual)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_grants_under_path(&user.id, &existing_virtual)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_stars_under_path(&user.id, &existing_virtual)
+                        .await;
+                }
+            }
         }
 
         move_path_safe(
@@ -712,9 +1014,9 @@ pub async fn move_items(
         )
         .await?;
         let new_virtual = if dst_virtual_dir == "/" {
-            format!("/{file_name}")
+            format!("/{final_name}")
         } else {
-            format!("{dst_virtual_dir}/{file_name}")
+            format!("{dst_virtual_dir}/{final_name}")
         };
         let _ = state
             .db
@@ -727,10 +1029,10 @@ pub async fn move_items(
         moved += 1;
     }
 
-    Ok(Json(json!({ "moved": moved })))
+    Ok(Json(json!({ "moved": moved, "skipped": skipped })))
 }
 
-async fn move_path_safe(
+pub(crate) async fn move_path_safe(
     src: &Path,
     dst: &Path,
     root_canon: &Path,
@@ -760,33 +1062,31 @@ pub fn is_cross_device_error(err: &std::io::Error) -> bool {
     }
 }
 
-fn unique_copy_name(dir: &Path, original: &str) -> String {
-    let candidate = dir.join(original);
-    if !candidate.exists() {
+pub fn unique_numbered_name(dir: &Path, original: &str) -> String {
+    if std::fs::symlink_metadata(dir.join(original)).is_err() {
         return original.to_string();
     }
-    let path = Path::new(original);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(original);
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-
-    for i in 1..=999 {
-        let label = if i == 1 {
-            format!("{stem} (copy){ext}")
+    let (stem, ext) = if let Some(dot_idx) = original.rfind('.') {
+        if dot_idx == 0 {
+            (original, "")
         } else {
-            format!("{stem} (copy {i}){ext}")
-        };
-        if !dir.join(&label).exists() {
+            (&original[..dot_idx], &original[dot_idx..])
+        }
+    } else {
+        (original, "")
+    };
+
+    for i in 1..=9999 {
+        let label = format!("{stem} ({i}){ext}");
+        if std::fs::symlink_metadata(dir.join(&label)).is_err() {
             return label;
         }
     }
     format!("{stem}-{}{ext}", uuid::Uuid::new_v4())
+}
+
+fn unique_copy_name(dir: &Path, original: &str) -> String {
+    unique_numbered_name(dir, original)
 }
 
 pub async fn copy_items(
@@ -800,6 +1100,7 @@ pub async fn copy_items(
         state.config.puid,
         state.config.pgid,
     )?;
+    let strategy = payload.conflict.unwrap_or(ConflictStrategy::KeepBoth);
 
     let dst_scope = resolve_virtual_scope(&state, &user, &payload.destination).await?;
     if !matches!(dst_scope, ResolvedScope::Home { .. }) {
@@ -814,6 +1115,7 @@ pub async fn copy_items(
     }
 
     let mut copied = 0usize;
+    let mut skipped = 0usize;
     for src_rel in &payload.sources {
         // Copying FROM a shared item (even as Viewer) INTO your own Home IS allowed!
         let (src_root, src_path, is_same_home, src_virtual) =
@@ -849,8 +1151,42 @@ pub async fn copy_items(
             .and_then(|n| n.to_str())
             .ok_or_else(|| AppError::bad_request("Invalid source name"))?;
         ensure_not_reserved_home_name(&dst_virtual_dir, orig_name)?;
-        let new_name = unique_copy_name(&dst_dir, orig_name);
+
+        let direct_dst = dst_dir.join(orig_name);
+        let new_name = if std::fs::symlink_metadata(&direct_dst).is_ok() {
+            match strategy {
+                ConflictStrategy::Fail => {
+                    return Err(AppError::conflict(format!(
+                        "\"{orig_name}\" already exists in destination"
+                    )));
+                }
+                ConflictStrategy::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                ConflictStrategy::KeepBoth => unique_copy_name(&dst_dir, orig_name),
+                ConflictStrategy::Overwrite => {
+                    if src_path == direct_dst {
+                        skipped += 1;
+                        continue;
+                    }
+                    let src_is_dir = src_path.is_dir();
+                    let dst_is_dir = direct_dst.is_dir();
+                    if src_is_dir != dst_is_dir {
+                        return Err(AppError::conflict(format!(
+                            "Cannot overwrite \"{orig_name}\": type mismatch between file and folder"
+                        )));
+                    }
+                    delete_no_follow(&direct_dst).await?;
+                    orig_name.to_string()
+                }
+            }
+        } else {
+            orig_name.to_string()
+        };
         let dst_path = dst_dir.join(new_name);
+        let add_bytes = crate::routes::trash::entry_disk_size(&src_path);
+        enforce_user_quota(&state, &user, add_bytes).await?;
 
         copy_recursive_safe(
             &src_path,
@@ -863,7 +1199,7 @@ pub async fn copy_items(
         copied += 1;
     }
 
-    Ok(Json(json!({ "copied": copied })))
+    Ok(Json(json!({ "copied": copied, "skipped": skipped })))
 }
 
 async fn copy_recursive_safe(
@@ -913,6 +1249,8 @@ async fn copy_recursive_safe(
 #[derive(Deserialize)]
 pub struct DeletePayload {
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub permanent: bool,
 }
 
 pub async fn delete_files(
@@ -927,15 +1265,30 @@ pub async fn delete_files(
         match resolve_virtual_scope(&state, &user, rel).await? {
             ResolvedScope::Home { root_canon } => {
                 let (target, virtual_path) = resolve_existing_no_follow(&root_canon, rel)?;
-                delete_no_follow(&target).await?;
-                let _ = state
-                    .db
-                    .delete_shares_under_path(&user.id, &virtual_path)
-                    .await;
-                let _ = state
-                    .db
-                    .delete_grants_under_path(&user.id, &virtual_path)
-                    .await;
+                if payload.permanent {
+                    delete_no_follow(&target).await?;
+                    let _ = state
+                        .db
+                        .delete_shares_under_path(&user.id, &virtual_path)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_grants_under_path(&user.id, &virtual_path)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_stars_under_path(&user.id, &virtual_path)
+                        .await;
+                } else {
+                    crate::routes::trash::move_to_user_trash(
+                        &state,
+                        &user,
+                        &target,
+                        &root_canon,
+                        &virtual_path,
+                    )
+                    .await?;
+                }
                 deleted += 1;
             }
             ResolvedScope::SharedVirtualRoot => {
@@ -960,27 +1313,45 @@ pub async fn delete_files(
                     }
                     let (target, rel_inside) =
                         resolve_existing_no_follow(&grant_target_canon, &subpath)?;
-                    delete_no_follow(&target).await?;
                     let owner_path =
                         format!("{}{rel_inside}", grant.file_path.trim_end_matches('/'));
-                    let _ = state
-                        .db
-                        .delete_shares_under_path(&owner.id, &owner_path)
-                        .await;
-                    let _ = state
-                        .db
-                        .delete_grants_under_path(&owner.id, &owner_path)
-                        .await;
+                    if payload.permanent {
+                        delete_no_follow(&target).await?;
+                        let _ = state
+                            .db
+                            .delete_shares_under_path(&owner.id, &owner_path)
+                            .await;
+                        let _ = state
+                            .db
+                            .delete_grants_under_path(&owner.id, &owner_path)
+                            .await;
+                        let _ = state
+                            .db
+                            .delete_stars_under_path(&owner.id, &owner_path)
+                            .await;
+                    } else {
+                        crate::routes::trash::move_to_user_trash(
+                            &state,
+                            &owner,
+                            &target,
+                            &grant_target_canon,
+                            &owner_path,
+                        )
+                        .await?;
+                    }
                     deleted += 1;
                 }
             }
         }
     }
 
-    Ok(Json(json!({ "deleted": deleted })))
+    Ok(Json(json!({
+        "deleted": deleted,
+        "trashed": !payload.permanent,
+    })))
 }
 
-async fn delete_no_follow(path: &Path) -> AppResult<()> {
+pub async fn delete_no_follow(path: &Path) -> AppResult<()> {
     let meta = tokio::fs::symlink_metadata(path).await?;
     if meta.file_type().is_symlink() || meta.is_file() {
         tokio::fs::remove_file(path).await?;
@@ -1319,7 +1690,7 @@ pub async fn search_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&home_root);
+    let storage = storage_info_json(&state, &user, &home_root).await;
 
     let (guard_root, start_dir, virtual_prefix, base_path, perm_opt, shared_by, grant_id, is_home) =
         match resolve_virtual_scope(&state, &user, &query.path).await? {
@@ -1471,7 +1842,7 @@ pub async fn search_files(
         "scope": "search",
         "items": items,
         "truncated": truncated,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
@@ -1497,7 +1868,7 @@ pub async fn list_recent_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&root_canon);
+    let storage = storage_info_json(&state, &user, &root_canon).await;
     let stars: std::collections::HashSet<String> = state
         .db
         .list_stars(&user.id)
@@ -1579,7 +1950,7 @@ pub async fn list_recent_files(
         "permission": "owner",
         "breadcrumbs": [{ "name": "Recent", "path": "/@recent" }],
         "items": items,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
@@ -1593,7 +1964,7 @@ pub async fn list_starred_files(
         state.config.puid,
         state.config.pgid,
     )?;
-    let (total_bytes, free_bytes) = disk_space_info(&root_canon);
+    let storage = storage_info_json(&state, &user, &root_canon).await;
     let star_paths = state.db.list_stars(&user.id).await?;
 
     let mut items = Vec::new();
@@ -1633,7 +2004,7 @@ pub async fn list_starred_files(
         "permission": "owner",
         "breadcrumbs": [{ "name": "Starred", "path": "/@starred" }],
         "items": items,
-        "storage": { "totalBytes": total_bytes, "freeBytes": free_bytes },
+        "storage": storage,
     })))
 }
 
@@ -1698,29 +2069,37 @@ pub async fn save_file_content(
         ));
     }
 
-    let (target, virtual_path) = match resolve_virtual_scope(&state, &user, &payload.path).await? {
-        ResolvedScope::Home { root_canon } => resolve_existing(&root_canon, &payload.path)?,
-        ResolvedScope::SharedVirtualRoot => {
-            return Err(AppError::forbidden("Cannot edit items at shared root"));
-        }
-        ResolvedScope::SharedGrant {
-            grant_target_canon,
-            subpath,
-            permission,
-            ..
-        } => {
-            if !permission.can_write() {
-                return Err(AppError::forbidden("Read-only access to this shared file"));
+    let (target, virtual_path, quota_owner) =
+        match resolve_virtual_scope(&state, &user, &payload.path).await? {
+            ResolvedScope::Home { root_canon } => {
+                let (t, v) = resolve_existing(&root_canon, &payload.path)?;
+                (t, v, user.clone())
             }
-            let (t, _) = resolve_existing(&grant_target_canon, &subpath)?;
-            (t, payload.path.clone())
-        }
-    };
+            ResolvedScope::SharedVirtualRoot => {
+                return Err(AppError::forbidden("Cannot edit items at shared root"));
+            }
+            ResolvedScope::SharedGrant {
+                owner,
+                grant_target_canon,
+                subpath,
+                permission,
+                ..
+            } => {
+                if !permission.can_write() {
+                    return Err(AppError::forbidden("Read-only access to this shared file"));
+                }
+                let (t, _) = resolve_existing(&grant_target_canon, &subpath)?;
+                (t, payload.path.clone(), (*owner).clone())
+            }
+        };
 
     let meta = tokio::fs::metadata(&target).await?;
     if !meta.is_file() {
         return Err(AppError::bad_request("Target path is not a regular file"));
     }
+
+    let delta = (payload.content.len() as u64).saturating_sub(meta.len());
+    enforce_user_quota(&state, &quota_owner, delta).await?;
 
     let parent = target
         .parent()
@@ -1747,4 +2126,27 @@ pub async fn save_file_content(
         "size": updated_meta.len(),
         "modifiedAt": format_system_time(updated_meta.modified()),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unique_numbered_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        assert_eq!(unique_numbered_name(dir, "report.pdf"), "report.pdf");
+        std::fs::write(dir.join("report.pdf"), b"1").unwrap();
+        assert_eq!(unique_numbered_name(dir, "report.pdf"), "report (1).pdf");
+        std::fs::write(dir.join("report (1).pdf"), b"2").unwrap();
+        assert_eq!(unique_numbered_name(dir, "report.pdf"), "report (2).pdf");
+
+        std::fs::write(dir.join(".env"), b"A=1").unwrap();
+        assert_eq!(unique_numbered_name(dir, ".env"), ".env (1)");
+
+        std::fs::create_dir(dir.join("Docs")).unwrap();
+        assert_eq!(unique_numbered_name(dir, "Docs"), "Docs (1)");
+    }
 }

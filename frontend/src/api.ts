@@ -2,11 +2,15 @@ import type {
   AdminUserDto,
   AuthMeResponse,
   AuthProvidersResponse,
+  ConflictEntry,
+  ConflictStrategy,
   DirectoryUserDto,
   FileGrantDto,
   IdentityProviderDto,
   ListFilesResponse,
   ListFoldersResponse,
+  ListTrashResponse,
+  FileItem,
   PublicShareResponse,
   RuntimeSettingsDto,
   SearchFilesResponse,
@@ -186,6 +190,7 @@ export const api = {
     displayName?: string;
     email?: string;
     role: 'user' | 'admin';
+    quotaBytes?: number | null;
   }): Promise<AdminUserDto> {
     return request('/api/admin/users', {
       method: 'POST',
@@ -195,7 +200,13 @@ export const api = {
 
   updateAdminUser(
     id: string,
-    payload: { role?: 'admin' | 'user'; disabled?: boolean; newPassword?: string }
+    payload: {
+      role?: 'admin' | 'user';
+      disabled?: boolean;
+      newPassword?: string;
+      quotaBytes?: number | null;
+      clearQuota?: boolean;
+    }
   ): Promise<AdminUserDto> {
     return request(`/api/admin/users/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -269,6 +280,13 @@ export const api = {
     });
   },
 
+  createFile(path: string, name: string, content = ''): Promise<FileItem> {
+    return request('/api/files/create', {
+      method: 'POST',
+      body: JSON.stringify({ path, name, content }),
+    });
+  },
+
   rename(path: string, newName: string): Promise<{ path: string }> {
     return request('/api/files/rename', {
       method: 'POST',
@@ -276,24 +294,64 @@ export const api = {
     });
   },
 
-  move(sources: string[], destination: string): Promise<{ moved: number }> {
+  checkConflicts(destination: string, names: string[]): Promise<{ conflicts: ConflictEntry[] }> {
+    return request('/api/files/check-conflicts', {
+      method: 'POST',
+      body: JSON.stringify({ destination, names }),
+    });
+  },
+
+  move(
+    sources: string[],
+    destination: string,
+    conflict?: ConflictStrategy
+  ): Promise<{ moved: number; skipped?: number }> {
     return request('/api/files/move', {
       method: 'POST',
-      body: JSON.stringify({ sources, destination }),
+      body: JSON.stringify({ sources, destination, conflict }),
     });
   },
 
-  copy(sources: string[], destination: string): Promise<{ copied: number }> {
+  copy(
+    sources: string[],
+    destination: string,
+    conflict?: ConflictStrategy
+  ): Promise<{ copied: number; skipped?: number }> {
     return request('/api/files/copy', {
       method: 'POST',
-      body: JSON.stringify({ sources, destination }),
+      body: JSON.stringify({ sources, destination, conflict }),
     });
   },
 
-  deleteFiles(paths: string[]): Promise<{ deleted: number }> {
+  deleteFiles(paths: string[], permanent = false): Promise<{ deleted: number; trashed?: boolean }> {
     return request('/api/files', {
       method: 'DELETE',
-      body: JSON.stringify({ paths }),
+      body: JSON.stringify({ paths, permanent }),
+    });
+  },
+
+  // --- Trash / Recycle Bin ---
+  listTrash(): Promise<ListTrashResponse> {
+    return request('/api/trash');
+  },
+
+  restoreTrash(ids: string[]): Promise<{ restored: number; items: Array<{ id: string; restoredPath: string }> }> {
+    return request('/api/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+  },
+
+  deleteTrashPermanently(ids: string[]): Promise<{ deleted: number }> {
+    return request('/api/trash', {
+      method: 'DELETE',
+      body: JSON.stringify({ ids }),
+    });
+  },
+
+  emptyTrash(): Promise<{ deleted: number }> {
+    return request('/api/trash/empty', {
+      method: 'POST',
     });
   },
 
@@ -355,6 +413,7 @@ export const api = {
     relativePath?: string;
     totalSize: number;
     totalChunks: number;
+    conflict?: ConflictStrategy;
   }): Promise<{ uploadId: string; receivedChunks: number[] }> {
     return request('/api/uploads/init', {
       method: 'POST',
@@ -390,7 +449,10 @@ export const api = {
     }
   },
 
-  completeUpload(uploadId: string, signal?: AbortSignal): Promise<{ path: string; size: number }> {
+  completeUpload(
+    uploadId: string,
+    signal?: AbortSignal
+  ): Promise<{ path: string; size: number; skipped?: boolean }> {
     return request(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
       method: 'POST',
       signal,
@@ -489,11 +551,12 @@ export async function runChunkedUpload(params: {
   file: File;
   targetDir: string;
   relativePath?: string;
+  conflict?: ConflictStrategy;
   signal: AbortSignal;
   onInit?: (uploadId: string) => void;
   onProgress: (loadedBytes: number, totalBytes: number, status: 'uploading' | 'assembling') => void;
-}): Promise<{ path: string; size: number }> {
-  const { file, targetDir, relativePath, signal, onInit, onProgress } = params;
+}): Promise<{ path: string; size: number; skipped?: boolean }> {
+  const { file, targetDir, relativePath, conflict, signal, onInit, onProgress } = params;
   const totalSize = file.size;
   const totalChunks = totalSize === 0 ? 1 : Math.ceil(totalSize / CHUNK_SIZE);
 
@@ -503,6 +566,7 @@ export async function runChunkedUpload(params: {
     relativePath,
     totalSize,
     totalChunks,
+    conflict,
   });
 
   onInit?.(uploadId);

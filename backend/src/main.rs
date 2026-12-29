@@ -73,6 +73,15 @@ async fn main() {
             .get("allow_public_shares")
             .map(|v| v != "false" && v != "0")
             .unwrap_or(true),
+        trash_retention_days: stored_settings
+            .get("trash_retention_days")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|d| d.clamp(1, 365))
+            .unwrap_or(30),
+        default_quota_bytes: stored_settings
+            .get("default_quota_bytes")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0),
     }));
 
     let http_client = reqwest::Client::builder()
@@ -177,6 +186,26 @@ async fn main() {
                             }
                         }
                     }
+                }
+            }
+            if let Ok(expired_trash) = cleanup_db.list_expired_trash_items(&now_iso).await {
+                for item in expired_trash {
+                    if let Ok(Some(owner)) = cleanup_db.find_user_by_id(&item.user_id).await {
+                        if let Ok(trash_uuid) = routes::trash::parse_trash_uuid(&item.id) {
+                            if let Ok(trash_path) = routes::trash::safe_user_trash_entry_path(
+                                &cleanup_config,
+                                &owner,
+                                trash_uuid,
+                            ) {
+                                if trash_path.exists()
+                                    || std::fs::symlink_metadata(&trash_path).is_ok()
+                                {
+                                    let _ = routes::files::delete_no_follow(&trash_path).await;
+                                }
+                            }
+                        }
+                    }
+                    let _ = cleanup_db.delete_trash_item(&item.id, &item.user_id).await;
                 }
             }
             rate_limiter.cleanup();

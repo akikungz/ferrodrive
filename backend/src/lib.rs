@@ -75,6 +75,7 @@ pub async fn bootstrap_local_admin(
             .as_ref()
             .map(|u| u.preferences_json.clone())
             .unwrap_or_else(|| r#"{"theme":"system","viewMode":"list"}"#.to_string()),
+        quota_bytes: existing.as_ref().and_then(|u| u.quota_bytes),
         created_at: existing
             .as_ref()
             .map(|u| u.created_at.clone())

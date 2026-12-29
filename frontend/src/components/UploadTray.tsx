@@ -123,6 +123,7 @@ export function UploadTray({ tasks, onCancel, onDismiss }: UploadTrayProps) {
                       `${formatBytes(task.loadedBytes)} / ${formatBytes(task.totalBytes)}`}
                     {task.status === 'assembling' && 'Finalizing on disk...'}
                     {task.status === 'done' && formatBytes(task.totalBytes)}
+                    {task.status === 'skipped' && 'Skipped (already exists)'}
                     {task.status === 'cancelled' && 'Cancelled'}
                     {task.status === 'error' && (
                       <span className="text-red-500">{task.error || 'Upload failed'}</span>

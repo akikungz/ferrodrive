@@ -333,7 +333,7 @@ async fn test_file_lifecycle_chunked_upload_range_and_zip() {
         client
             .post(format!("{base}/api/files/rename"))
             .header("X-Requested-With", "XMLHttpRequest")
-            .json(&json!({ "path": "/Projects/notes (copy).txt", "newName": "moved.txt" }))
+            .json(&json!({ "path": "/Projects/notes (1).txt", "newName": "moved.txt" }))
             .send()
             .await
             .unwrap()
@@ -1203,4 +1203,740 @@ async fn test_search_stars_recent_and_content_editor() {
         .await
         .unwrap();
     assert_eq!(preview2, "# Edited by Bob");
+}
+
+#[tokio::test]
+async fn test_trash_soft_delete_restore_and_permanent_purge() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Create /Docs and upload /Docs/note.txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Docs" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let init: Value = client
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/Docs",
+            "filename": "note.txt",
+            "totalSize": 11,
+            "totalChunks": 1,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = init["uploadId"].as_str().unwrap();
+    assert_eq!(
+        client
+            .put(format!("{base}/api/uploads/{id}/chunk/0"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(b"hello trash".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/uploads/{id}/complete"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Star and create a public share link for /Docs/note.txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/star"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs/note.txt" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let share: Value = client
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/Docs/note.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_token = share["token"].as_str().unwrap();
+
+    // Soft-delete /Docs/note.txt
+    let del_res: Value = client
+        .delete(format!("{base}/api/files"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "paths": ["/Docs/note.txt"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["trashed"], true);
+    assert!(!tmp.path().join("data/users/admin/Docs/note.txt").exists());
+
+    // Share link is revoked and star is removed
+    let share_status = client
+        .get(format!("{base}/api/public/s/{share_token}"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(share_status == StatusCode::NOT_FOUND || share_status == StatusCode::GONE);
+    let starred: Value = client
+        .get(format!("{base}/api/files/starred"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred["items"].as_array().unwrap().len(), 0);
+
+    // Trash lists note.txt
+    let trash_res: Value = client
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trash_items = trash_res["items"].as_array().unwrap();
+    assert_eq!(trash_items.len(), 1);
+    assert_eq!(trash_items[0]["name"], "note.txt");
+    let trash_id = trash_items[0]["id"].as_str().unwrap().to_string();
+
+    // Also soft-delete /Docs so restore must recreate parent directory
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/Docs"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(!tmp.path().join("data/users/admin/Docs").exists());
+
+    // Restore note.txt -> recreates /Docs and restores content
+    let restore_res: Value = client
+        .post(format!("{base}/api/trash/restore"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "ids": [&trash_id] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restore_res["restored"], 1);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note.txt")).unwrap(),
+        "hello trash"
+    );
+
+    // Conflict-safe restore: create newer note.txt, restore older Docs? Actually let's trash note.txt, recreate note.txt, restore -> note (1).txt
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/Docs/note.txt"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let trash_res2: Value = client
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let note_trash_id = trash_res2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "note.txt")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(tmp.path().join("data/users/admin/Docs/note.txt"), b"newer").unwrap();
+    let restore_res2: Value = client
+        .post(format!("{base}/api/trash/restore"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "ids": [&note_trash_id] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        restore_res2["items"][0]["restoredPath"],
+        "/Docs/note (1).txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note.txt")).unwrap(),
+        "newer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note (1).txt")).unwrap(),
+        "hello trash"
+    );
+
+    // Empty trash clears remaining trashed Docs folder permanently
+    let empty_res: Value = client
+        .post(format!("{base}/api/trash/empty"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_res["deleted"], 1);
+    let trash_after: Value = client
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_after["items"].as_array().unwrap().len(), 0);
+    // Trash rejects invalid UUID with 400
+    assert_eq!(
+        client
+            .post(format!("{base}/api/trash/restore"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "ids": ["not-a-uuid"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn test_create_new_file_endpoint_and_permissions() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create markdown file in Home root
+    let res = admin
+        .post(format!("{base}/api/files/create"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "notes.md", "content": "# Hello" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created: Value = res.json().await.unwrap();
+    assert_eq!(created["path"], "/notes.md");
+    assert_eq!(created["category"], "text");
+    assert_eq!(created["size"], 7);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/notes.md")).unwrap(),
+        "# Hello"
+    );
+
+    // Duplicate -> 409 Conflict
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "notes.md", "content": "dup" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Traversal name -> 403 Forbidden
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "../escape.txt", "content": "no" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Shared folder permissions: viewer cannot create, editor can create
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Team" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let bob_pw = random_test_secret();
+    let bob_user: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "username": "bob", "password": &bob_pw, "role": "user" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_user["id"].as_str().unwrap();
+
+    let grant: Value = admin
+        .post(format!("{base}/api/grants"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/Team", "granteeUserId": bob_id, "permission": "viewer" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gid = grant["id"].as_str().unwrap();
+
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": format!("/@shared/{gid}"), "name": "a.txt", "content": "no" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Promote Bob to Editor
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/grants"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Team", "granteeUserId": bob_id, "permission": "editor" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(
+                &json!({ "path": format!("/@shared/{gid}"), "name": "todo.txt", "content": "ok" })
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Team/todo.txt")).unwrap(),
+        "ok"
+    );
+}
+
+#[tokio::test]
+async fn test_conflict_resolution_upload_move_copy() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Seed /a.txt and /Target/a.txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Target" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "a.txt", "content": "root-v1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Target", "name": "a.txt", "content": "target-v1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // 1. check-conflicts detects a.txt and ignores missing.txt
+    let chk: Value = client
+        .post(format!("{base}/api/files/check-conflicts"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "destination": "/Target", "names": ["a.txt", "missing.txt"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chk["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(chk["conflicts"][0]["name"], "a.txt");
+
+    // 2. Upload with conflict=fail rejects immediately at init
+    assert_eq!(
+        client
+            .post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/Target",
+                "filename": "a.txt",
+                "totalSize": 3,
+                "totalChunks": 1,
+                "conflict": "fail"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 3. Upload with conflict=keep_both saves as /Target/a (1).txt
+    let init: Value = client
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/Target",
+            "filename": "a.txt",
+            "totalSize": 6,
+            "totalChunks": 1,
+            "conflict": "keep_both"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = init["uploadId"].as_str().unwrap();
+    assert_eq!(
+        client
+            .put(format!("{base}/api/uploads/{id}/chunk/0"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(b"upload".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let done: Value = client
+        .post(format!("{base}/api/uploads/{id}/complete"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["path"], "/Target/a (1).txt");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Target/a.txt")).unwrap(),
+        "target-v1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Target/a (1).txt")).unwrap(),
+        "upload"
+    );
+
+    // 4. Copy with skip & overwrite
+    let copy_skip: Value = client
+        .post(format!("{base}/api/files/copy"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "sources": ["/a.txt"], "destination": "/Target", "conflict": "skip" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copy_skip["copied"], 0);
+    assert_eq!(copy_skip["skipped"], 1);
+
+    let copy_ow: Value = client
+        .post(format!("{base}/api/files/copy"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "sources": ["/a.txt"], "destination": "/Target", "conflict": "overwrite" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copy_ow["copied"], 1);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Target/a.txt")).unwrap(),
+        "root-v1"
+    );
+
+    // 5. Move default fails with 409, move keep_both produces a (2).txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/move"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/a.txt"], "destination": "/Target" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mv_kb: Value = client
+        .post(format!("{base}/api/files/move"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "sources": ["/a.txt"], "destination": "/Target", "conflict": "keep_both" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mv_kb["moved"], 1);
+    assert!(tmp
+        .path()
+        .join("data/users/admin/Target/a (2).txt")
+        .exists());
+}
+
+#[tokio::test]
+async fn test_per_user_storage_quota_enforcement() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create bob with a strict 100-byte quota
+    let bob_pw = random_test_secret();
+    let bob_user: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "bob",
+            "password": &bob_pw,
+            "role": "user",
+            "quotaBytes": 100
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_user["id"].as_str().unwrap().to_string();
+    assert_eq!(bob_user["effectiveQuotaBytes"], 100);
+
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+
+    // 60-byte file succeeds
+    let content_60 = "a".repeat(60);
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "f1.txt", "content": content_60 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Listing reports usedBytes == 60 and quotaBytes == 100
+    let list: Value = bob
+        .get(format!("{base}/api/files?path=/"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["storage"]["usedBytes"], 60);
+    assert_eq!(list["storage"]["quotaBytes"], 100);
+
+    // 50-byte upload exceeds 100-byte quota -> 507 Insufficient Storage
+    assert_eq!(
+        bob.post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": "big.bin",
+                "totalSize": 50,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+
+    // create_file, save_file_content, and copy exceeding quota all return 507
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "f2.txt", "content": "b".repeat(50) }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(
+        bob.put(format!("{base}/api/files/content"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/f1.txt", "content": "c".repeat(120) }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/files/copy"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/f1.txt"], "destination": "/" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+
+    // Soft-delete f1.txt to Trash -> Trash STILL counts toward quota!
+    assert_eq!(
+        bob.delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/f1.txt"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": "still_blocked.bin",
+                "totalSize": 50,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+
+    // Empty Trash -> frees quota -> 50-byte upload succeeds!
+    assert_eq!(
+        bob.post(format!("{base}/api/trash/empty"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/",
+                "filename": "ok.bin",
+                "totalSize": 50,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Admin sets bob's quota to 0 (unlimited) -> 200-byte create succeeds
+    let updated: Value = admin
+        .put(format!("{base}/api/admin/users/{bob_id}"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "quotaBytes": 0 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(updated["effectiveQuotaBytes"].is_null());
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "huge.txt", "content": "z".repeat(200) }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
 }

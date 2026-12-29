@@ -13,6 +13,7 @@ pub enum AppError {
     Gone(String),
     RangeNotSatisfiable(u64),
     TooManyRequests(u64),
+    StorageFull(String),
     Internal(String),
 }
 
@@ -34,6 +35,9 @@ impl AppError {
     }
     pub fn gone(msg: impl Into<String>) -> Self {
         Self::Gone(msg.into())
+    }
+    pub fn storage_full(msg: impl Into<String>) -> Self {
+        Self::StorageFull(msg.into())
     }
     pub fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(msg.into())
@@ -74,6 +78,11 @@ impl IntoResponse for AppError {
                 StatusCode::TOO_MANY_REQUESTS,
                 [(axum::http::header::RETRY_AFTER, retry_after.to_string())],
                 Json(json!({ "error": "Too many requests, please try again later" })),
+            )
+                .into_response(),
+            AppError::StorageFull(msg) => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                Json(json!({ "error": msg })),
             )
                 .into_response(),
             AppError::Internal(msg) => {
