@@ -414,6 +414,7 @@ pub async fn verify_public_share(
         &sig,
         3600 * 12,
         &headers,
+        state.config.trust_proxy,
         state.config.app_base_is_https,
     );
 

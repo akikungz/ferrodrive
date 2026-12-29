@@ -35,18 +35,27 @@ impl AppState {
             return self.config.app_base_url.clone();
         }
 
-        let scheme = if is_https_request(headers, self.config.app_base_is_https) {
+        let scheme = if is_https_request(
+            headers,
+            self.config.trust_proxy,
+            self.config.app_base_is_https,
+        ) {
             "https"
         } else {
             "http"
         };
-        let host = headers
-            .get("x-forwarded-host")
-            .or_else(|| headers.get(header::HOST))
+        let raw_host = if self.config.trust_proxy {
+            headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get(header::HOST))
+        } else {
+            headers.get(header::HOST)
+        };
+        let host = raw_host
             .and_then(|v| v.to_str().ok())
             .and_then(|raw| raw.split(',').next())
             .map(|h| h.trim())
-            .filter(|h| !h.is_empty());
+            .filter(|h| is_valid_host_header(h));
 
         if let Some(h) = host {
             format!("{scheme}://{h}")
@@ -81,4 +90,12 @@ impl AppState {
             tracing::warn!(error = ?err, action = action, "Failed to write audit log entry");
         }
     }
+}
+
+fn is_valid_host_header(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
 }

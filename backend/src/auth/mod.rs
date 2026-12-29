@@ -177,15 +177,16 @@ pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-/// Builds a `Set-Cookie` header string honoring `X-Forwarded-Proto: https`.
+/// Builds a `Set-Cookie` header string, honoring `X-Forwarded-Proto: https` only when `trust_proxy` is enabled.
 pub fn build_cookie(
     name: &str,
     value: &str,
     max_age_secs: i64,
     headers: &HeaderMap,
+    trust_proxy: bool,
     base_is_https: bool,
 ) -> String {
-    let secure = if is_https_request(headers, base_is_https) {
+    let secure = if is_https_request(headers, trust_proxy, base_is_https) {
         "; Secure"
     } else {
         ""

@@ -2474,3 +2474,82 @@ async fn test_public_file_drop_upload_only_share() {
         StatusCode::INSUFFICIENT_STORAGE
     );
 }
+
+#[tokio::test]
+async fn test_proxy_header_spoofing_and_real_client_ip() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+
+    // Login with spoofed proxy headers & internal verified IP header (TRUST_PROXY=false)
+    let login_res = admin
+        .post(format!("{base}/api/auth/local/login"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("X-Forwarded-For", "203.0.113.9")
+        .header("X-Forwarded-Proto", "https")
+        .header("X-Forwarded-Host", "evil.example.com")
+        .header("X-Ferrodrive-Verified-Ip", "198.51.100.7")
+        .json(&json!({ "username": "admin", "password": admin_pass() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), StatusCode::OK);
+    // Secure flag must NOT be set via spoofed X-Forwarded-Proto when TRUST_PROXY=false
+    if let Some(sc) = login_res
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+    {
+        assert!(!sc.contains("; Secure"));
+    }
+
+    // Create file & share with spoofed X-Forwarded-Host -> URL must ignore evil.example.com
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "host-check.txt", "content": "ok" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let share_res: Value = admin
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("X-Forwarded-Host", "evil.example.com")
+        .header("X-Forwarded-Proto", "https")
+        .json(&json!({ "path": "/host-check.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_url = share_res["url"].as_str().unwrap();
+    assert!(!share_url.contains("evil.example.com"));
+    assert!(share_url.starts_with("http://127.0.0.1:"));
+
+    // Active session and audit log must record real TCP peer IP (127.0.0.1), not spoofed headers
+    let active_res: Value = admin
+        .get(format!("{base}/api/admin/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let active_ip = active_res["sessions"][0]["ipAddress"].as_str().unwrap();
+    assert_eq!(active_ip, "127.0.0.1");
+
+    let log_res: Value = admin
+        .get(format!("{base}/api/admin/audit-logs?action=auth.login"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let login_ip = log_res["logs"][0]["ipAddress"].as_str().unwrap();
+    assert_eq!(login_ip, "127.0.0.1");
+}
