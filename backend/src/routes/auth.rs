@@ -21,7 +21,16 @@ use crate::db::{OidcState, Session, User};
 use crate::error::{AppError, AppResult};
 use crate::security::crypto::decrypt_secret;
 use crate::security::path::ensure_root_canon;
+use crate::security::rate_limit::extract_client_ip;
 use crate::state::AppState;
+
+fn truncate_user_agent(headers: &HeaderMap) -> String {
+    headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().chars().take(200).collect())
+        .unwrap_or_default()
+}
 
 async fn mode_json(state: &AppState) -> serde_json::Value {
     let settings = state.runtime_settings.read().await;
@@ -62,6 +71,7 @@ async fn create_session_response(
 ) -> AppResult<Response> {
     let session_id = Uuid::new_v4().to_string();
     let ttl_secs = state.config.session_ttl_hours * 3600;
+    let now_iso = Utc::now().to_rfc3339();
     let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
     state
         .db
@@ -69,8 +79,22 @@ async fn create_session_response(
             id: session_id.clone(),
             user_id: user.id.clone(),
             expires_at,
+            user_agent: truncate_user_agent(req_headers),
+            ip_address: extract_client_ip(req_headers, state.config.trust_proxy),
+            created_at: now_iso.clone(),
+            last_seen_at: now_iso,
         })
         .await?;
+    state
+        .record_audit(
+            Some(user),
+            &user.username,
+            "auth.login",
+            &user.auth_provider,
+            &format!("Signed in via {}", user.auth_provider),
+            req_headers,
+        )
+        .await;
 
     let cookie = build_cookie(
         SESSION_COOKIE_NAME,
@@ -199,6 +223,16 @@ pub async fn password_login(
             .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
 
         if !verify_password(&payload.password, stored_hash) {
+            state
+                .record_audit(
+                    None,
+                    payload.username.trim(),
+                    "auth.login_failed",
+                    "local",
+                    "Invalid password",
+                    &headers,
+                )
+                .await;
             return Err(AppError::unauthorized("Invalid username or password"));
         }
 
@@ -316,6 +350,16 @@ pub async fn change_local_password(
     }
     let new_hash = hash_password(&payload.new_password)?;
     state.db.update_user_password(&user.id, &new_hash).await?;
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "auth.password_change",
+            &user.username,
+            "Updated local account password",
+            &headers,
+        )
+        .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -461,6 +505,7 @@ async fn finish_oidc_flow(
 
     let session_id = Uuid::new_v4().to_string();
     let ttl_secs = state.config.session_ttl_hours * 3600;
+    let now_iso = Utc::now().to_rfc3339();
     let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
     state
         .db
@@ -468,8 +513,22 @@ async fn finish_oidc_flow(
             id: session_id.clone(),
             user_id: user.id.clone(),
             expires_at,
+            user_agent: truncate_user_agent(headers),
+            ip_address: extract_client_ip(headers, state.config.trust_proxy),
+            created_at: now_iso.clone(),
+            last_seen_at: now_iso,
         })
         .await?;
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "auth.login",
+            &rec.id,
+            "Signed in via OIDC",
+            headers,
+        )
+        .await;
 
     let cookie = build_cookie(
         SESSION_COOKIE_NAME,
@@ -505,6 +564,13 @@ pub async fn oidc_callback(
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(session_id) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        if let Ok(Some(sess)) = state.db.get_session(&session_id).await {
+            if let Ok(Some(u)) = state.db.find_user_by_id(&sess.user_id).await {
+                state
+                    .record_audit(Some(&u), &u.username, "auth.logout", "", "Signed out", &headers)
+                    .await;
+            }
+        }
         let _ = state.db.delete_session(&session_id).await;
     }
     let cookie = build_cookie(

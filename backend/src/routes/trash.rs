@@ -329,6 +329,19 @@ pub async fn restore_trash(
         }));
     }
 
+    if !restored_items.is_empty() {
+        state
+            .record_audit(
+                Some(&user),
+                &user.username,
+                "trash.restore",
+                &format!("{} item(s)", restored_items.len()),
+                "Restored items from Trash",
+                &headers,
+            )
+            .await;
+    }
+
     Ok(Json(json!({
         "restored": restored_items.len(),
         "items": restored_items,
@@ -360,6 +373,19 @@ pub async fn delete_trash_permanently(
         deleted += 1;
     }
 
+    if deleted > 0 {
+        state
+            .record_audit(
+                Some(&user),
+                &user.username,
+                "trash.delete_permanent",
+                "/@trash",
+                &format!("Permanently deleted {deleted} item(s)"),
+                &headers,
+            )
+            .await;
+    }
+
     Ok(Json(json!({ "deleted": deleted })))
 }
 
@@ -381,6 +407,19 @@ pub async fn empty_trash(
         }
         state.db.delete_trash_item(&item.id, &user.id).await?;
         deleted += 1;
+    }
+
+    if deleted > 0 {
+        state
+            .record_audit(
+                Some(&user),
+                &user.username,
+                "trash.empty",
+                "/@trash",
+                &format!("Permanently purged {deleted} item(s)"),
+                &headers,
+            )
+            .await;
     }
 
     Ok(Json(json!({ "deleted": deleted })))

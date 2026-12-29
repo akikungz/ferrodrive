@@ -82,7 +82,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/admin/users/{id}",
             put(admin::update_user).delete(admin::delete_user),
-        );
+        )
+        .route(
+            "/api/admin/users/{id}/sessions",
+            delete(admin::revoke_user_sessions),
+        )
+        .route("/api/admin/sessions", get(admin::list_sessions))
+        .route("/api/admin/sessions/{id}", delete(admin::revoke_session))
+        .route("/api/admin/audit-logs", get(admin::list_audit_logs));
 
     let api = Router::new()
         .route("/api/health", get(health))

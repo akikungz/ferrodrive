@@ -1345,6 +1345,29 @@ pub async fn delete_files(
         }
     }
 
+    if deleted > 0 {
+        let action = if payload.permanent {
+            "files.delete_permanent"
+        } else {
+            "files.trash"
+        };
+        let target_label = if payload.paths.len() == 1 {
+            payload.paths[0].as_str()
+        } else {
+            "multiple"
+        };
+        state
+            .record_audit(
+                Some(&user),
+                &user.username,
+                action,
+                target_label,
+                &format!("{deleted} item(s)"),
+                &headers,
+            )
+            .await;
+    }
+
     Ok(Json(json!({
         "deleted": deleted,
         "trashed": !payload.permanent,

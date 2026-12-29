@@ -71,6 +71,36 @@ pub struct Session {
     pub id: String,
     pub user_id: String,
     pub expires_at: String,
+    pub user_agent: String,
+    pub ip_address: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionWithUser {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub role: String,
+    pub ip_address: String,
+    pub user_agent: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub actor_user_id: Option<String>,
+    pub actor_username: String,
+    pub action: String,
+    pub target: String,
+    pub detail: String,
+    pub ip_address: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -198,8 +228,21 @@ pub trait MetadataRepository: Send + Sync {
     // Sessions
     async fn create_session(&self, session: &Session) -> AppResult<()>;
     async fn get_session(&self, id: &str) -> AppResult<Option<Session>>;
+    async fn touch_session(&self, id: &str, last_seen_at: &str) -> AppResult<()>;
+    async fn list_active_sessions(&self, now_iso: &str) -> AppResult<Vec<SessionWithUser>>;
     async fn delete_session(&self, id: &str) -> AppResult<()>;
+    async fn delete_user_sessions(&self, user_id: &str) -> AppResult<u64>;
     async fn delete_expired_sessions(&self, now_iso: &str) -> AppResult<u64>;
+
+    // Audit logs
+    async fn insert_audit_log(&self, entry: &AuditLogEntry) -> AppResult<()>;
+    async fn list_audit_logs(
+        &self,
+        limit: usize,
+        action_filter: Option<&str>,
+        query: Option<&str>,
+    ) -> AppResult<Vec<AuditLogEntry>>;
+    async fn prune_old_audit_logs(&self, cutoff_iso: &str) -> AppResult<u64>;
 
     // OIDC states
     async fn create_oidc_state(&self, oidc_state: &OidcState) -> AppResult<()>;

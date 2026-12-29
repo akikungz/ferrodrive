@@ -251,6 +251,31 @@ export interface AdminUserDto {
   createdAt: string;
 }
 
+export interface ActiveSessionDto {
+  id: string;
+  userId: string;
+  username: string;
+  displayName: string;
+  role: string;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
+export interface AuditLogEntryDto {
+  id: string;
+  actorUserId: string | null;
+  actorUsername: string;
+  action: string;
+  target: string;
+  detail: string;
+  ipAddress: string;
+  createdAt: string;
+}
+
 export interface PublicShareResponse {
   token: string;
   name: string;

@@ -2023,3 +2023,104 @@ async fn test_image_thumbnail_webp_cache_and_etag() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn test_admin_audit_logs_and_session_revocation() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create bob and sign bob in
+    let bob_pw = random_test_secret();
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/admin/users"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "username": "bob", "password": &bob_pw, "role": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+
+    // Non-admin cannot access sessions or audit logs
+    assert_eq!(
+        bob.get(format!("{base}/api/admin/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bob.get(format!("{base}/api/admin/audit-logs"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin sees both active sessions
+    let sess_res: Value = admin
+        .get(format!("{base}/api/admin/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sess_res["sessions"].as_array().unwrap();
+    assert!(sessions.len() >= 2);
+    assert!(sessions.iter().any(|s| s["isCurrent"] == true));
+    let bob_entry_id = sessions
+        .iter()
+        .find(|s| s["username"] == "bob")
+        .expect("bob session missing")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Admin revokes bob's session -> bob's /api/auth/me becomes 401
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/admin/sessions/{bob_entry_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.get(format!("{base}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Audit log contains auth.login, admin.user_create, and admin.session_revoke
+    let log_res: Value = admin
+        .get(format!("{base}/api/admin/audit-logs?limit=50"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actions: Vec<&str> = log_res["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"auth.login"));
+    assert!(actions.contains(&"admin.user_create"));
+    assert!(actions.contains(&"admin.session_revoke"));
+}

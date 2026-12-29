@@ -208,6 +208,8 @@ async fn main() {
                     let _ = cleanup_db.delete_trash_item(&item.id, &item.user_id).await;
                 }
             }
+            let audit_cutoff = (Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+            let _ = cleanup_db.prune_old_audit_logs(&audit_cutoff).await;
             routes::thumbnails::cleanup_stale_thumbnails(&cleanup_config.temp_dir, 30 * 24 * 3600)
                 .await;
             rate_limiter.cleanup();

@@ -7,8 +7,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Row, SqlitePool};
 
 use super::{
-    FileGrant, FileGrantWithUsers, IdentityProviderRecord, MetadataRepository, OidcState, Session,
-    Share, TrashItem, UploadSession, User,
+    AuditLogEntry, FileGrant, FileGrantWithUsers, IdentityProviderRecord, MetadataRepository,
+    OidcState, Session, SessionWithUser, Share, TrashItem, UploadSession, User,
 };
 use crate::error::AppResult;
 
@@ -75,9 +75,25 @@ impl SqliteRepository {
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 expires_at TEXT NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT '',
+                ip_address TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                last_seen_at TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );",
             "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);",
+            "CREATE TABLE IF NOT EXISTS audit_logs (
+                id TEXT PRIMARY KEY,
+                actor_user_id TEXT,
+                actor_username TEXT NOT NULL,
+                action TEXT NOT NULL,
+                target TEXT NOT NULL DEFAULT '',
+                detail TEXT NOT NULL DEFAULT '',
+                ip_address TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);",
             "CREATE TABLE IF NOT EXISTS oidc_states (
                 state TEXT PRIMARY KEY,
                 provider_id TEXT NOT NULL DEFAULT 'default',
@@ -223,6 +239,30 @@ impl SqliteRepository {
             )
             .execute(&self.pool)
             .await?;
+        }
+
+        let session_cols = self.table_columns("sessions").await?;
+        for (col, ddl) in [
+            (
+                "user_agent",
+                "ALTER TABLE sessions ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "ip_address",
+                "ALTER TABLE sessions ADD COLUMN ip_address TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "created_at",
+                "ALTER TABLE sessions ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",
+            ),
+            (
+                "last_seen_at",
+                "ALTER TABLE sessions ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            if !session_cols.contains(col) {
+                sqlx::query(ddl).execute(&self.pool).await?;
+            }
         }
 
         Ok(())
@@ -546,25 +586,76 @@ impl MetadataRepository for SqliteRepository {
     }
 
     async fn create_session(&self, session: &Session) -> AppResult<()> {
-        sqlx::query("INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)")
-            .bind(&session.id)
-            .bind(&session.user_id)
-            .bind(&session.expires_at)
+        sqlx::query(
+            "INSERT INTO sessions (id, user_id, expires_at, user_agent, ip_address, created_at, last_seen_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&session.id)
+        .bind(&session.user_id)
+        .bind(&session.expires_at)
+        .bind(&session.user_agent)
+        .bind(&session.ip_address)
+        .bind(&session.created_at)
+        .bind(&session.last_seen_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get_session(&self, id: &str) -> AppResult<Option<Session>> {
+        let row = sqlx::query(
+            "SELECT id, user_id, expires_at, user_agent, ip_address, created_at, last_seen_at FROM sessions WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| Session {
+            id: r.get("id"),
+            user_id: r.get("user_id"),
+            expires_at: r.get("expires_at"),
+            user_agent: r.get("user_agent"),
+            ip_address: r.get("ip_address"),
+            created_at: r.get("created_at"),
+            last_seen_at: r.get("last_seen_at"),
+        }))
+    }
+
+    async fn touch_session(&self, id: &str, last_seen_at: &str) -> AppResult<()> {
+        sqlx::query("UPDATE sessions SET last_seen_at = ? WHERE id = ?")
+            .bind(last_seen_at)
+            .bind(id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    async fn get_session(&self, id: &str) -> AppResult<Option<Session>> {
-        let row = sqlx::query("SELECT id, user_id, expires_at FROM sessions WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row.map(|r| Session {
-            id: r.get("id"),
-            user_id: r.get("user_id"),
-            expires_at: r.get("expires_at"),
-        }))
+    async fn list_active_sessions(&self, now_iso: &str) -> AppResult<Vec<SessionWithUser>> {
+        let rows = sqlx::query(
+            "SELECT s.id, s.user_id, u.username, u.display_name, u.role,
+                    s.ip_address, s.user_agent, s.created_at, s.last_seen_at, s.expires_at
+             FROM sessions s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.expires_at > ?
+             ORDER BY COALESCE(NULLIF(s.last_seen_at, ''), s.expires_at) DESC",
+        )
+        .bind(now_iso)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SessionWithUser {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                username: r.get("username"),
+                display_name: r.get("display_name"),
+                role: r.get("role"),
+                ip_address: r.get("ip_address"),
+                user_agent: r.get("user_agent"),
+                created_at: r.get("created_at"),
+                last_seen_at: r.get("last_seen_at"),
+                expires_at: r.get("expires_at"),
+            })
+            .collect())
     }
 
     async fn delete_session(&self, id: &str) -> AppResult<()> {
@@ -575,9 +666,93 @@ impl MetadataRepository for SqliteRepository {
         Ok(())
     }
 
+    async fn delete_user_sessions(&self, user_id: &str) -> AppResult<u64> {
+        let res = sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     async fn delete_expired_sessions(&self, now_iso: &str) -> AppResult<u64> {
         let res = sqlx::query("DELETE FROM sessions WHERE expires_at <= ?")
             .bind(now_iso)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    async fn insert_audit_log(&self, entry: &AuditLogEntry) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO audit_logs (id, actor_user_id, actor_username, action, target, detail, ip_address, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&entry.id)
+        .bind(&entry.actor_user_id)
+        .bind(&entry.actor_username)
+        .bind(&entry.action)
+        .bind(&entry.target)
+        .bind(&entry.detail)
+        .bind(&entry.ip_address)
+        .bind(&entry.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_audit_logs(
+        &self,
+        limit: usize,
+        action_filter: Option<&str>,
+        query: Option<&str>,
+    ) -> AppResult<Vec<AuditLogEntry>> {
+        let safe_limit = limit.clamp(1, 500) as i64;
+        let action_pat = action_filter
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty() && s != "all")
+            .map(|s| format!("{s}%"));
+        let q_pat = query
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+
+        let rows = sqlx::query(
+            "SELECT id, actor_user_id, actor_username, action, target, detail, ip_address, created_at
+             FROM audit_logs
+             WHERE (? IS NULL OR lower(action) LIKE ?)
+               AND (? IS NULL OR lower(actor_username) LIKE ? OR lower(action) LIKE ? OR lower(target) LIKE ? OR lower(detail) LIKE ?)
+             ORDER BY created_at DESC
+             LIMIT ?",
+        )
+        .bind(&action_pat)
+        .bind(&action_pat)
+        .bind(&q_pat)
+        .bind(&q_pat)
+        .bind(&q_pat)
+        .bind(&q_pat)
+        .bind(&q_pat)
+        .bind(safe_limit)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| AuditLogEntry {
+                id: r.get("id"),
+                actor_user_id: r.get("actor_user_id"),
+                actor_username: r.get("actor_username"),
+                action: r.get("action"),
+                target: r.get("target"),
+                detail: r.get("detail"),
+                ip_address: r.get("ip_address"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn prune_old_audit_logs(&self, cutoff_iso: &str) -> AppResult<u64> {
+        let res = sqlx::query("DELETE FROM audit_logs WHERE created_at < ?")
+            .bind(cutoff_iso)
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
