@@ -159,6 +159,111 @@ pub async fn list_idps(
     Ok(Json(json!({ "providers": providers })))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawIdpConfigFields {
+    // OIDC fields
+    #[serde(default)]
+    pub issuer_url: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: String,
+    #[serde(default)]
+    pub redirect_url: Option<String>,
+    #[serde(default = "default_username_claim")]
+    pub username_claim: String,
+    #[serde(default = "default_groups_claim")]
+    pub groups_claim: String,
+    // LDAP fields
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub start_tls: bool,
+    #[serde(default)]
+    pub skip_tls_verify: bool,
+    #[serde(default)]
+    pub bind_dn: String,
+    #[serde(default)]
+    pub direct_bind_template: String,
+    #[serde(default)]
+    pub user_base_dn: String,
+    #[serde(default = "default_ldap_user_filter")]
+    pub user_filter: String,
+    #[serde(default = "default_ldap_attr_username")]
+    pub attr_username: String,
+    #[serde(default = "default_ldap_attr_display_name")]
+    pub attr_display_name: String,
+    #[serde(default = "default_ldap_attr_email")]
+    pub attr_email: String,
+    #[serde(default = "default_ldap_attr_groups")]
+    pub attr_groups: String,
+    // Shared group mapping fields
+    #[serde(default)]
+    pub allowed_group: Option<String>,
+    #[serde(default)]
+    pub admin_group: Option<String>,
+}
+
+fn default_oidc_scopes() -> String {
+    "openid profile email".to_string()
+}
+fn default_username_claim() -> String {
+    "preferred_username".to_string()
+}
+fn default_groups_claim() -> String {
+    "groups".to_string()
+}
+fn default_ldap_user_filter() -> String {
+    "(&(objectClass=person)(|(uid={username})(mail={username})(sAMAccountName={username})))"
+        .to_string()
+}
+fn default_ldap_attr_username() -> String {
+    "uid".to_string()
+}
+fn default_ldap_attr_display_name() -> String {
+    "cn".to_string()
+}
+fn default_ldap_attr_email() -> String {
+    "mail".to_string()
+}
+fn default_ldap_attr_groups() -> String {
+    "memberOf".to_string()
+}
+
+impl RawIdpConfigFields {
+    fn to_oidc(&self) -> OidcProviderConfig {
+        OidcProviderConfig {
+            issuer_url: self.issuer_url.trim().trim_end_matches('/').to_string(),
+            client_id: self.client_id.trim().to_string(),
+            scopes: self.scopes.clone(),
+            redirect_url: self.redirect_url.clone(),
+            username_claim: self.username_claim.clone(),
+            groups_claim: self.groups_claim.clone(),
+            allowed_group: self.allowed_group.clone(),
+            admin_group: self.admin_group.clone(),
+        }
+    }
+
+    fn to_ldap(&self) -> LdapProviderConfig {
+        LdapProviderConfig {
+            url: self.url.trim().to_string(),
+            start_tls: self.start_tls,
+            skip_tls_verify: self.skip_tls_verify,
+            bind_dn: self.bind_dn.clone(),
+            direct_bind_template: self.direct_bind_template.clone(),
+            user_base_dn: self.user_base_dn.clone(),
+            user_filter: self.user_filter.clone(),
+            attr_username: self.attr_username.clone(),
+            attr_display_name: self.attr_display_name.clone(),
+            attr_email: self.attr_email.clone(),
+            attr_groups: self.attr_groups.clone(),
+            allowed_group: self.allowed_group.clone(),
+            admin_group: self.admin_group.clone(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveIdpPayload {
@@ -169,7 +274,7 @@ pub struct SaveIdpPayload {
     pub enabled: bool,
     #[serde(default)]
     pub priority: i64,
-    pub config: serde_json::Value,
+    pub config: RawIdpConfigFields,
     #[serde(default)]
     pub secret: Option<String>,
     #[serde(default)]
@@ -180,13 +285,10 @@ fn default_true() -> bool {
     true
 }
 
-fn validate_idp_config(kind: &str, config: &serde_json::Value) -> AppResult<String> {
+fn validate_idp_config(kind: &str, config: &RawIdpConfigFields) -> AppResult<String> {
     match kind {
         "oidc" => {
-            let mut parsed: OidcProviderConfig = serde_json::from_value(config.clone())
-                .map_err(|e| AppError::bad_request(format!("Invalid OIDC configuration: {e}")))?;
-            parsed.issuer_url = parsed.issuer_url.trim().trim_end_matches('/').to_string();
-            parsed.client_id = parsed.client_id.trim().to_string();
+            let parsed = config.to_oidc();
             if parsed.issuer_url.is_empty() || parsed.client_id.is_empty() {
                 return Err(AppError::bad_request(
                     "OIDC requires issuerUrl and clientId",
@@ -196,9 +298,7 @@ fn validate_idp_config(kind: &str, config: &serde_json::Value) -> AppResult<Stri
                 .map_err(|e| AppError::internal(format!("Serialize error: {e}")))
         }
         "ldap" => {
-            let mut parsed: LdapProviderConfig = serde_json::from_value(config.clone())
-                .map_err(|e| AppError::bad_request(format!("Invalid LDAP configuration: {e}")))?;
-            parsed.url = parsed.url.trim().to_string();
+            let parsed = config.to_ldap();
             if parsed.url.is_empty() {
                 return Err(AppError::bad_request(
                     "LDAP requires server URL (ldap:// or ldaps://)",
@@ -361,7 +461,7 @@ pub async fn delete_idp(
 pub struct TestIdpPayload {
     pub id: Option<String>,
     pub kind: String,
-    pub config: serde_json::Value,
+    pub config: RawIdpConfigFields,
     pub secret: Option<String>,
 }
 
@@ -387,14 +487,22 @@ pub async fn test_idp(
 
     match payload.kind.trim().to_lowercase().as_str() {
         "oidc" => {
-            let cfg: OidcProviderConfig = serde_json::from_value(payload.config)
-                .map_err(|e| AppError::bad_request(format!("Invalid OIDC config: {e}")))?;
+            let cfg = payload.config.to_oidc();
+            if cfg.issuer_url.is_empty() || cfg.client_id.is_empty() {
+                return Err(AppError::bad_request(
+                    "OIDC requires issuerUrl and clientId",
+                ));
+            }
             let res = test_oidc_connection(&state.http_client, &cfg).await?;
             Ok(Json(res))
         }
         "ldap" => {
-            let cfg: LdapProviderConfig = serde_json::from_value(payload.config)
-                .map_err(|e| AppError::bad_request(format!("Invalid LDAP config: {e}")))?;
+            let cfg = payload.config.to_ldap();
+            if cfg.url.is_empty() {
+                return Err(AppError::bad_request(
+                    "LDAP requires server URL (ldap:// or ldaps://)",
+                ));
+            }
             let res = test_ldap_connection(&cfg, effective_secret.as_deref()).await?;
             Ok(Json(res))
         }

@@ -265,26 +265,45 @@ pub fn verify_share_access(secret: &[u8], share_token: &str, candidate: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::distributions::Alphanumeric;
+    use rand::Rng;
+
+    fn random_secret() -> String {
+        rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(24)
+            .map(char::from)
+            .collect()
+    }
 
     #[test]
     fn test_argon2_and_bcrypt_verification() {
-        let argon_hash = hash_password("StrongPass123!").unwrap();
+        let pw1 = random_secret();
+        let wrong1 = random_secret();
+        let argon_hash = hash_password(&pw1).unwrap();
         assert!(argon_hash.starts_with("$argon2"));
-        assert!(verify_password("StrongPass123!", &argon_hash));
-        assert!(!verify_password("WrongPass", &argon_hash));
+        assert!(verify_password(&pw1, &argon_hash));
+        assert!(!verify_password(&wrong1, &argon_hash));
 
-        let bcrypt_hash = bcrypt::hash("LegacyPass456", 4).unwrap();
-        assert!(verify_password("LegacyPass456", &bcrypt_hash));
-        assert!(!verify_password("Nope", &bcrypt_hash));
+        let pw2 = random_secret();
+        let wrong2 = random_secret();
+        let bcrypt_hash = bcrypt::hash(&pw2, 4).unwrap();
+        assert!(verify_password(&pw2, &bcrypt_hash));
+        assert!(!verify_password(&wrong2, &bcrypt_hash));
     }
 
     #[test]
     fn test_share_hmac_cookie() {
-        let secret = b"super-secret-session-key-123456";
-        let sig = sign_share_access(secret, "tok_abc");
-        assert!(verify_share_access(secret, "tok_abc", &sig));
-        assert!(!verify_share_access(secret, "tok_other", &sig));
-        assert!(!verify_share_access(b"wrong-key", "tok_abc", &sig));
+        let secret = random_secret();
+        let wrong_secret = random_secret();
+        let sig = sign_share_access(secret.as_bytes(), "tok_abc");
+        assert!(verify_share_access(secret.as_bytes(), "tok_abc", &sig));
+        assert!(!verify_share_access(secret.as_bytes(), "tok_other", &sig));
+        assert!(!verify_share_access(
+            wrong_secret.as_bytes(),
+            "tok_abc",
+            &sig
+        ));
     }
 
     #[test]
