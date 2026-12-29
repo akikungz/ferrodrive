@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -20,13 +20,25 @@ interface UploadTrayProps {
 export function UploadTray({ tasks, onCancel, onDismiss }: UploadTrayProps) {
   const [collapsed, setCollapsed] = useState(false);
 
-  if (tasks.length === 0) return null;
-
   const activeCount = tasks.filter(
     (t) => t.status === 'queued' || t.status === 'uploading' || t.status === 'assembling'
   ).length;
   const doneCount = tasks.filter((t) => t.status === 'done').length;
   const errorCount = tasks.filter((t) => t.status === 'error').length;
+
+  useEffect(() => {
+    if (tasks.length === 0) return;
+    if (activeCount > 0) {
+      setCollapsed(false);
+      return;
+    }
+    if (errorCount === 0 && doneCount > 0) {
+      const timer = window.setTimeout(() => setCollapsed(true), 4000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [tasks.length, activeCount, errorCount, doneCount]);
+
+  if (tasks.length === 0) return null;
 
   const headerText =
     activeCount > 0

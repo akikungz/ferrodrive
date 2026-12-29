@@ -69,7 +69,7 @@ export function FileListView({
   };
 
   return (
-    <div className="w-full overflow-x-auto">
+    <div className="w-full overflow-x-auto pb-20">
       <table className="w-full border-collapse text-sm">
         <thead>
           <tr className="border-b border-zinc-200 dark:border-zinc-800 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 select-none">

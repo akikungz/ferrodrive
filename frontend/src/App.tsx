@@ -694,6 +694,7 @@ function DriveApp() {
 
       <TopBar
         appName={appName}
+        scope={scope}
         user={user}
         canWrite={canWrite}
         search={search}
@@ -734,32 +735,34 @@ function DriveApp() {
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
-          <BreadcrumbBar
-            scope={scope}
-            permission={permission}
-            breadcrumbs={breadcrumbs}
-            onNavigate={navigate}
-            onRefresh={() => loadFiles(currentPath)}
-            loading={loadingFiles}
-            itemCount={scope === 'trash' ? trashItems.length : items.length}
-            selectedCount={scope === 'trash' || scope === 'storage' ? 0 : selectedItems.length}
-            onClearSelection={() => setSelectedPaths(new Set())}
-            onDownloadSelected={() => handleDownloadPaths(selectedItems)}
-            onShareSelected={() => {
-              if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
-            }}
-            onMoveSelected={() =>
-              setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
-            }
-            onCopySelected={() =>
-              setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
-            }
-            onRenameSelected={() => {
-              if (selectedItems[0]) setRenameTarget(selectedItems[0]);
-            }}
-            onDeleteSelected={() => setDeleteTargets(selectedItems)}
-            onDropMove={scope === 'home' ? handleDropMove : undefined}
-          />
+          {scope !== 'storage' && (
+            <BreadcrumbBar
+              scope={scope}
+              permission={permission}
+              breadcrumbs={breadcrumbs}
+              onNavigate={navigate}
+              onRefresh={() => loadFiles(currentPath)}
+              loading={loadingFiles}
+              itemCount={scope === 'trash' ? trashItems.length : items.length}
+              selectedCount={scope === 'trash' ? 0 : selectedItems.length}
+              onClearSelection={() => setSelectedPaths(new Set())}
+              onDownloadSelected={() => handleDownloadPaths(selectedItems)}
+              onShareSelected={() => {
+                if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
+              }}
+              onMoveSelected={() =>
+                setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
+              }
+              onCopySelected={() =>
+                setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
+              }
+              onRenameSelected={() => {
+                if (selectedItems[0]) setRenameTarget(selectedItems[0]);
+              }}
+              onDeleteSelected={() => setDeleteTargets(selectedItems)}
+              onDropMove={scope === 'home' ? handleDropMove : undefined}
+            />
+          )}
 
           <main
             className="flex-1 flex flex-col min-h-0"
@@ -849,32 +852,9 @@ function DriveApp() {
                     : scope === 'recent'
                     ? 'Files you upload or modify will appear here.'
                     : canWrite
-                    ? 'Drag and drop files here, or click Upload to add files to this directory.'
+                    ? 'Drag and drop files or folders here, or use Upload / New in the toolbar above.'
                     : 'This shared folder has no items.'}
                 </p>
-                {!search && canWrite && (
-                  <div className="mt-5 flex items-center gap-2">
-                    <button
-                      onClick={() => fileInputRef.current?.click()}
-                      className="h-9 px-4 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium flex items-center gap-1.5"
-                    >
-                      <Upload className="w-4 h-4" />
-                      Upload files
-                    </button>
-                    <button
-                      onClick={() => setShowNewFile(true)}
-                      className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
-                    >
-                      New File
-                    </button>
-                    <button
-                      onClick={() => setShowNewFolder(true)}
-                      className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
-                    >
-                      New Folder
-                    </button>
-                  </div>
-                )}
               </div>
             ) : viewMode === 'list' ? (
               <FileListView

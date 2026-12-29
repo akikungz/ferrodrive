@@ -118,7 +118,7 @@ export function ContextMenu({
               className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
             >
               <Link2 className="w-4 h-4 text-zinc-500" />
-              <span>Share link</span>
+              <span>Share</span>
             </button>
           )}
           {selectedCount <= 1 && onToggleStar && menu.item.starred !== undefined && (

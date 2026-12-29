@@ -18,10 +18,11 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { ThemeMode, UserProfile, ViewMode } from '../types';
+import type { FileScope, ThemeMode, UserProfile, ViewMode } from '../types';
 
 interface TopBarProps {
   appName: string;
+  scope: FileScope;
   user: UserProfile;
   canWrite: boolean;
   search: string;
@@ -46,6 +47,7 @@ interface TopBarProps {
 
 export function TopBar({
   appName,
+  scope,
   user,
   canWrite,
   search,
@@ -99,6 +101,10 @@ export function TopBar({
       ? 'LDAP'
       : 'Local';
 
+  const showSearch = scope !== 'storage';
+  const showRecursiveToggle = scope === 'home' || scope === 'search';
+  const showViewToggle = scope !== 'storage' && scope !== 'trash';
+
   return (
     <header className="sticky top-0 z-30 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md">
       <div className="h-full px-3 sm:px-5 flex items-center gap-2 sm:gap-4">
@@ -127,45 +133,53 @@ export function TopBar({
 
         {/* Center Search */}
         <div className="flex-1 max-w-xl mx-auto min-w-0">
-          <div className="relative">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              value={search}
-              onChange={(e) => onSearchChange(e.target.value)}
-              placeholder={
-                recursiveSearch ? 'Search all subfolders (Ctrl+K)...' : 'Filter current folder...'
-              }
-              className="w-full h-9 pl-9 pr-20 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus:border-blue-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none transition-colors placeholder:text-zinc-400 dark:placeholder:text-zinc-500"
-            />
-            <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
-              {search && (
-                <button
-                  onClick={() => onSearchChange('')}
-                  className="p-0.5 rounded text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
-                  aria-label="Clear search"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={onToggleRecursiveSearch}
-                title="Search all subfolders (Ctrl+K)"
-                aria-label="Toggle recursive search"
-                aria-pressed={recursiveSearch}
-                className={`h-6 px-1.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors ${
-                  recursiveSearch
-                    ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
-                    : 'text-zinc-500 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80'
-                }`}
-              >
-                <FolderSearch className="w-3 h-3" />
-                <span>All</span>
-              </button>
+          {showSearch && (
+            <div className="relative">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={search}
+                onChange={(e) => onSearchChange(e.target.value)}
+                placeholder={
+                  recursiveSearch && showRecursiveToggle
+                    ? 'Search all subfolders (Ctrl+K)...'
+                    : 'Filter current folder...'
+                }
+                className={`w-full h-9 pl-9 ${
+                  showRecursiveToggle ? 'pr-20' : 'pr-9'
+                } text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus:border-blue-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none transition-colors placeholder:text-zinc-400 dark:placeholder:text-zinc-500`}
+              />
+              <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                {search && (
+                  <button
+                    onClick={() => onSearchChange('')}
+                    className="p-0.5 rounded text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                    aria-label="Clear search"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                {showRecursiveToggle && (
+                  <button
+                    type="button"
+                    onClick={onToggleRecursiveSearch}
+                    title="Search all subfolders (Ctrl+K)"
+                    aria-label="Toggle recursive search"
+                    aria-pressed={recursiveSearch}
+                    className={`h-6 px-1.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                      recursiveSearch
+                        ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                        : 'text-zinc-500 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80'
+                    }`}
+                  >
+                    <FolderSearch className="w-3 h-3" />
+                    <span>All</span>
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* Right Actions */}
@@ -178,6 +192,7 @@ export function TopBar({
                   onClick={onUploadFiles}
                   className="h-9 px-2.5 sm:px-3.5 flex items-center gap-1.5 text-sm font-medium"
                   title="Upload files"
+                  aria-label="Upload"
                 >
                   <Upload className="w-4 h-4" />
                   <span className="hidden sm:inline">Upload</span>
@@ -243,6 +258,7 @@ export function TopBar({
               onClick={onNewFolder}
               className="h-9 px-2.5 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium flex items-center gap-1.5 transition-colors"
               title="New folder"
+              aria-label="New Folder"
             >
               <FolderPlus className="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
               <span className="hidden md:inline">New Folder</span>
@@ -250,32 +266,34 @@ export function TopBar({
           )}
 
           {/* View Toggle */}
-          <div className="hidden sm:flex items-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 p-0.5">
-            <button
-              onClick={() => onViewModeChange('list')}
-              className={`p-1.5 rounded-md transition-colors ${
-                viewMode === 'list'
-                  ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                  : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-              }`}
-              title="List view"
-              aria-label="List view"
-            >
-              <List className="w-4 h-4" />
-            </button>
-            <button
-              onClick={() => onViewModeChange('grid')}
-              className={`p-1.5 rounded-md transition-colors ${
-                viewMode === 'grid'
-                  ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
-                  : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-              }`}
-              title="Grid view"
-              aria-label="Grid view"
-            >
-              <LayoutGrid className="w-4 h-4" />
-            </button>
-          </div>
+          {showViewToggle && (
+            <div className="hidden sm:flex items-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 p-0.5">
+              <button
+                onClick={() => onViewModeChange('list')}
+                className={`p-1.5 rounded-md transition-colors ${
+                  viewMode === 'list'
+                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                }`}
+                title="List view"
+                aria-label="List view"
+              >
+                <List className="w-4 h-4" />
+              </button>
+              <button
+                onClick={() => onViewModeChange('grid')}
+                className={`p-1.5 rounded-md transition-colors ${
+                  viewMode === 'grid'
+                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs'
+                    : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                }`}
+                title="Grid view"
+                aria-label="Grid view"
+              >
+                <LayoutGrid className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           {/* User Avatar Menu */}
           <div className="relative" ref={userMenuRef}>
@@ -307,31 +325,33 @@ export function TopBar({
                 </div>
 
                 {/* Mobile View Toggle */}
-                <div className="sm:hidden px-3.5 py-2 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between">
-                  <span className="text-xs text-zinc-500 dark:text-zinc-400">Layout</span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => onViewModeChange('list')}
-                      className={`p-1.5 rounded ${
-                        viewMode === 'list'
-                          ? 'bg-zinc-200 dark:bg-zinc-700 text-zinc-900 dark:text-white'
-                          : 'text-zinc-500'
-                      }`}
-                    >
-                      <List className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      onClick={() => onViewModeChange('grid')}
-                      className={`p-1.5 rounded ${
-                        viewMode === 'grid'
-                          ? 'bg-zinc-200 dark:bg-zinc-700 text-zinc-900 dark:text-white'
-                          : 'text-zinc-500'
-                      }`}
-                    >
-                      <LayoutGrid className="w-3.5 h-3.5" />
-                    </button>
+                {showViewToggle && (
+                  <div className="sm:hidden px-3.5 py-2 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between">
+                    <span className="text-xs text-zinc-500 dark:text-zinc-400">Layout</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => onViewModeChange('list')}
+                        className={`p-1.5 rounded ${
+                          viewMode === 'list'
+                            ? 'bg-zinc-200 dark:bg-zinc-700 text-zinc-900 dark:text-white'
+                            : 'text-zinc-500'
+                        }`}
+                      >
+                        <List className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => onViewModeChange('grid')}
+                        className={`p-1.5 rounded ${
+                          viewMode === 'grid'
+                            ? 'bg-zinc-200 dark:bg-zinc-700 text-zinc-900 dark:text-white'
+                            : 'text-zinc-500'
+                        }`}
+                      >
+                        <LayoutGrid className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {user.role === 'admin' && (
                   <button
@@ -342,7 +362,7 @@ export function TopBar({
                     className="w-full px-3.5 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                   >
                     <Settings className="w-4 h-4 text-blue-500" />
-                    Admin Settings (IdP / Users)
+                    Admin Settings
                   </button>
                 )}
 
