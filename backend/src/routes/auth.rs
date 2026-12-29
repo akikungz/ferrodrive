@@ -567,7 +567,14 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
         if let Ok(Some(sess)) = state.db.get_session(&session_id).await {
             if let Ok(Some(u)) = state.db.find_user_by_id(&sess.user_id).await {
                 state
-                    .record_audit(Some(&u), &u.username, "auth.logout", "", "Signed out", &headers)
+                    .record_audit(
+                        Some(&u),
+                        &u.username,
+                        "auth.logout",
+                        "",
+                        "Signed out",
+                        &headers,
+                    )
                     .await;
             }
         }

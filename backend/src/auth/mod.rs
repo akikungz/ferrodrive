@@ -237,7 +237,11 @@ pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> Ap
         true
     } else {
         DateTime::parse_from_rfc3339(&session.last_seen_at)
-            .map(|dt| now.signed_duration_since(dt.with_timezone(&Utc)).num_seconds() >= 60)
+            .map(|dt| {
+                now.signed_duration_since(dt.with_timezone(&Utc))
+                    .num_seconds()
+                    >= 60
+            })
             .unwrap_or(true)
     };
     if should_touch {

@@ -1954,14 +1954,19 @@ async fn test_image_thumbnail_webp_cache_and_etag() {
     }
     let mut png_bytes = Vec::new();
     image::DynamicImage::ImageRgb8(img)
-        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
         .unwrap();
     let photo_path = tmp.path().join("data/users/admin/photo.png");
     std::fs::write(&photo_path, &png_bytes).unwrap();
 
     // First request generates WebP thumbnail & caches it
     let resp1 = client
-        .get(format!("{base}/api/files/thumbnail?path=/photo.png&size=200"))
+        .get(format!(
+            "{base}/api/files/thumbnail?path=/photo.png&size=200"
+        ))
         .send()
         .await
         .unwrap();
@@ -1989,7 +1994,9 @@ async fn test_image_thumbnail_webp_cache_and_etag() {
 
     // Second request with If-None-Match returns 304 Not Modified
     let resp2 = client
-        .get(format!("{base}/api/files/thumbnail?path=/photo.png&size=200"))
+        .get(format!(
+            "{base}/api/files/thumbnail?path=/photo.png&size=200"
+        ))
         .header(header::IF_NONE_MATCH, &etag)
         .send()
         .await
