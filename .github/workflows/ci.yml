@@ -33,16 +33,22 @@ permissions:
   contents: read
 
 jobs:
-  lint:
-    name: Lint (ESLint + tsc + rustfmt + clippy)
+  frontend-lts:
+    name: Frontend LTS Matrix (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Currently supported Node.js LTS releases:
+        # 22 (Maintenance LTS, EOL Apr 2027), 24 (LTS, EOL Apr 2028), 26 (Active LTS, EOL Apr 2029)
+        node: ['22', '24', '26']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -54,9 +60,30 @@ jobs:
         working-directory: frontend
         run: npm run lint
 
-      - name: Build frontend assets (required for RustEmbed)
+      - name: Run frontend unit tests
+        working-directory: frontend
+        run: npm test
+
+      - name: Build frontend assets
         working-directory: frontend
         run: npm run build
+
+  lint:
+    name: Lint (Rust rustfmt + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install & build frontend assets (required for RustEmbed)
+        working-directory: frontend
+        run: npm ci && npm run build
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -77,29 +104,21 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
   test:
-    name: Test (Vitest + Rust API + Playwright E2E)
+    name: Test (Rust API + Playwright E2E)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install frontend dependencies
+      - name: Install & build frontend assets (required for RustEmbed)
         working-directory: frontend
-        run: npm ci
-
-      - name: Run frontend unit tests
-        working-directory: frontend
-        run: npm test
-
-      - name: Build frontend assets (required for RustEmbed)
-        working-directory: frontend
-        run: npm run build
+        run: npm ci && npm run build
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -127,16 +146,15 @@ jobs:
 
       - name: Upload Playwright report on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: frontend/playwright-report
           retention-days: 7
 
   build:
-    name: Build & Publish (Release Binary + GHCR Docker Image)
-    runs-on: ubuntu-latest
-    needs: [lint, test]
+    name: Build & Smoke Test (${{ matrix.arch }})
+    needs: [frontend-lts, lint, test]
     permissions:
       contents: write
       packages: write
@@ -151,13 +169,30 @@ jobs:
         startsWith(github.ref, 'refs/heads/release/') ||
         startsWith(github.ref, 'refs/tags/v')
       ))
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+            release_arch: linux-x86_64
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+            release_arch: linux-arm64
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Set lowercase image name
+        shell: bash
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Setup Node.js 24 LTS
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
@@ -172,91 +207,83 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend -> target
+          shared-key: release-${{ matrix.arch }}
 
-      - name: Build release binary
+      - name: Build native release binary
         working-directory: backend
         run: cargo build --release --locked
 
-      - name: Package release archive & checksums
+      - name: Package release archive & checksum
         id: pkg
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_ARCH: ${{ matrix.release_arch }}
         run: |
           mkdir -p dist-release/ferrodrive
           cp backend/target/release/ferrodrive dist-release/ferrodrive/
           cp LICENSE README.md .env.example dist-release/ferrodrive/
-          TAG="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            TAG="${{ github.event.release.tag_name }}"
+          TAG="${REF_NAME}"
+          if [ "${EVENT_NAME}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
+            TAG="${RELEASE_TAG}"
           fi
           SAFE_TAG="${TAG//\//-}"
-          ARCHIVE="ferrodrive-${SAFE_TAG}-linux-x86_64.tar.gz"
+          ARCHIVE="ferrodrive-${SAFE_TAG}-${RELEASE_ARCH}.tar.gz"
+          CHECKSUM="SHA256SUMS-${RELEASE_ARCH}.txt"
           tar -czf "dist-release/${ARCHIVE}" -C dist-release ferrodrive
-          (cd dist-release && sha256sum "${ARCHIVE}" > SHA256SUMS.txt)
+          (cd dist-release && sha256sum "${ARCHIVE}" > "${CHECKSUM}")
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "archive=dist-release/${ARCHIVE}" >> "$GITHUB_OUTPUT"
-          echo "checksums=dist-release/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+          echo "checksum=dist-release/${CHECKSUM}" >> "$GITHUB_OUTPUT"
 
       - name: Upload release binary artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ferrodrive-linux-x86_64
+          name: ferrodrive-${{ matrix.release_arch }}
           path: |
             ${{ steps.pkg.outputs.archive }}
-            ${{ steps.pkg.outputs.checksums }}
+            ${{ steps.pkg.outputs.checksum }}
           retention-days: 14
 
-      - name: Attach assets to GitHub Release
+      - name: Attach binary archive to GitHub Release
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          ARCHIVE: ${{ steps.pkg.outputs.archive }}
         run: |
-          TAG="${{ steps.pkg.outputs.tag }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             PRERELEASE_FLAG=""
             if [[ "$TAG" == *-* ]] && gh api "repos/${GITHUB_REPOSITORY}/releases/latest" >/dev/null 2>&1; then
               PRERELEASE_FLAG="--prerelease"
             fi
-            gh release create "$TAG" $PRERELEASE_FLAG --generate-notes --title "Ferrodrive $TAG"
+            gh release create "$TAG" $PRERELEASE_FLAG --generate-notes --title "Ferrodrive $TAG" || true
           fi
-          gh release upload "$TAG" "${{ steps.pkg.outputs.archive }}" "${{ steps.pkg.outputs.checksums }}" --clobber
-
-      - name: Set up QEMU (multi-arch emulation)
-        uses: docker/setup-qemu-action@v3
+          gh release upload "$TAG" "$ARCHIVE" --clobber
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata (tags & labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ inputs.extra_tag || 'noop' }},enable=${{ inputs.extra_tag != '' }}
-            type=sha,prefix=sha-
-
       - name: Build Docker image for smoke test
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           tags: ferrodrive:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
-      - name: Smoke test Docker image
+      - name: Smoke test native Docker image
         shell: bash
         run: |
           docker run -d --name ferrodrive-smoke -p 18080:8080 ferrodrive:ci
@@ -275,15 +302,117 @@ jobs:
             exit 1
           fi
           echo ""
-          echo "Docker smoke test passed"
+          echo "Docker smoke test passed (${{ matrix.platform }})"
 
-      - name: Push Docker image to GHCR
-        uses: docker/build-push-action@v6
+      - name: Push native image by digest
+        id: push
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+
+      - name: Save image digest
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+          echo "Saved ${ARCH} digest: ${DIGEST}"
+
+      - name: Upload image digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifest:
+    name: Merge Multi-Arch Manifest & Checksums
+    runs-on: ubuntu-latest
+    needs: [build]
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set lowercase image name
+        shell: bash
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - name: Download image digests
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ inputs.extra_tag || 'noop' }},enable=${{ inputs.extra_tag != '' }}
+            type=sha,prefix=sha-
+
+      - name: Create and push multi-arch manifest list
+        shell: bash
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          SOURCES=()
+          for f in /tmp/digests/*; do
+            SOURCES+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+          done
+          TAG_ARGS=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              TAG_ARGS+=(-t "$tag")
+            fi
+          done <<< "$TAGS"
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "$(head -n1 <<< "$TAGS")"
+
+      - name: Download release checksums & upload combined SHA256SUMS.txt
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@v8
+        with:
+          path: /tmp/release-artifacts
+          pattern: ferrodrive-linux-*
+          merge-multiple: true
+
+      - name: Upload combined SHA256SUMS.txt to GitHub Release
+        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${REF_NAME}"
+          if [ "${EVENT_NAME}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
+            TAG="${RELEASE_TAG}"
+          fi
+          cat /tmp/release-artifacts/SHA256SUMS-*.txt | sort -k2 > /tmp/release-artifacts/SHA256SUMS.txt
+          gh release upload "$TAG" /tmp/release-artifacts/SHA256SUMS.txt --clobber
