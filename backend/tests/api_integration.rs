@@ -333,7 +333,7 @@ async fn test_file_lifecycle_chunked_upload_range_and_zip() {
         client
             .post(format!("{base}/api/files/rename"))
             .header("X-Requested-With", "XMLHttpRequest")
-            .json(&json!({ "path": "/Projects/notes (copy).txt", "newName": "moved.txt" }))
+            .json(&json!({ "path": "/Projects/notes (1).txt", "newName": "moved.txt" }))
             .send()
             .await
             .unwrap()
@@ -1203,4 +1203,245 @@ async fn test_search_stars_recent_and_content_editor() {
         .await
         .unwrap();
     assert_eq!(preview2, "# Edited by Bob");
+}
+
+#[tokio::test]
+async fn test_trash_soft_delete_restore_and_permanent_purge() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Create /Docs and upload /Docs/note.txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Docs" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let init: Value = client
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/Docs",
+            "filename": "note.txt",
+            "totalSize": 11,
+            "totalChunks": 1,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let uid = init["uploadId"].as_str().unwrap();
+    assert_eq!(
+        client
+            .put(format!("{base}/api/uploads/{uid}/chunk/0"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(b"hello trash".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/uploads/{uid}/complete"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Star and create a public share link for /Docs/note.txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/star"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs/note.txt" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let share: Value = client
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/Docs/note.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_token = share["token"].as_str().unwrap();
+
+    // Soft-delete /Docs/note.txt
+    let del_res: Value = client
+        .delete(format!("{base}/api/files"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "paths": ["/Docs/note.txt"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["trashed"], true);
+    assert!(!tmp.path().join("data/users/admin/Docs/note.txt").exists());
+
+    // Share link is revoked and star is removed
+    let share_status = client
+        .get(format!("{base}/api/public/s/{share_token}"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(share_status == StatusCode::NOT_FOUND || share_status == StatusCode::GONE);
+    let starred: Value = client
+        .get(format!("{base}/api/files/starred"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred["items"].as_array().unwrap().len(), 0);
+
+    // Trash lists note.txt
+    let trash_res: Value = client
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let trash_items = trash_res["items"].as_array().unwrap();
+    assert_eq!(trash_items.len(), 1);
+    assert_eq!(trash_items[0]["name"], "note.txt");
+    let trash_id = trash_items[0]["id"].as_str().unwrap().to_string();
+
+    // Also soft-delete /Docs so restore must recreate parent directory
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/Docs"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(!tmp.path().join("data/users/admin/Docs").exists());
+
+    // Restore note.txt -> recreates /Docs and restores content
+    let restore_res: Value = client
+        .post(format!("{base}/api/trash/restore"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "ids": [&trash_id] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restore_res["restored"], 1);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note.txt")).unwrap(),
+        "hello trash"
+    );
+
+    // Conflict-safe restore: create newer note.txt, restore older Docs? Actually let's trash note.txt, recreate note.txt, restore -> note (1).txt
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/Docs/note.txt"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let trash_res2: Value = client
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let note_trash_id = trash_res2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "note.txt")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(tmp.path().join("data/users/admin/Docs/note.txt"), b"newer").unwrap();
+    let restore_res2: Value = client
+        .post(format!("{base}/api/trash/restore"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "ids": [&note_trash_id] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(restore_res2["items"][0]["restoredPath"], "/Docs/note (1).txt");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note.txt")).unwrap(),
+        "newer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Docs/note (1).txt")).unwrap(),
+        "hello trash"
+    );
+
+    // Empty trash clears remaining trashed Docs folder permanently
+    let empty_res: Value = client
+        .post(format!("{base}/api/trash/empty"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_res["deleted"], 1);
+    let trash_after: Value = client
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_after["items"].as_array().unwrap().len(), 0);
+    // Trash rejects invalid UUID with 400
+    assert_eq!(
+        client
+            .post(format!("{base}/api/trash/restore"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "ids": ["not-a-uuid"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 }

@@ -22,6 +22,7 @@ import { PublicShareView } from './components/PublicShareView';
 import { ShareModal } from './components/ShareModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { TrashView } from './components/TrashView';
 import { UploadTray } from './components/UploadTray';
 import type {
   AccessPermission,
@@ -34,6 +35,7 @@ import type {
   StorageInfo,
   ThemeMode,
   ToastMessage,
+  TrashItemDto,
   UploadTask,
   UserProfile,
   ViewMode,
@@ -152,6 +154,11 @@ function DriveApp() {
     { name: 'My Home', path: '/' },
   ]);
   const [items, setItems] = useState<FileItem[]>([]);
+  const [trashItems, setTrashItems] = useState<TrashItemDto[]>([]);
+  const [trashRetentionDays, setTrashRetentionDays] = useState(30);
+  const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(new Set());
+  const [permanentDeleteTrash, setPermanentDeleteTrash] = useState<TrashItemDto[] | null>(null);
+  const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
 
@@ -196,6 +203,7 @@ function DriveApp() {
     scope !== 'starred' &&
     scope !== 'recent' &&
     scope !== 'search' &&
+    scope !== 'trash' &&
     (permission === 'owner' || permission === 'editor');
   const canEditPreview =
     previewItem !== null &&
@@ -254,7 +262,7 @@ function DriveApp() {
       try {
         const trimmedSearch = search.trim();
         let res;
-        if (recursiveSearch && trimmedSearch && pathToLoad !== '/@shared') {
+        if (recursiveSearch && trimmedSearch && pathToLoad !== '/@shared' && pathToLoad !== '/@trash') {
           const searchBase =
             pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
           const sres = await api.searchFiles(trimmedSearch, searchBase);
@@ -266,6 +274,25 @@ function DriveApp() {
           ]);
           setItems(sres.items);
           setStorage(sres.storage);
+          return;
+        }
+        if (pathToLoad === '/@trash') {
+          const tres = await api.listTrash();
+          const filteredTrash = trimmedSearch
+            ? tres.items.filter((i) =>
+                i.name.toLowerCase().includes(trimmedSearch.toLowerCase())
+              )
+            : tres.items;
+          setCurrentPath(tres.path);
+          setScope('trash');
+          setPermission('owner');
+          setBreadcrumbs(tres.breadcrumbs);
+          setTrashItems(filteredTrash);
+          setTrashRetentionDays(tres.retentionDays);
+          setStorage(tres.storage);
+          const url = new URL(window.location.href);
+          url.searchParams.set('path', tres.path);
+          window.history.replaceState({}, '', url.toString());
           return;
         }
         if (pathToLoad === '/@starred') {
@@ -350,6 +377,7 @@ function DriveApp() {
 
   const navigate = useCallback((path: string) => {
     setSelectedPaths(new Set());
+    setSelectedTrashIds(new Set());
     lastSelectedRef.current = null;
     setSearch('');
     setCurrentPath(path);
@@ -575,6 +603,8 @@ function DriveApp() {
         showNewFolder ||
         renameTarget ||
         deleteTargets ||
+        permanentDeleteTrash ||
+        confirmEmptyTrash ||
         pickerState ||
         shareState.open ||
         showAdminModal ||
@@ -618,6 +648,8 @@ function DriveApp() {
     showNewFolder,
     renameTarget,
     deleteTargets,
+    permanentDeleteTrash,
+    confirmEmptyTrash,
     pickerState,
     shareState.open,
     showAdminModal,
@@ -774,8 +806,8 @@ function DriveApp() {
             onNavigate={navigate}
             onRefresh={() => loadFiles(currentPath)}
             loading={loadingFiles}
-            itemCount={items.length}
-            selectedCount={selectedItems.length}
+            itemCount={scope === 'trash' ? trashItems.length : items.length}
+            selectedCount={scope === 'trash' ? 0 : selectedItems.length}
             onClearSelection={() => setSelectedPaths(new Set())}
             onDownloadSelected={() => handleDownloadPaths(selectedItems)}
             onShareSelected={() => {
@@ -804,7 +836,40 @@ function DriveApp() {
               setContextMenu({ x: e.clientX, y: e.clientY, item: null });
             }}
           >
-            {loadingFiles && items.length === 0 ? (
+            {scope === 'trash' ? (
+              <TrashView
+                items={trashItems}
+                retentionDays={trashRetentionDays}
+                selectedIds={selectedTrashIds}
+                onToggleSelect={(id) =>
+                  setSelectedTrashIds((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(id)) next.delete(id);
+                    else next.add(id);
+                    return next;
+                  })
+                }
+                onToggleSelectAll={() =>
+                  setSelectedTrashIds((prev) =>
+                    trashItems.length > 0 && prev.size === trashItems.length
+                      ? new Set()
+                      : new Set(trashItems.map((i) => i.id))
+                  )
+                }
+                onRestore={async (ids) => {
+                  try {
+                    const res = await api.restoreTrash(ids);
+                    setSelectedTrashIds(new Set());
+                    notify('success', `Restored ${res.restored} item(s)`);
+                    await loadFiles('/@trash');
+                  } catch (err: any) {
+                    notify('error', err?.message || 'Restore failed');
+                  }
+                }}
+                onDeleteForever={(targets) => setPermanentDeleteTrash(targets)}
+                onEmptyTrash={() => setConfirmEmptyTrash(true)}
+              />
+            ) : loadingFiles && items.length === 0 ? (
               <div className="flex-1 flex items-center justify-center py-20 text-zinc-500 text-sm gap-2">
                 <Loader2 className="w-5 h-5 animate-spin" />
                 Loading files...
@@ -992,13 +1057,50 @@ function DriveApp() {
       {deleteTargets && (
         <ConfirmDeleteModal
           names={deleteTargets.map((i) => i.name)}
+          mode={scope === 'shared_root' ? 'leave-share' : 'trash'}
           onConfirm={async () => {
             await api.deleteFiles(deleteTargets.map((i) => i.path));
             setSelectedPaths(new Set());
-            notify('success', `Removed ${deleteTargets.length} item(s)`);
+            notify(
+              'success',
+              scope === 'shared_root'
+                ? `Removed ${deleteTargets.length} shared item(s)`
+                : `Moved ${deleteTargets.length} item(s) to Trash`
+            );
             await loadFiles(currentPath);
           }}
           onClose={() => setDeleteTargets(null)}
+        />
+      )}
+
+      {permanentDeleteTrash && (
+        <ConfirmDeleteModal
+          names={permanentDeleteTrash.map((i) => i.name)}
+          mode="permanent"
+          onConfirm={async () => {
+            await api.deleteTrashPermanently(permanentDeleteTrash.map((i) => i.id));
+            setSelectedTrashIds(new Set());
+            notify('success', `Permanently deleted ${permanentDeleteTrash.length} item(s)`);
+            await loadFiles('/@trash');
+          }}
+          onClose={() => setPermanentDeleteTrash(null)}
+        />
+      )}
+
+      {confirmEmptyTrash && (
+        <ConfirmDeleteModal
+          names={trashItems.map((i) => i.name)}
+          mode="permanent"
+          title={`Empty Trash (${trashItems.length} items)?`}
+          description="All items in Trash will be permanently deleted from disk. This cannot be undone."
+          confirmLabel="Empty Trash"
+          onConfirm={async () => {
+            await api.emptyTrash();
+            setSelectedTrashIds(new Set());
+            notify('success', 'Trash emptied');
+            await loadFiles('/@trash');
+          }}
+          onClose={() => setConfirmEmptyTrash(false)}
         />
       )}
 

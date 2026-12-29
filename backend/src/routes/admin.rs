@@ -105,6 +105,7 @@ pub async fn update_settings(
             .to_string(),
         local_auth_enabled: payload.local_auth_enabled,
         allow_public_shares: payload.allow_public_shares,
+        trash_retention_days: payload.trash_retention_days.clamp(1, 365),
     };
 
     let now = Utc::now().to_rfc3339();
@@ -137,6 +138,14 @@ pub async fn update_settings(
             } else {
                 "false"
             },
+            &now,
+        )
+        .await?;
+    state
+        .db
+        .set_setting(
+            "trash_retention_days",
+            &cleaned.trash_retention_days.to_string(),
             &now,
         )
         .await?;
@@ -713,5 +722,9 @@ pub async fn delete_user(
         }
     }
     state.db.delete_user(&id).await?;
+    let trash_dir = crate::routes::trash::user_trash_dir(&state.config, &target);
+    if trash_dir.exists() {
+        let _ = tokio::fs::remove_dir_all(&trash_dir).await;
+    }
     Ok(Json(json!({ "ok": true })))
 }

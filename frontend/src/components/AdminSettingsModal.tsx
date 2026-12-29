@@ -71,6 +71,7 @@ export function AdminSettingsModal({
     appBaseUrl: '',
     localAuthEnabled: true,
     allowPublicShares: true,
+    trashRetentionDays: 30,
   });
   const [savingSettings, setSavingSettings] = useState(false);
 
@@ -1130,6 +1131,28 @@ export function AdminSettingsModal({
                     When disabled, users can still share items internally with other users in Ferrodrive.
                   </div>
                 </div>
+              </label>
+
+              <label className="block">
+                <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                  Trash Retention (days)
+                </span>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={settings.trashRetentionDays ?? 30}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      trashRetentionDays: Math.max(1, Math.min(365, Number(e.target.value) || 30)),
+                    })
+                  }
+                  className="mt-1 w-32 h-9 px-3 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                />
+                <p className="text-[11px] text-zinc-500 mt-1">
+                  Items moved to Trash are automatically deleted after this many days (1–365).
+                </p>
               </label>
 
               <button

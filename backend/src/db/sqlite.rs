@@ -8,7 +8,7 @@ use sqlx::{Row, SqlitePool};
 
 use super::{
     FileGrant, FileGrantWithUsers, IdentityProviderRecord, MetadataRepository, OidcState, Session,
-    Share, UploadSession, User,
+    Share, TrashItem, UploadSession, User,
 };
 use crate::error::AppResult;
 
@@ -149,6 +149,19 @@ impl SqliteRepository {
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );",
             "CREATE INDEX IF NOT EXISTS idx_user_stars_user ON user_stars(user_id);",
+            "CREATE TABLE IF NOT EXISTS trash_items (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                original_path TEXT NOT NULL,
+                name TEXT NOT NULL,
+                is_dir INTEGER NOT NULL DEFAULT 0,
+                size INTEGER NOT NULL DEFAULT 0,
+                deleted_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_trash_user ON trash_items(user_id);",
+            "CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_items(expires_at);",
         ];
 
         for stmt in statements {
@@ -275,6 +288,19 @@ impl SqliteRepository {
             grantee_username: row.get("grantee_username"),
             grantee_display_name: row.get("grantee_display_name"),
             grantee_email: row.get("grantee_email"),
+        }
+    }
+
+    fn row_to_trash_item(row: sqlx::sqlite::SqliteRow) -> TrashItem {
+        TrashItem {
+            id: row.get("id"),
+            user_id: row.get("user_id"),
+            original_path: row.get("original_path"),
+            name: row.get("name"),
+            is_dir: row.get::<i64, _>("is_dir") != 0,
+            size: row.get("size"),
+            deleted_at: row.get("deleted_at"),
+            expires_at: row.get("expires_at"),
         }
     }
 }
@@ -957,5 +983,73 @@ impl MetadataRepository for SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete_stars_under_path(&self, user_id: &str, target_path: &str) -> AppResult<()> {
+        let stars = self.list_stars(user_id).await?;
+        let prefix = format!("{}/", target_path.trim_end_matches('/'));
+        for fp in stars {
+            if fp == target_path || fp.starts_with(&prefix) {
+                sqlx::query("DELETE FROM user_stars WHERE user_id = ? AND file_path = ?")
+                    .bind(user_id)
+                    .bind(&fp)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn create_trash_item(&self, item: &TrashItem) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO trash_items (id, user_id, original_path, name, is_dir, size, deleted_at, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&item.id)
+        .bind(&item.user_id)
+        .bind(&item.original_path)
+        .bind(&item.name)
+        .bind(if item.is_dir { 1i64 } else { 0i64 })
+        .bind(item.size)
+        .bind(&item.deleted_at)
+        .bind(&item.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_trash_items(&self, user_id: &str) -> AppResult<Vec<TrashItem>> {
+        let rows = sqlx::query(
+            "SELECT * FROM trash_items WHERE user_id = ? ORDER BY deleted_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Self::row_to_trash_item).collect())
+    }
+
+    async fn get_trash_item(&self, id: &str) -> AppResult<Option<TrashItem>> {
+        let row = sqlx::query("SELECT * FROM trash_items WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(Self::row_to_trash_item))
+    }
+
+    async fn delete_trash_item(&self, id: &str, user_id: &str) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM trash_items WHERE id = ? AND user_id = ?")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>> {
+        let rows = sqlx::query("SELECT * FROM trash_items WHERE expires_at <= ?")
+            .bind(now_iso)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(Self::row_to_trash_item).collect())
     }
 }

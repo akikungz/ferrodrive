@@ -116,11 +116,23 @@ export function TextPromptModal({
 
 interface ConfirmDeleteModalProps {
   names: string[];
+  mode?: 'trash' | 'permanent' | 'leave-share';
+  title?: string;
+  description?: string;
+  confirmLabel?: string;
   onConfirm: () => Promise<void>;
   onClose: () => void;
 }
 
-export function ConfirmDeleteModal({ names, onConfirm, onClose }: ConfirmDeleteModalProps) {
+export function ConfirmDeleteModal({
+  names,
+  mode = 'trash',
+  title,
+  description,
+  confirmLabel,
+  onConfirm,
+  onClose,
+}: ConfirmDeleteModalProps) {
   const [submitting, setSubmitting] = useState(false);
 
   const handleConfirm = async () => {
@@ -133,6 +145,29 @@ export function ConfirmDeleteModal({ names, onConfirm, onClose }: ConfirmDeleteM
     }
   };
 
+  const targetLabel = names.length === 1 ? `"${names[0]}"` : `${names.length} items`;
+  const heading =
+    title ||
+    (mode === 'permanent'
+      ? `Delete ${targetLabel} permanently?`
+      : mode === 'leave-share'
+      ? `Remove ${targetLabel} from Shared with me?`
+      : `Move ${targetLabel} to Trash?`);
+  const body =
+    description ||
+    (mode === 'permanent'
+      ? 'This permanently removes the files from disk and cannot be undone.'
+      : mode === 'leave-share'
+      ? "Removes your access without deleting the owner's original files."
+      : 'Moved items can be restored from Trash. Any active share links pointing to them will be revoked.');
+  const buttonText =
+    confirmLabel ||
+    (mode === 'permanent'
+      ? 'Delete forever'
+      : mode === 'leave-share'
+      ? 'Remove'
+      : 'Move to Trash');
+
   return (
     <div
       className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
@@ -143,15 +178,19 @@ export function ConfirmDeleteModal({ names, onConfirm, onClose }: ConfirmDeleteM
         onClick={(e) => e.stopPropagation()}
       >
         <div className="p-5 flex items-start gap-3">
-          <div className="w-10 h-10 rounded-full bg-red-100 dark:bg-red-950/50 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+          <div
+            className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+              mode === 'trash'
+                ? 'bg-amber-100 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'
+                : 'bg-red-100 dark:bg-red-950/50 text-red-600 dark:text-red-400'
+            }`}
+          >
             <AlertTriangle className="w-5 h-5" />
           </div>
           <div className="min-w-0">
-            <h2 className="font-semibold text-sm">
-              Delete {names.length === 1 ? `"${names[0]}"` : `${names.length} items`}?
-            </h2>
+            <h2 className="font-semibold text-sm">{heading}</h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1.5 leading-relaxed">
-              This permanently removes the raw files from disk and revokes any share links pointing to them.
+              {body}
             </p>
             {names.length > 1 && (
               <ul className="mt-2 max-h-28 overflow-y-auto text-xs text-zinc-600 dark:text-zinc-300 space-y-0.5 list-disc pl-4">
@@ -180,7 +219,7 @@ export function ConfirmDeleteModal({ names, onConfirm, onClose }: ConfirmDeleteM
             className="h-9 px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-sm font-medium flex items-center gap-1.5"
           >
             {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-            Delete
+            {buttonText}
           </button>
         </div>
       </div>

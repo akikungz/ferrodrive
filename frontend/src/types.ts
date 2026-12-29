@@ -3,7 +3,7 @@ export type ViewMode = 'list' | 'grid';
 export type SortField = 'name' | 'size' | 'modified';
 export type SortOrder = 'asc' | 'desc';
 export type AccessPermission = 'owner' | 'editor' | 'viewer';
-export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search';
+export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search' | 'trash';
 
 export type FileCategory =
   | 'folder'
@@ -85,6 +85,29 @@ export interface StorageInfo {
   freeBytes: number;
 }
 
+export interface TrashItemDto {
+  id: string;
+  name: string;
+  originalPath: string;
+  isDir: boolean;
+  size: number;
+  deletedAt: string;
+  expiresAt: string;
+  mimeType: string;
+  extension: string;
+  category: FileCategory;
+}
+
+export interface ListTrashResponse {
+  path: string;
+  scope: 'trash';
+  permission: 'owner';
+  breadcrumbs: BreadcrumbItem[];
+  retentionDays: number;
+  items: TrashItemDto[];
+  storage: StorageInfo;
+}
+
 export interface ListFilesResponse {
   path: string;
   scope?: FileScope;
@@ -158,6 +181,7 @@ export interface RuntimeSettingsDto {
   appBaseUrl: string;
   localAuthEnabled: boolean;
   allowPublicShares: boolean;
+  trashRetentionDays?: number;
 }
 
 export interface OidcConfigDto {

@@ -148,6 +148,18 @@ pub struct FileGrantWithUsers {
     pub grantee_email: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TrashItem {
+    pub id: String,
+    pub user_id: String,
+    pub original_path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: i64,
+    pub deleted_at: String,
+    pub expires_at: String,
+}
+
 #[async_trait]
 pub trait MetadataRepository: Send + Sync {
     // Users
@@ -245,4 +257,12 @@ pub trait MetadataRepository: Send + Sync {
     async fn list_stars(&self, user_id: &str) -> AppResult<Vec<String>>;
     async fn add_star(&self, user_id: &str, file_path: &str, created_at: &str) -> AppResult<()>;
     async fn remove_star(&self, user_id: &str, file_path: &str) -> AppResult<bool>;
+    async fn delete_stars_under_path(&self, user_id: &str, target_path: &str) -> AppResult<()>;
+
+    // Trash / Recycle Bin items
+    async fn create_trash_item(&self, item: &TrashItem) -> AppResult<()>;
+    async fn list_trash_items(&self, user_id: &str) -> AppResult<Vec<TrashItem>>;
+    async fn get_trash_item(&self, id: &str) -> AppResult<Option<TrashItem>>;
+    async fn delete_trash_item(&self, id: &str, user_id: &str) -> AppResult<bool>;
+    async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>>;
 }

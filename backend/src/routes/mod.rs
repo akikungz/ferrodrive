@@ -3,6 +3,7 @@ pub mod auth;
 pub mod files;
 pub mod grants;
 pub mod shares;
+pub mod trash;
 pub mod uploads;
 
 use axum::extract::DefaultBodyLimit;
@@ -117,6 +118,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/preview", get(files::preview_file))
         .route("/api/files/zip", post(files::download_zip))
+        .route(
+            "/api/trash",
+            get(trash::list_trash).delete(trash::delete_trash_permanently),
+        )
+        .route("/api/trash/restore", post(trash::restore_trash))
+        .route("/api/trash/empty", post(trash::empty_trash))
         .merge(upload_routes)
         .route(
             "/api/shares",

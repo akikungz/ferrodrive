@@ -730,7 +730,7 @@ pub async fn move_items(
     Ok(Json(json!({ "moved": moved })))
 }
 
-async fn move_path_safe(
+pub(crate) async fn move_path_safe(
     src: &Path,
     dst: &Path,
     root_canon: &Path,
@@ -760,33 +760,31 @@ pub fn is_cross_device_error(err: &std::io::Error) -> bool {
     }
 }
 
-fn unique_copy_name(dir: &Path, original: &str) -> String {
-    let candidate = dir.join(original);
-    if !candidate.exists() {
+pub fn unique_numbered_name(dir: &Path, original: &str) -> String {
+    if std::fs::symlink_metadata(dir.join(original)).is_err() {
         return original.to_string();
     }
-    let path = Path::new(original);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(original);
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|e| format!(".{e}"))
-        .unwrap_or_default();
-
-    for i in 1..=999 {
-        let label = if i == 1 {
-            format!("{stem} (copy){ext}")
+    let (stem, ext) = if let Some(dot_idx) = original.rfind('.') {
+        if dot_idx == 0 {
+            (original, "")
         } else {
-            format!("{stem} (copy {i}){ext}")
-        };
-        if !dir.join(&label).exists() {
+            (&original[..dot_idx], &original[dot_idx..])
+        }
+    } else {
+        (original, "")
+    };
+
+    for i in 1..=9999 {
+        let label = format!("{stem} ({i}){ext}");
+        if std::fs::symlink_metadata(dir.join(&label)).is_err() {
             return label;
         }
     }
     format!("{stem}-{}{ext}", uuid::Uuid::new_v4())
+}
+
+fn unique_copy_name(dir: &Path, original: &str) -> String {
+    unique_numbered_name(dir, original)
 }
 
 pub async fn copy_items(
@@ -913,6 +911,8 @@ async fn copy_recursive_safe(
 #[derive(Deserialize)]
 pub struct DeletePayload {
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub permanent: bool,
 }
 
 pub async fn delete_files(
@@ -927,15 +927,30 @@ pub async fn delete_files(
         match resolve_virtual_scope(&state, &user, rel).await? {
             ResolvedScope::Home { root_canon } => {
                 let (target, virtual_path) = resolve_existing_no_follow(&root_canon, rel)?;
-                delete_no_follow(&target).await?;
-                let _ = state
-                    .db
-                    .delete_shares_under_path(&user.id, &virtual_path)
-                    .await;
-                let _ = state
-                    .db
-                    .delete_grants_under_path(&user.id, &virtual_path)
-                    .await;
+                if payload.permanent {
+                    delete_no_follow(&target).await?;
+                    let _ = state
+                        .db
+                        .delete_shares_under_path(&user.id, &virtual_path)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_grants_under_path(&user.id, &virtual_path)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_stars_under_path(&user.id, &virtual_path)
+                        .await;
+                } else {
+                    crate::routes::trash::move_to_user_trash(
+                        &state,
+                        &user,
+                        &target,
+                        &root_canon,
+                        &virtual_path,
+                    )
+                    .await?;
+                }
                 deleted += 1;
             }
             ResolvedScope::SharedVirtualRoot => {
@@ -960,27 +975,45 @@ pub async fn delete_files(
                     }
                     let (target, rel_inside) =
                         resolve_existing_no_follow(&grant_target_canon, &subpath)?;
-                    delete_no_follow(&target).await?;
                     let owner_path =
                         format!("{}{rel_inside}", grant.file_path.trim_end_matches('/'));
-                    let _ = state
-                        .db
-                        .delete_shares_under_path(&owner.id, &owner_path)
-                        .await;
-                    let _ = state
-                        .db
-                        .delete_grants_under_path(&owner.id, &owner_path)
-                        .await;
+                    if payload.permanent {
+                        delete_no_follow(&target).await?;
+                        let _ = state
+                            .db
+                            .delete_shares_under_path(&owner.id, &owner_path)
+                            .await;
+                        let _ = state
+                            .db
+                            .delete_grants_under_path(&owner.id, &owner_path)
+                            .await;
+                        let _ = state
+                            .db
+                            .delete_stars_under_path(&owner.id, &owner_path)
+                            .await;
+                    } else {
+                        crate::routes::trash::move_to_user_trash(
+                            &state,
+                            &owner,
+                            &target,
+                            &grant_target_canon,
+                            &owner_path,
+                        )
+                        .await?;
+                    }
                     deleted += 1;
                 }
             }
         }
     }
 
-    Ok(Json(json!({ "deleted": deleted })))
+    Ok(Json(json!({
+        "deleted": deleted,
+        "trashed": !payload.permanent,
+    })))
 }
 
-async fn delete_no_follow(path: &Path) -> AppResult<()> {
+pub async fn delete_no_follow(path: &Path) -> AppResult<()> {
     let meta = tokio::fs::symlink_metadata(path).await?;
     if meta.file_type().is_symlink() || meta.is_file() {
         tokio::fs::remove_file(path).await?;

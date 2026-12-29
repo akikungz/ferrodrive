@@ -7,6 +7,7 @@ import type {
   IdentityProviderDto,
   ListFilesResponse,
   ListFoldersResponse,
+  ListTrashResponse,
   PublicShareResponse,
   RuntimeSettingsDto,
   SearchFilesResponse,
@@ -290,10 +291,35 @@ export const api = {
     });
   },
 
-  deleteFiles(paths: string[]): Promise<{ deleted: number }> {
+  deleteFiles(paths: string[], permanent = false): Promise<{ deleted: number; trashed?: boolean }> {
     return request('/api/files', {
       method: 'DELETE',
-      body: JSON.stringify({ paths }),
+      body: JSON.stringify({ paths, permanent }),
+    });
+  },
+
+  // --- Trash / Recycle Bin ---
+  listTrash(): Promise<ListTrashResponse> {
+    return request('/api/trash');
+  },
+
+  restoreTrash(ids: string[]): Promise<{ restored: number; items: Array<{ id: string; restoredPath: string }> }> {
+    return request('/api/trash/restore', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+  },
+
+  deleteTrashPermanently(ids: string[]): Promise<{ deleted: number }> {
+    return request('/api/trash', {
+      method: 'DELETE',
+      body: JSON.stringify({ ids }),
+    });
+  },
+
+  emptyTrash(): Promise<{ deleted: number }> {
+    return request('/api/trash/empty', {
+      method: 'POST',
     });
   },
 

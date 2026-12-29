@@ -6,6 +6,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Star,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
@@ -77,6 +78,16 @@ export function Sidebar({
       active: scope === 'recent',
       onClick: () => {
         onNavigate('/@recent');
+        onCloseMobile();
+      },
+    },
+    {
+      id: 'trash',
+      label: 'Trash',
+      icon: Trash2,
+      active: scope === 'trash',
+      onClick: () => {
+        onNavigate('/@trash');
         onCloseMobile();
       },
     },
