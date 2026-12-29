@@ -232,6 +232,22 @@ pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> Ap
         return Err(AppError::forbidden("This account has been disabled"));
     }
 
+    let now = Utc::now();
+    let should_touch = if session.last_seen_at.is_empty() {
+        true
+    } else {
+        DateTime::parse_from_rfc3339(&session.last_seen_at)
+            .map(|dt| {
+                now.signed_duration_since(dt.with_timezone(&Utc))
+                    .num_seconds()
+                    >= 60
+            })
+            .unwrap_or(true)
+    };
+    if should_touch {
+        let _ = state.db.touch_session(&session_id, &now.to_rfc3339()).await;
+    }
+
     Ok(user)
 }
 

@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use axum::http::{header, HeaderMap};
+use chrono::Utc;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use crate::auth::oidc::OidcCache;
 use crate::config::{Config, RuntimeSettings};
-use crate::db::MetadataRepository;
+use crate::db::{AuditLogEntry, MetadataRepository, User};
 use crate::security::csrf::is_https_request;
-use crate::security::rate_limit::RateLimiter;
+use crate::security::rate_limit::{extract_client_ip, RateLimiter};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -50,6 +52,33 @@ impl AppState {
             format!("{scheme}://{h}")
         } else {
             format!("http://localhost:{}", self.config.app_port)
+        }
+    }
+
+    /// Writes a non-blocking audit log entry without ever logging passwords, secrets, or tokens.
+    pub async fn record_audit(
+        &self,
+        actor: Option<&User>,
+        actor_fallback: &str,
+        action: &str,
+        target: &str,
+        detail: &str,
+        headers: &HeaderMap,
+    ) {
+        let entry = AuditLogEntry {
+            id: Uuid::new_v4().to_string(),
+            actor_user_id: actor.map(|u| u.id.clone()),
+            actor_username: actor
+                .map(|u| u.username.clone())
+                .unwrap_or_else(|| actor_fallback.to_string()),
+            action: action.to_string(),
+            target: target.chars().take(240).collect(),
+            detail: detail.chars().take(400).collect(),
+            ip_address: extract_client_ip(headers, self.config.trust_proxy),
+            created_at: Utc::now().to_rfc3339(),
+        };
+        if let Err(err) = self.db.insert_audit_log(&entry).await {
+            tracing::warn!(error = ?err, action = action, "Failed to write audit log entry");
         }
     }
 }

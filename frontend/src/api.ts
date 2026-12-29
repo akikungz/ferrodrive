@@ -1,5 +1,7 @@
 import type {
+  ActiveSessionDto,
   AdminUserDto,
+  AuditLogEntryDto,
   AuthMeResponse,
   AuthProvidersResponse,
   ConflictEntry,
@@ -218,6 +220,33 @@ export const api = {
     return request(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
+  listAdminSessions(): Promise<{ sessions: ActiveSessionDto[] }> {
+    return request('/api/admin/sessions');
+  },
+
+  revokeAdminSession(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/admin/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  revokeUserSessions(userId: string): Promise<{ ok: boolean; revoked: number }> {
+    return request(`/api/admin/users/${encodeURIComponent(userId)}/sessions`, {
+      method: 'DELETE',
+    });
+  },
+
+  listAdminAuditLogs(params: {
+    limit?: number;
+    action?: string;
+    q?: string;
+  } = {}): Promise<{ logs: AuditLogEntryDto[] }> {
+    const qs = new URLSearchParams();
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.action && params.action !== 'all') qs.set('action', params.action);
+    if (params.q && params.q.trim()) qs.set('q', params.q.trim());
+    const q = qs.toString();
+    return request(`/api/admin/audit-logs${q ? `?${q}` : ''}`);
+  },
+
   // --- Files ---
   listFiles(
     path: string,
@@ -361,6 +390,10 @@ export const api = {
 
   previewUrl(path: string): string {
     return `/api/files/preview?path=${encodeURIComponent(path)}`;
+  },
+
+  thumbnailUrl(path: string, size = 400): string {
+    return `/api/files/thumbnail?path=${encodeURIComponent(path)}&size=${size}`;
   },
 
   async fetchPreviewText(path: string): Promise<string> {

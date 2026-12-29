@@ -1940,3 +1940,194 @@ async fn test_per_user_storage_quota_enforcement() {
         StatusCode::CREATED
     );
 }
+
+#[tokio::test]
+async fn test_image_thumbnail_webp_cache_and_etag() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Generate a real 800x600 PNG in memory
+    let mut img = image::RgbImage::new(800, 600);
+    for (x, y, px) in img.enumerate_pixels_mut() {
+        *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]);
+    }
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(img)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let photo_path = tmp.path().join("data/users/admin/photo.png");
+    std::fs::write(&photo_path, &png_bytes).unwrap();
+
+    // First request generates WebP thumbnail & caches it
+    let resp1 = client
+        .get(format!(
+            "{base}/api/files/thumbnail?path=/photo.png&size=200"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    assert_eq!(
+        resp1
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "image/webp"
+    );
+    let etag = resp1
+        .headers()
+        .get(header::ETAG)
+        .expect("ETag missing")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let webp_bytes = resp1.bytes().await.unwrap();
+    assert!(webp_bytes.len() > 12);
+    assert_eq!(&webp_bytes[0..4], b"RIFF");
+    assert_eq!(&webp_bytes[8..12], b"WEBP");
+
+    // Second request with If-None-Match returns 304 Not Modified
+    let resp2 = client
+        .get(format!(
+            "{base}/api/files/thumbnail?path=/photo.png&size=200"
+        ))
+        .header(header::IF_NONE_MATCH, &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::NOT_MODIFIED);
+
+    // Cached .webp file exists under temp/thumbnails
+    let thumb_files: Vec<_> = std::fs::read_dir(tmp.path().join("temp/thumbnails"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(thumb_files.len(), 1);
+    assert!(thumb_files[0]
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".webp"));
+
+    // SVG is rejected with 400 Bad Request
+    std::fs::write(
+        tmp.path().join("data/users/admin/icon.svg"),
+        b"<svg xmlns='http://www.w3.org/2000/svg'/>",
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .get(format!("{base}/api/files/thumbnail?path=/icon.svg"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn test_admin_audit_logs_and_session_revocation() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create bob and sign bob in
+    let bob_pw = random_test_secret();
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/admin/users"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "username": "bob", "password": &bob_pw, "role": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+
+    // Non-admin cannot access sessions or audit logs
+    assert_eq!(
+        bob.get(format!("{base}/api/admin/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bob.get(format!("{base}/api/admin/audit-logs"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin sees both active sessions
+    let sess_res: Value = admin
+        .get(format!("{base}/api/admin/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sess_res["sessions"].as_array().unwrap();
+    assert!(sessions.len() >= 2);
+    assert!(sessions.iter().any(|s| s["isCurrent"] == true));
+    let bob_entry_id = sessions
+        .iter()
+        .find(|s| s["username"] == "bob")
+        .expect("bob session missing")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Admin revokes bob's session -> bob's /api/auth/me becomes 401
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/admin/sessions/{bob_entry_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.get(format!("{base}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Audit log contains auth.login, admin.user_create, and admin.session_revoke
+    let log_res: Value = admin
+        .get(format!("{base}/api/admin/audit-logs?limit=50"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let actions: Vec<&str> = log_res["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["action"].as_str())
+        .collect();
+    assert!(actions.contains(&"auth.login"));
+    assert!(actions.contains(&"admin.user_create"));
+    assert!(actions.contains(&"admin.session_revoke"));
+}

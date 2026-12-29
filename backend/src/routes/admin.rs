@@ -9,7 +9,9 @@ use uuid::Uuid;
 
 use crate::auth::ldap::{test_ldap_connection, LdapProviderConfig};
 use crate::auth::oidc::{test_oidc_connection, OidcProviderConfig};
-use crate::auth::{hash_password, require_admin_user, user_root_dir};
+use crate::auth::{
+    extract_cookie, hash_password, require_admin_user, user_root_dir, SESSION_COOKIE_NAME,
+};
 use crate::config::RuntimeSettings;
 use crate::db::{IdentityProviderRecord, User};
 use crate::error::{AppError, AppResult};
@@ -164,6 +166,21 @@ pub async fn update_settings(
         .await?;
 
     *state.runtime_settings.write().await = cleaned.clone();
+    state
+        .record_audit(
+            Some(&_admin),
+            &_admin.username,
+            "admin.settings_update",
+            "system",
+            &format!(
+                "localAuth={}, publicShares={}, trashDays={}",
+                cleaned.local_auth_enabled,
+                cleaned.allow_public_shares,
+                cleaned.trash_retention_days
+            ),
+            &headers,
+        )
+        .await;
     Ok(Json(cleaned))
 }
 
@@ -383,6 +400,16 @@ pub async fn create_idp(
         updated_at: now,
     };
     state.db.upsert_identity_provider(&rec).await?;
+    state
+        .record_audit(
+            Some(&_admin),
+            &_admin.username,
+            "admin.idp_create",
+            &rec.id,
+            &format!("Created {} provider '{}'", rec.kind, rec.name),
+            &headers,
+        )
+        .await;
     Ok(Json(idp_to_json(&rec)))
 }
 
@@ -438,6 +465,19 @@ pub async fn update_idp(
         updated_at: Utc::now().to_rfc3339(),
     };
     state.db.upsert_identity_provider(&rec).await?;
+    state
+        .record_audit(
+            Some(&_admin),
+            &_admin.username,
+            "admin.idp_update",
+            &rec.id,
+            &format!(
+                "Updated {} provider '{}' (enabled={})",
+                rec.kind, rec.name, rec.enabled
+            ),
+            &headers,
+        )
+        .await;
     Ok(Json(idp_to_json(&rec)))
 }
 
@@ -475,6 +515,16 @@ pub async fn delete_idp(
     }
 
     state.db.delete_identity_provider(&id).await?;
+    state
+        .record_audit(
+            Some(&_admin),
+            &_admin.username,
+            "admin.idp_delete",
+            &id,
+            &format!("Deleted {} provider '{}'", existing.kind, existing.name),
+            &headers,
+        )
+        .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -657,6 +707,16 @@ pub async fn create_local_user(
     ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
     let settings = state.runtime_settings.read().await.clone();
     let eff = effective_user_quota(&user, &settings);
+    state
+        .record_audit(
+            Some(&_admin),
+            &_admin.username,
+            "admin.user_create",
+            &user.username,
+            &format!("Created local user (role={})", user.role),
+            &headers,
+        )
+        .await;
 
     Ok(Json(admin_user_json(&user, 0, eff)))
 }
@@ -703,6 +763,9 @@ pub async fn update_user(
         .db
         .update_user_admin_fields(&id, &new_role, new_disabled)
         .await?;
+    if new_disabled {
+        let _ = state.db.delete_user_sessions(&id).await;
+    }
 
     if let Some(ref pw) = payload.new_password {
         if !pw.is_empty() {
@@ -738,6 +801,16 @@ pub async fn update_user(
     let used = compute_user_used_bytes_async(state.config.clone(), updated.clone()).await;
     let settings = state.runtime_settings.read().await.clone();
     let eff = effective_user_quota(&updated, &settings);
+    state
+        .record_audit(
+            Some(&admin),
+            &admin.username,
+            "admin.user_update",
+            &updated.username,
+            &format!("role={}, disabled={}", updated.role, updated.disabled),
+            &headers,
+        )
+        .await;
     Ok(Json(admin_user_json(&updated, used, eff)))
 }
 
@@ -774,5 +847,146 @@ pub async fn delete_user(
     if trash_dir.exists() {
         let _ = tokio::fs::remove_dir_all(&trash_dir).await;
     }
+    state
+        .record_audit(
+            Some(&admin),
+            &admin.username,
+            "admin.user_delete",
+            &target.username,
+            "Deleted user account",
+            &headers,
+        )
+        .await;
     Ok(Json(json!({ "ok": true })))
+}
+
+// =============================================================================
+// Active Session Management & Audit Logs
+// =============================================================================
+
+pub async fn list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<impl IntoResponse> {
+    let _admin = require_admin_user(&state, &headers).await?;
+    let current_id = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let now_iso = Utc::now().to_rfc3339();
+    let rows = state.db.list_active_sessions(&now_iso).await?;
+    let sessions: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "userId": s.user_id,
+                "username": s.username,
+                "displayName": s.display_name,
+                "role": s.role,
+                "ipAddress": s.ip_address,
+                "userAgent": s.user_agent,
+                "createdAt": s.created_at,
+                "lastSeenAt": s.last_seen_at,
+                "expiresAt": s.expires_at,
+                "isCurrent": !current_id.is_empty() && s.id == current_id,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+pub async fn revoke_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> AppResult<impl IntoResponse> {
+    let admin = require_admin_user(&state, &headers).await?;
+    let target_sess = state.db.get_session(&id).await?;
+    state.db.delete_session(&id).await?;
+    let target_label = if let Some(s) = target_sess {
+        state
+            .db
+            .find_user_by_id(&s.user_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|u| u.username)
+            .unwrap_or(s.user_id)
+    } else {
+        "session".to_string()
+    };
+    state
+        .record_audit(
+            Some(&admin),
+            &admin.username,
+            "admin.session_revoke",
+            &target_label,
+            "Revoked active session",
+            &headers,
+        )
+        .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn revoke_user_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+) -> AppResult<impl IntoResponse> {
+    let admin = require_admin_user(&state, &headers).await?;
+    let target = state
+        .db
+        .find_user_by_id(&user_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("User not found"))?;
+    let revoked = state.db.delete_user_sessions(&user_id).await?;
+    state
+        .record_audit(
+            Some(&admin),
+            &admin.username,
+            "admin.session_revoke_user",
+            &target.username,
+            &format!("Revoked {revoked} active session(s)"),
+            &headers,
+        )
+        .await;
+    Ok(Json(json!({ "ok": true, "revoked": revoked })))
+}
+
+#[derive(Deserialize)]
+pub struct AuditLogQuery {
+    #[serde(default = "default_audit_limit")]
+    pub limit: usize,
+    pub action: Option<String>,
+    pub q: Option<String>,
+}
+
+fn default_audit_limit() -> usize {
+    100
+}
+
+pub async fn list_audit_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<AuditLogQuery>,
+) -> AppResult<impl IntoResponse> {
+    let _admin = require_admin_user(&state, &headers).await?;
+    let rows = state
+        .db
+        .list_audit_logs(query.limit, query.action.as_deref(), query.q.as_deref())
+        .await?;
+    let logs: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|l| {
+            json!({
+                "id": l.id,
+                "actorUserId": l.actor_user_id,
+                "actorUsername": l.actor_username,
+                "action": l.action,
+                "target": l.target,
+                "detail": l.detail,
+                "ipAddress": l.ip_address,
+                "createdAt": l.created_at,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "logs": logs })))
 }

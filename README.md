@@ -27,8 +27,8 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
 
 ## Highlights
 
-- **Single Binary & Tiny Footprint:** Frontend assets are embedded directly into the Rust binary via `rust-embed` (~41 MB Docker image, ~7–30 MiB idle RAM).
-- **Zero-Restart Admin UI & Minimal `.env`:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers (with live **Test Connection**), manage users & roles, and update system settings directly in the Web UI. Secrets are encrypted at rest in SQLite with **AES-256-GCM** (auto-persisting `.master.key` next to `app.db` if `SESSION_SECRET` is omitted).
+- **Single Binary & Multi-Arch Docker:** Frontend assets are embedded directly into the Rust binary via `rust-embed` (~41 MB Docker image, ~7–30 MiB idle RAM) with multi-arch GHCR images for both **`linux/amd64`** and **`linux/arm64`**.
+- **Zero-Restart Admin UI & Minimal `.env`:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers (with live **Test Connection**), manage users, roles, **active sessions (with one-click revoke)**, **audit logs** (auth, admin, share, file/trash events with 90-day retention), and update system settings directly in the Web UI. Secrets are encrypted at rest in SQLite with **AES-256-GCM** (auto-persisting `.master.key` next to `app.db` if `SESSION_SECRET` is omitted).
 - **Multi-IdP Login:** Use multiple OIDC SSO providers (Authentik, Keycloak, Pocket ID, etc.), LDAP/AD (LDAPS & StartTLS), and local accounts side-by-side on the same login screen.
 - **Linux-Style Home Isolation + User-to-User Sharing:**
   - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot traverse into another user's Home.
@@ -40,7 +40,8 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
   - **Create New File** directly in the browser (`.md`, `.txt`, `.json`, `.yaml` quick pills) opening immediately in the inline editor.
   - **Conflict Resolution Dialog** on upload, move, and copy (*Keep Both*, *Replace Existing*, or *Skip Conflicting*).
   - **Per-User & Default Storage Quotas** managed from Admin Settings with HTTP `507 Insufficient Storage` enforcement (counting both Home and Trash) and a live sidebar usage bar.
-  - **Recursive search (`Ctrl+K` / `All` toggle)** across subfolders, **List / Grid view** toggle (with lazy image thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
+  - **Server-Side WebP Image Thumbnail Cache** (`/api/files/thumbnail`) with `ETag` / `304 Not Modified` caching for fast Grid view photo browsing (30-day automatic stale cache pruning).
+  - **Recursive search (`Ctrl+K` / `All` toggle)** across subfolders, **List / Grid view** toggle (with lazy WebP thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
   - **In-browser Text / Markdown / Code Editor** with raw/rendered Markdown toggle, `Tab` indentation, `Ctrl+S` / `Cmd+S` save shortcut, and atomic disk writes (respects Home ownership & shared `Editor` permissions).
   - **5 MB chunked / resumable uploads** (bypasses Cloudflare Tunnel / reverse proxy size limits; handles cross-dataset ZFS `EXDEV` moves atomically).
   - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 video/audio seeking, constant-memory streaming **`.zip`** archives, and inline previews (Images with zoom, Video, Audio, PDF, Text/Code/Markdown).

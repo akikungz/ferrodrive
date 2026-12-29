@@ -3,6 +3,7 @@ pub mod auth;
 pub mod files;
 pub mod grants;
 pub mod shares;
+pub mod thumbnails;
 pub mod trash;
 pub mod uploads;
 
@@ -81,7 +82,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/admin/users/{id}",
             put(admin::update_user).delete(admin::delete_user),
-        );
+        )
+        .route(
+            "/api/admin/users/{id}/sessions",
+            delete(admin::revoke_user_sessions),
+        )
+        .route("/api/admin/sessions", get(admin::list_sessions))
+        .route("/api/admin/sessions/{id}", delete(admin::revoke_session))
+        .route("/api/admin/audit-logs", get(admin::list_audit_logs));
 
     let api = Router::new()
         .route("/api/health", get(health))
@@ -122,6 +130,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/copy", post(files::copy_items))
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/preview", get(files::preview_file))
+        .route("/api/files/thumbnail", get(thumbnails::get_thumbnail))
         .route("/api/files/zip", post(files::download_zip))
         .route(
             "/api/trash",

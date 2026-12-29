@@ -167,7 +167,7 @@ pub async fn create_share(
     let share = Share {
         id: Uuid::new_v4().to_string(),
         token: generate_share_token(),
-        owner_id: user.id,
+        owner_id: user.id.clone(),
         file_path: virtual_path,
         is_dir: target.is_dir(),
         password_hash,
@@ -178,6 +178,20 @@ pub async fn create_share(
     };
 
     state.db.create_share(&share).await?;
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "share.create",
+            &share.file_path,
+            &format!(
+                "Created public share link (password={}, expires={})",
+                share.password_hash.is_some(),
+                share.expires_at.as_deref().unwrap_or("never")
+            ),
+            &headers,
+        )
+        .await;
     Ok(Json(share_to_json(&share, &base_url)))
 }
 
@@ -191,6 +205,16 @@ pub async fn delete_share(
     if !deleted {
         return Err(AppError::not_found("Share link not found"));
     }
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "share.delete",
+            &id,
+            "Deleted public share link",
+            &headers,
+        )
+        .await;
     Ok(Json(json!({ "ok": true })))
 }
 

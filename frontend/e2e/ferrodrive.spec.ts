@@ -284,4 +284,46 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(page.getByText('Trash Retention (days)')).toBeVisible();
     await expect(page.getByText('Default User Storage Quota (optional)')).toBeVisible();
   });
+
+  test('v0.3.0 flows: WebP image thumbnails in grid view, admin sessions, and audit logs', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(readBootstrapPassword());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // 1. Upload valid 1x1 PNG and verify Grid view requests WebP thumbnail with 200 OK
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const fileInput = page.locator('input[type="file"]:not([webkitdirectory])');
+    await fileInput.setInputFiles({
+      name: 'pixel.png',
+      mimeType: 'image/png',
+      buffer: tinyPng,
+    });
+    await expect(page.getByRole('main').getByText('pixel.png', { exact: true })).toBeVisible();
+
+    const thumbRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/files/thumbnail') && res.url().includes('pixel.png')
+    );
+    await page.getByRole('button', { name: 'Grid view' }).click();
+    const thumbResp = await thumbRespPromise;
+    expect(thumbResp.status()).toBe(200);
+    expect(thumbResp.headers()['content-type']).toBe('image/webp');
+    await page.getByRole('button', { name: 'List view' }).click();
+
+    // 2. Verify Admin Sessions and Audit Log tabs
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: /Admin Settings/i }).click();
+    await page.getByRole('button', { name: 'Sessions' }).click();
+    await expect(page.getByText('current', { exact: true })).toBeVisible();
+    await expect(page.getByRole('columnheader', { name: 'Device / Browser' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Audit Log' }).click();
+    await expect(page.getByText('auth.login').first()).toBeVisible();
+  });
 });

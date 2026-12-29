@@ -73,6 +73,10 @@ impl RateLimiter {
     }
 }
 
+pub fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
+    client_ip(headers, None, trust_proxy)
+}
+
 fn client_ip(
     headers: &HeaderMap,
     connect_info: Option<&ConnectInfo<SocketAddr>>,
