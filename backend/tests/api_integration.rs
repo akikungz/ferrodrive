@@ -1238,10 +1238,10 @@ async fn test_trash_soft_delete_restore_and_permanent_purge() {
         .json()
         .await
         .unwrap();
-    let uid = init["uploadId"].as_str().unwrap();
+    let id = init["uploadId"].as_str().unwrap();
     assert_eq!(
         client
-            .put(format!("{base}/api/uploads/{uid}/chunk/0"))
+            .put(format!("{base}/api/uploads/{id}/chunk/0"))
             .header("X-Requested-With", "XMLHttpRequest")
             .body(b"hello trash".to_vec())
             .send()
@@ -1252,7 +1252,7 @@ async fn test_trash_soft_delete_restore_and_permanent_purge() {
     );
     assert_eq!(
         client
-            .post(format!("{base}/api/uploads/{uid}/complete"))
+            .post(format!("{base}/api/uploads/{id}/complete"))
             .header("X-Requested-With", "XMLHttpRequest")
             .send()
             .await
@@ -1671,10 +1671,10 @@ async fn test_conflict_resolution_upload_move_copy() {
         .json()
         .await
         .unwrap();
-    let uid = init["uploadId"].as_str().unwrap();
+    let id = init["uploadId"].as_str().unwrap();
     assert_eq!(
         client
-            .put(format!("{base}/api/uploads/{uid}/chunk/0"))
+            .put(format!("{base}/api/uploads/{id}/chunk/0"))
             .header("X-Requested-With", "XMLHttpRequest")
             .body(b"upload".to_vec())
             .send()
@@ -1684,7 +1684,7 @@ async fn test_conflict_resolution_upload_move_copy() {
         StatusCode::OK
     );
     let done: Value = client
-        .post(format!("{base}/api/uploads/{uid}/complete"))
+        .post(format!("{base}/api/uploads/{id}/complete"))
         .header("X-Requested-With", "XMLHttpRequest")
         .send()
         .await
