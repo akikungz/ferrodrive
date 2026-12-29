@@ -209,6 +209,130 @@ pub async fn init_upload(
     })))
 }
 
+pub async fn write_verified_chunk(
+    temp_root: &Path,
+    upload_uuid: Uuid,
+    total_chunks: i64,
+    index: usize,
+    body: &[u8],
+) -> AppResult<Vec<usize>> {
+    if index as i64 >= total_chunks {
+        return Err(AppError::bad_request("Chunk index out of bounds"));
+    }
+    let safe_index = (0..(total_chunks as usize))
+        .find(|&i| i == index)
+        .ok_or_else(|| AppError::bad_request("Chunk index out of bounds"))?;
+    let dir = safe_upload_temp_dir(temp_root, upload_uuid)?;
+    tokio::fs::create_dir_all(&dir).await?;
+    let uploads_canon = std::fs::canonicalize(temp_root.join("uploads"))?;
+    let dir_canon = std::fs::canonicalize(&dir)?;
+    if !dir_canon.starts_with(&uploads_canon) {
+        return Err(AppError::forbidden("Invalid upload staging path"));
+    }
+    let chunk_path = dir_canon.join(format!("chunk_{safe_index}.part"));
+    if chunk_path.parent() != Some(dir_canon.as_path()) {
+        return Err(AppError::forbidden("Invalid chunk path"));
+    }
+    tokio::fs::write(&chunk_path, body).await?;
+
+    // Derive authoritative received chunk indices from disk so concurrent chunk uploads cannot lose updates
+    let mut received: BTreeSet<usize> = BTreeSet::new();
+    let mut rd = tokio::fs::read_dir(&dir_canon).await?;
+    while let Some(entry) = rd.next_entry().await? {
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some(idx_str) = name
+                .strip_prefix("chunk_")
+                .and_then(|s| s.strip_suffix(".part"))
+            {
+                if let Ok(idx) = idx_str.parse::<usize>() {
+                    received.insert(idx);
+                }
+            }
+        }
+    }
+    Ok(received.into_iter().collect())
+}
+
+pub async fn assemble_verified_chunks(
+    temp_root: &Path,
+    upload_uuid: Uuid,
+    total_chunks: i64,
+    expected_size: i64,
+) -> AppResult<(PathBuf, PathBuf, i64)> {
+    let temp_dir = safe_upload_temp_dir(temp_root, upload_uuid)?;
+    let assembled_path = temp_dir.join("assembled.tmp");
+
+    let mut out = tokio::fs::File::create(&assembled_path).await?;
+    let mut written_total: i64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    for i in 0..(total_chunks as usize) {
+        let chunk_path = temp_dir.join(format!("chunk_{i}.part"));
+        if !chunk_path.exists() {
+            let _ = tokio::fs::remove_file(&assembled_path).await;
+            return Err(AppError::bad_request(format!("Missing chunk {i}")));
+        }
+        let mut chunk_file = tokio::fs::File::open(&chunk_path).await?;
+        loop {
+            let n = chunk_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).await?;
+            written_total += n as i64;
+        }
+    }
+    out.flush().await?;
+    drop(out);
+
+    if written_total != expected_size {
+        let _ = tokio::fs::remove_file(&assembled_path).await;
+        return Err(AppError::bad_request(format!(
+            "Assembled size mismatch: expected {expected_size}, got {written_total}"
+        )));
+    }
+
+    Ok((temp_dir, assembled_path, written_total))
+}
+
+pub async fn commit_assembled_file(
+    assembled_path: &Path,
+    parent_canon: &Path,
+    final_target: &Path,
+    puid: Option<u32>,
+    pgid: Option<u32>,
+) -> AppResult<()> {
+    match tokio::fs::rename(assembled_path, final_target).await {
+        Ok(()) => {
+            apply_ownership(final_target, puid, pgid);
+            Ok(())
+        }
+        Err(e) if is_cross_device_error(&e) => {
+            let staging_in_target =
+                parent_canon.join(format!(".ferrodrive-tmp-{}", Uuid::new_v4()));
+            let copy_res = async {
+                let mut src = tokio::fs::File::open(assembled_path).await?;
+                let mut dst = tokio::fs::File::create(&staging_in_target).await?;
+                tokio::io::copy(&mut src, &mut dst).await?;
+                dst.flush().await?;
+                dst.sync_all().await?;
+                drop(dst);
+                apply_ownership(&staging_in_target, puid, pgid);
+                tokio::fs::rename(&staging_in_target, final_target).await?;
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+
+            if let Err(copy_err) = copy_res {
+                let _ = tokio::fs::remove_file(&staging_in_target).await;
+                return Err(AppError::from(copy_err));
+            }
+            Ok(())
+        }
+        Err(e) => Err(AppError::from(e)),
+    }
+}
+
 pub async fn upload_chunk(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -229,34 +353,15 @@ pub async fn upload_chunk(
             "Not authorized for this upload session",
         ));
     }
-    if index as i64 >= session.total_chunks {
-        return Err(AppError::bad_request("Chunk index out of bounds"));
-    }
 
-    let dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
-    tokio::fs::create_dir_all(&dir).await?;
-    let chunk_path = dir.join(format!("chunk_{index}.part"));
-    if !chunk_path.starts_with(&dir) {
-        return Err(AppError::forbidden("Invalid chunk path"));
-    }
-    tokio::fs::write(&chunk_path, &body).await?;
-
-    // Derive authoritative received chunk indices from disk so concurrent chunk uploads cannot lose updates
-    let mut received: BTreeSet<usize> = BTreeSet::new();
-    let mut rd = tokio::fs::read_dir(&dir).await?;
-    while let Some(entry) = rd.next_entry().await? {
-        if let Some(name) = entry.file_name().to_str() {
-            if let Some(idx_str) = name
-                .strip_prefix("chunk_")
-                .and_then(|s| s.strip_suffix(".part"))
-            {
-                if let Ok(idx) = idx_str.parse::<usize>() {
-                    received.insert(idx);
-                }
-            }
-        }
-    }
-    let received_vec: Vec<usize> = received.into_iter().collect();
+    let received_vec = write_verified_chunk(
+        &state.config.temp_dir,
+        upload_uuid,
+        session.total_chunks,
+        index,
+        &body,
+    )
+    .await?;
     let json_str = serde_json::to_string(&received_vec)
         .map_err(|e| AppError::internal(format!("Chunk tracking error: {e}")))?;
     state.db.update_upload_chunks(&clean_id, &json_str).await?;
@@ -369,38 +474,13 @@ pub async fn complete_upload(
         }
     }
 
-    let assembled_path = temp_dir.join("assembled.tmp");
-
-    let mut out = tokio::fs::File::create(&assembled_path).await?;
-    let mut written_total: i64 = 0;
-    let mut buf = vec![0u8; 256 * 1024];
-
-    for i in 0..(session.total_chunks as usize) {
-        let chunk_path = temp_dir.join(format!("chunk_{i}.part"));
-        if !chunk_path.exists() {
-            let _ = tokio::fs::remove_file(&assembled_path).await;
-            return Err(AppError::bad_request(format!("Missing chunk {i}")));
-        }
-        let mut chunk_file = tokio::fs::File::open(&chunk_path).await?;
-        loop {
-            let n = chunk_file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).await?;
-            written_total += n as i64;
-        }
-    }
-    out.flush().await?;
-    drop(out);
-
-    if written_total != session.total_size {
-        let _ = tokio::fs::remove_file(&assembled_path).await;
-        return Err(AppError::bad_request(format!(
-            "Assembled size mismatch: expected {}, got {written_total}",
-            session.total_size
-        )));
-    }
+    let (temp_dir, assembled_path, written_total) = assemble_verified_chunks(
+        &state.config.temp_dir,
+        upload_uuid,
+        session.total_chunks,
+        session.total_size,
+    )
+    .await?;
 
     let replacing_size = if conflict_strategy == ConflictStrategy::Overwrite {
         std::fs::symlink_metadata(&final_target)
@@ -418,33 +498,14 @@ pub async fn complete_upload(
         return Err(quota_err);
     }
 
-    match tokio::fs::rename(&assembled_path, &final_target).await {
-        Ok(()) => {
-            apply_ownership(&final_target, state.config.puid, state.config.pgid);
-        }
-        Err(e) if is_cross_device_error(&e) => {
-            let staging_in_target =
-                parent_canon.join(format!(".ferrodrive-tmp-{}", Uuid::new_v4()));
-            let copy_res = async {
-                let mut src = tokio::fs::File::open(&assembled_path).await?;
-                let mut dst = tokio::fs::File::create(&staging_in_target).await?;
-                tokio::io::copy(&mut src, &mut dst).await?;
-                dst.flush().await?;
-                dst.sync_all().await?;
-                drop(dst);
-                apply_ownership(&staging_in_target, state.config.puid, state.config.pgid);
-                tokio::fs::rename(&staging_in_target, &final_target).await?;
-                Ok::<(), std::io::Error>(())
-            }
-            .await;
-
-            if let Err(copy_err) = copy_res {
-                let _ = tokio::fs::remove_file(&staging_in_target).await;
-                return Err(AppError::from(copy_err));
-            }
-        }
-        Err(e) => return Err(AppError::from(e)),
-    }
+    commit_assembled_file(
+        &assembled_path,
+        &parent_canon,
+        &final_target,
+        state.config.puid,
+        state.config.pgid,
+    )
+    .await?;
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     let _ = state.db.delete_upload_session(&clean_id).await;
