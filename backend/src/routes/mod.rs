@@ -112,6 +112,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/files/folders", get(files::list_folders))
         .route("/api/files/mkdir", post(files::mkdir))
+        .route(
+            "/api/files/create",
+            post(files::create_file).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
         .route("/api/files/rename", post(files::rename))
         .route("/api/files/move", post(files::move_items))
         .route("/api/files/copy", post(files::copy_items))

@@ -1445,3 +1445,132 @@ async fn test_trash_soft_delete_restore_and_permanent_purge() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn test_create_new_file_endpoint_and_permissions() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create markdown file in Home root
+    let res = admin
+        .post(format!("{base}/api/files/create"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "notes.md", "content": "# Hello" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let created: Value = res.json().await.unwrap();
+    assert_eq!(created["path"], "/notes.md");
+    assert_eq!(created["category"], "text");
+    assert_eq!(created["size"], 7);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/notes.md")).unwrap(),
+        "# Hello"
+    );
+
+    // Duplicate -> 409 Conflict
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "notes.md", "content": "dup" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Traversal name -> 403 Forbidden
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "../escape.txt", "content": "no" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Shared folder permissions: viewer cannot create, editor can create
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Team" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let bob_pw = random_test_secret();
+    let bob_user: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "username": "bob", "password": &bob_pw, "role": "user" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_id = bob_user["id"].as_str().unwrap();
+
+    let grant: Value = admin
+        .post(format!("{base}/api/grants"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/Team", "granteeUserId": bob_id, "permission": "viewer" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gid = grant["id"].as_str().unwrap();
+
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": format!("/@shared/{gid}"), "name": "a.txt", "content": "no" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Promote Bob to Editor
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/grants"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Team", "granteeUserId": bob_id, "permission": "editor" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        bob.post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": format!("/@shared/{gid}"), "name": "todo.txt", "content": "ok" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Team/todo.txt")).unwrap(),
+        "ok"
+    );
+}

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
+  FilePlus2,
   FolderPlus,
   FolderSearch,
   FolderUp,
@@ -36,6 +37,7 @@ interface TopBarProps {
   onGoHome: () => void;
   onUploadFiles: () => void;
   onUploadFolder: () => void;
+  onNewFile: () => void;
   onNewFolder: () => void;
   onOpenAdmin: () => void;
   onOpenChangePassword: () => void;
@@ -59,6 +61,7 @@ export function TopBar({
   onGoHome,
   onUploadFiles,
   onUploadFolder,
+  onNewFile,
   onNewFolder,
   onOpenAdmin,
   onOpenChangePassword,
@@ -219,6 +222,19 @@ export function TopBar({
                 </div>
               )}
             </div>
+          )}
+
+          {/* New File */}
+          {canWrite && (
+            <button
+              onClick={onNewFile}
+              className="h-9 px-2.5 sm:px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium flex items-center gap-1.5 transition-colors"
+              title="New file"
+              aria-label="New File"
+            >
+              <FilePlus2 className="w-4 h-4 text-zinc-600 dark:text-zinc-300" />
+              <span className="hidden lg:inline">New File</span>
+            </button>
           )}
 
           {/* New Folder */}

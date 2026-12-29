@@ -8,6 +8,7 @@ import type {
   ListFilesResponse,
   ListFoldersResponse,
   ListTrashResponse,
+  FileItem,
   PublicShareResponse,
   RuntimeSettingsDto,
   SearchFilesResponse,
@@ -267,6 +268,13 @@ export const api = {
     return request('/api/files/mkdir', {
       method: 'POST',
       body: JSON.stringify({ path, name }),
+    });
+  },
+
+  createFile(path: string, name: string, content = ''): Promise<FileItem> {
+    return request('/api/files/create', {
+      method: 'POST',
+      body: JSON.stringify({ path, name, content }),
     });
   },
 

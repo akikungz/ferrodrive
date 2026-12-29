@@ -3,6 +3,7 @@ import {
   Copy,
   Download,
   Eye,
+  FilePlus2,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -32,6 +33,7 @@ interface ContextMenuProps {
   onMove: () => void;
   onCopy: () => void;
   onDelete: () => void;
+  onNewFile: () => void;
   onNewFolder: () => void;
   onUploadFiles: () => void;
 }
@@ -48,6 +50,7 @@ export function ContextMenu({
   onMove,
   onCopy,
   onDelete,
+  onNewFile,
   onNewFolder,
   onUploadFiles,
 }: ContextMenuProps) {
@@ -180,6 +183,16 @@ export function ContextMenu({
         </>
       ) : (
         <>
+          <button
+            onClick={() => {
+              onClose();
+              onNewFile();
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <FilePlus2 className="w-4 h-4 text-zinc-500" />
+            <span>New File</span>
+          </button>
           <button
             onClick={() => {
               onClose();

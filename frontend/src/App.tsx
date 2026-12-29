@@ -176,6 +176,8 @@ function DriveApp() {
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [previewItem, setPreviewItem] = useState<FileItem | null>(null);
+  const [previewInitialEdit, setPreviewInitialEdit] = useState(false);
+  const [showNewFile, setShowNewFile] = useState(false);
   const [showNewFolder, setShowNewFolder] = useState(false);
   const [renameTarget, setRenameTarget] = useState<FileItem | null>(null);
   const [deleteTargets, setDeleteTargets] = useState<FileItem[] | null>(null);
@@ -600,6 +602,7 @@ function DriveApp() {
 
       if (
         previewItem ||
+        showNewFile ||
         showNewFolder ||
         renameTarget ||
         deleteTargets ||
@@ -645,6 +648,7 @@ function DriveApp() {
     canWrite,
     scope,
     previewItem,
+    showNewFile,
     showNewFolder,
     renameTarget,
     deleteTargets,
@@ -775,6 +779,7 @@ function DriveApp() {
         onGoHome={() => navigate('/')}
         onUploadFiles={() => fileInputRef.current?.click()}
         onUploadFolder={() => folderInputRef.current?.click()}
+        onNewFile={() => setShowNewFile(true)}
         onNewFolder={() => setShowNewFolder(true)}
         onOpenAdmin={() => setShowAdminModal(true)}
         onOpenChangePassword={() => setShowChangePassword(true)}
@@ -913,6 +918,12 @@ function DriveApp() {
                       Upload files
                     </button>
                     <button
+                      onClick={() => setShowNewFile(true)}
+                      className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
+                    >
+                      New File
+                    </button>
+                    <button
                       onClick={() => setShowNewFolder(true)}
                       className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-sm font-medium"
                     >
@@ -983,6 +994,7 @@ function DriveApp() {
           setPickerState({ mode: 'copy', paths: selectedItems.map((i) => i.path) })
         }
         onDelete={() => setDeleteTargets(selectedItems)}
+        onNewFile={() => setShowNewFile(true)}
         onNewFolder={() => setShowNewFolder(true)}
         onUploadFiles={() => fileInputRef.current?.click()}
       />
@@ -994,6 +1006,7 @@ function DriveApp() {
           downloadUrl={api.downloadUrl(previewItem.path)}
           fetchText={() => api.fetchPreviewText(previewItem.path)}
           canEdit={canEditPreview}
+          initialEditing={previewInitialEdit}
           onSave={async (content) => {
             const saved = await api.saveFileContent(previewItem.path, content);
             setItems((prev) =>
@@ -1010,15 +1023,47 @@ function DriveApp() {
             );
             notify('success', `Saved "${previewItem.name}"`);
           }}
-          onClose={() => setPreviewItem(null)}
+          onClose={() => {
+            setPreviewInitialEdit(false);
+            setPreviewItem(null);
+          }}
           onPrev={
-            previewIndex > 0 ? () => setPreviewItem(previewableItems[previewIndex - 1]) : undefined
+            previewIndex > 0
+              ? () => {
+                  setPreviewInitialEdit(false);
+                  setPreviewItem(previewableItems[previewIndex - 1]);
+                }
+              : undefined
           }
           onNext={
             previewIndex !== -1 && previewIndex < previewableItems.length - 1
-              ? () => setPreviewItem(previewableItems[previewIndex + 1])
+              ? () => {
+                  setPreviewInitialEdit(false);
+                  setPreviewItem(previewableItems[previewIndex + 1]);
+                }
               : undefined
           }
+        />
+      )}
+
+      {showNewFile && (
+        <TextPromptModal
+          title="Create New File"
+          label="File name"
+          initialValue="notes.md"
+          placeholder="notes.md"
+          submitLabel="Create"
+          quickExtensions={['.md', '.txt', '.json', '.yaml']}
+          onSubmit={async (name) => {
+            const created = await api.createFile(currentPath, name, '');
+            notify('success', `Created "${created.name}"`);
+            await loadFiles(currentPath);
+            if (created.category === 'text') {
+              setPreviewInitialEdit(true);
+              setPreviewItem(created);
+            }
+          }}
+          onClose={() => setShowNewFile(false)}
         />
       )}
 

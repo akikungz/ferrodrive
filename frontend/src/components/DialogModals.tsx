@@ -7,6 +7,7 @@ interface TextPromptModalProps {
   initialValue?: string;
   placeholder?: string;
   submitLabel: string;
+  quickExtensions?: string[];
   onSubmit: (value: string) => Promise<void>;
   onClose: () => void;
 }
@@ -17,6 +18,7 @@ export function TextPromptModal({
   initialValue = '',
   placeholder = '',
   submitLabel,
+  quickExtensions,
   onSubmit,
   onClose,
 }: TextPromptModalProps) {
@@ -89,6 +91,29 @@ export function TextPromptModal({
               className="mt-1.5 w-full h-10 px-3 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 focus:outline-none focus:border-blue-500"
             />
           </label>
+          {quickExtensions && quickExtensions.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[11px] text-zinc-400">Type:</span>
+              {quickExtensions.map((ext) => (
+                <button
+                  key={ext}
+                  type="button"
+                  onClick={() => {
+                    setValue((prev) => {
+                      const trimmed = prev.trim() || 'untitled';
+                      const dot = trimmed.lastIndexOf('.');
+                      const stem = dot > 0 ? trimmed.slice(0, dot) : trimmed;
+                      return `${stem}${ext}`;
+                    });
+                    inputRef.current?.focus();
+                  }}
+                  className="px-2 py-0.5 rounded-md text-[11px] font-mono border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
+                >
+                  {ext}
+                </button>
+              ))}
+            </div>
+          )}
           {error && <div className="text-xs text-red-600 dark:text-red-400">{error}</div>}
         </div>
 

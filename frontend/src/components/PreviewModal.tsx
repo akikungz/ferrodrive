@@ -22,6 +22,7 @@ interface PreviewModalProps {
   downloadUrl: string;
   fetchText: () => Promise<string>;
   canEdit?: boolean;
+  initialEditing?: boolean;
   onSave?: (content: string) => Promise<void>;
   onClose: () => void;
   onPrev?: () => void;
@@ -78,6 +79,7 @@ export function PreviewModal({
   downloadUrl,
   fetchText,
   canEdit = false,
+  initialEditing = false,
   onSave,
   onClose,
   onPrev,
@@ -128,7 +130,13 @@ export function PreviewModal({
       let cancelled = false;
       fetchText()
         .then((txt) => {
-          if (!cancelled) setTextContent(txt);
+          if (!cancelled) {
+            setTextContent(txt);
+            if (initialEditing && canEdit) {
+              setDraft(txt);
+              setEditing(true);
+            }
+          }
         })
         .catch((err) => {
           if (!cancelled) setTextError(err?.message || 'Unable to load preview');
@@ -140,7 +148,7 @@ export function PreviewModal({
         cancelled = true;
       };
     }
-  }, [item, fetchText]);
+  }, [item, fetchText, initialEditing, canEdit]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

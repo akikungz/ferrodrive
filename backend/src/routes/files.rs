@@ -475,6 +475,133 @@ pub async fn list_folders(
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateFilePayload {
+    pub path: String,
+    pub name: String,
+    #[serde(default)]
+    pub content: String,
+}
+
+pub async fn create_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateFilePayload>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    if payload.content.len() > MAX_EDITABLE_BYTES {
+        return Err(AppError::bad_request(
+            "File content exceeds the 5 MB inline editor limit",
+        ));
+    }
+
+    let (base_canon, rel_parent, virtual_base_prefix, is_home, perm_opt, shared_by, grant_id) =
+        match resolve_virtual_scope(&state, &user, &payload.path).await? {
+            ResolvedScope::Home { root_canon } => {
+                ensure_not_reserved_home_name(&payload.path, &payload.name)?;
+                (
+                    root_canon,
+                    payload.path.clone(),
+                    String::new(),
+                    true,
+                    Some("owner".to_string()),
+                    None,
+                    None,
+                )
+            }
+            ResolvedScope::SharedVirtualRoot => {
+                return Err(AppError::forbidden(
+                    "Cannot create files directly inside Shared with me",
+                ));
+            }
+            ResolvedScope::SharedGrant {
+                grant,
+                owner,
+                grant_target_canon,
+                subpath,
+                permission,
+            } => {
+                if !permission.can_write() {
+                    return Err(AppError::forbidden(
+                        "Read-only access to this shared folder",
+                    ));
+                }
+                if !grant_target_canon.is_dir() {
+                    return Err(AppError::bad_request("Target is not a folder"));
+                }
+                (
+                    grant_target_canon,
+                    subpath,
+                    format!("/{SHARED_ROOT_SEGMENT}/{}", grant.id),
+                    false,
+                    Some(permission.as_str().to_string()),
+                    Some(owner.display_name),
+                    Some(grant.id),
+                )
+            }
+        };
+
+    let (_, target, rel_created) =
+        resolve_parent_and_new_name(&base_canon, &rel_parent, &payload.name)?;
+
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .await
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::conflict("A file or folder with that name already exists")
+            } else {
+                AppError::from(e)
+            }
+        })?;
+    if let Err(err) = async {
+        file.write_all(payload.content.as_bytes()).await?;
+        file.flush().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await
+    {
+        let _ = tokio::fs::remove_file(&target).await;
+        return Err(AppError::from(err));
+    }
+    drop(file);
+    apply_ownership(&target, state.config.puid, state.config.pgid);
+
+    let meta = tokio::fs::metadata(&target).await?;
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&payload.name)
+        .to_string();
+    let (mime_type, extension, category) = classify_file(&name, false);
+    let full_virtual = if virtual_base_prefix.is_empty() {
+        rel_created
+    } else {
+        format!("{virtual_base_prefix}{rel_created}")
+    };
+
+    let entry = FileEntryDto {
+        name,
+        path: full_virtual,
+        is_dir: false,
+        size: meta.len(),
+        modified_at: format_system_time(meta.modified()),
+        mime_type,
+        extension,
+        category,
+        permission: perm_opt,
+        shared_by,
+        grant_id,
+        starred: if is_home { Some(false) } else { None },
+    };
+
+    Ok((StatusCode::CREATED, Json(entry)))
+}
+
+#[derive(Deserialize)]
 pub struct MkdirPayload {
     pub path: String,
     pub name: String,
