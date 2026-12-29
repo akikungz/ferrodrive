@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   ChevronRight,
   Copy,
@@ -11,6 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import type { AccessPermission, BreadcrumbItem, FileScope } from '../types';
+import {
+  isInternalDrag,
+  isInvalidDropTarget,
+  readDraggedPaths,
+} from '../utils/dragMove';
 
 interface BreadcrumbBarProps {
   scope: FileScope;
@@ -28,6 +34,7 @@ interface BreadcrumbBarProps {
   onCopySelected: () => void;
   onRenameSelected: () => void;
   onDeleteSelected: () => void;
+  onDropMove?: (sources: string[], targetDir: string) => void;
 }
 
 export function BreadcrumbBar({
@@ -46,7 +53,9 @@ export function BreadcrumbBar({
   onCopySelected,
   onRenameSelected,
   onDeleteSelected,
+  onDropMove,
 }: BreadcrumbBarProps) {
+  const [dropCrumbPath, setDropCrumbPath] = useState<string | null>(null);
   const isOwner = scope === 'home';
   const canWrite = permission === 'owner' || permission === 'editor';
   const inSharedRoot = scope === 'shared_root';
@@ -127,6 +136,8 @@ export function BreadcrumbBar({
             <nav aria-label="Breadcrumb" className="flex items-center gap-0.5 min-w-0">
               {breadcrumbs.map((crumb, idx) => {
                 const isLast = idx === breadcrumbs.length - 1;
+                const acceptsDrop = isOwner && !isLast && Boolean(onDropMove);
+                const isCrumbDropTarget = dropCrumbPath === crumb.path;
                 return (
                   <div key={crumb.path} className="flex items-center shrink-0">
                     {idx > 0 && (
@@ -134,8 +145,32 @@ export function BreadcrumbBar({
                     )}
                     <button
                       onClick={() => onNavigate(crumb.path)}
+                      onDragOver={(e) => {
+                        if (!acceptsDrop || !isInternalDrag(e.dataTransfer)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'move';
+                        if (dropCrumbPath !== crumb.path) setDropCrumbPath(crumb.path);
+                      }}
+                      onDragLeave={() => {
+                        if (dropCrumbPath === crumb.path) setDropCrumbPath(null);
+                      }}
+                      onDrop={(e) => {
+                        if (!acceptsDrop || !isInternalDrag(e.dataTransfer)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDropCrumbPath(null);
+                        const sources = readDraggedPaths(e.dataTransfer).filter(
+                          (s) => !isInvalidDropTarget(s, crumb.path)
+                        );
+                        if (sources.length > 0 && onDropMove) {
+                          onDropMove(sources, crumb.path);
+                        }
+                      }}
                       className={`px-2 py-1 rounded-md text-sm transition-colors max-w-[180px] truncate ${
-                        isLast
+                        isCrumbDropTarget
+                          ? 'ring-2 ring-blue-500 bg-blue-500/10 text-blue-700 dark:text-blue-300 font-medium'
+                          : isLast
                           ? 'font-semibold text-zinc-900 dark:text-zinc-100 bg-zinc-200/60 dark:bg-zinc-800/80'
                           : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100'
                       }`}

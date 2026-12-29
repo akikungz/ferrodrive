@@ -7,8 +7,15 @@ import {
   MoreHorizontal,
   Star,
 } from 'lucide-react';
+import { useState } from 'react';
 import { formatBytes, formatDate } from '../api';
 import type { FileItem, SortField, SortOrder } from '../types';
+import {
+  DRAG_MOVE_MIME,
+  isInternalDrag,
+  isInvalidDropTarget,
+  readDraggedPaths,
+} from '../utils/dragMove';
 import { FileIcon } from './FileIcon';
 
 interface FileListViewProps {
@@ -26,6 +33,8 @@ interface FileListViewProps {
   onContextMenu: (e: React.MouseEvent, item: FileItem) => void;
   showParentPath?: boolean;
   readOnly?: boolean;
+  canMove?: boolean;
+  onDropMove?: (sources: string[], targetDir: string) => void;
 }
 
 export function FileListView({
@@ -43,7 +52,11 @@ export function FileListView({
   onContextMenu,
   showParentPath = false,
   readOnly = false,
+  canMove = false,
+  onDropMove,
 }: FileListViewProps) {
+  const [draggingPath, setDraggingPath] = useState<string | null>(null);
+  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const allSelected = items.length > 0 && items.every((i) => selectedPaths.has(i.path));
 
   const renderSortIcon = (field: SortField) => {
@@ -101,9 +114,50 @@ export function FileListView({
         <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
           {items.map((item) => {
             const isSelected = selectedPaths.has(item.path);
+            const isDropTarget = dropTargetPath === item.path;
+            const isDragged = draggingPath === item.path;
+            const rowDraggable = canMove && !readOnly;
             return (
               <tr
                 key={item.path}
+                draggable={rowDraggable}
+                onDragStart={(e) => {
+                  if (!rowDraggable) return;
+                  const dragPaths = selectedPaths.has(item.path)
+                    ? Array.from(selectedPaths)
+                    : [item.path];
+                  e.dataTransfer.setData(DRAG_MOVE_MIME, JSON.stringify(dragPaths));
+                  e.dataTransfer.effectAllowed = 'move';
+                  setDraggingPath(item.path);
+                }}
+                onDragEnd={() => {
+                  setDraggingPath(null);
+                  setDropTargetPath(null);
+                }}
+                onDragOver={(e) => {
+                  if (!rowDraggable || !item.isDir || !isInternalDrag(e.dataTransfer)) return;
+                  if (draggingPath && isInvalidDropTarget(draggingPath, item.path)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropTargetPath !== item.path) setDropTargetPath(item.path);
+                }}
+                onDragLeave={() => {
+                  if (dropTargetPath === item.path) setDropTargetPath(null);
+                }}
+                onDrop={(e) => {
+                  if (!rowDraggable || !item.isDir || !isInternalDrag(e.dataTransfer)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setDropTargetPath(null);
+                  setDraggingPath(null);
+                  const sources = readDraggedPaths(e.dataTransfer).filter(
+                    (s) => !isInvalidDropTarget(s, item.path)
+                  );
+                  if (sources.length > 0 && onDropMove) {
+                    onDropMove(sources, item.path);
+                  }
+                }}
                 onClick={(e) => {
                   if (readOnly) {
                     onOpenItem(item);
@@ -118,7 +172,11 @@ export function FileListView({
                   if (!readOnly) onContextMenu(e, item);
                 }}
                 className={`group select-none transition-colors cursor-pointer ${
-                  isSelected
+                  isDragged ? 'opacity-50' : ''
+                } ${
+                  isDropTarget
+                    ? 'ring-2 ring-inset ring-blue-500 bg-blue-500/10'
+                    : isSelected
                     ? 'bg-blue-50/80 dark:bg-blue-950/35'
                     : 'hover:bg-zinc-100/80 dark:hover:bg-zinc-900/80'
                 }`}

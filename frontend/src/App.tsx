@@ -15,6 +15,7 @@ import { ConflictModal, type ConflictChoice } from './components/ConflictModal';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { ConfirmDeleteModal, TextPromptModal } from './components/DialogModals';
 import { FileGridView } from './components/FileGridView';
+import { isInternalDrag, isInvalidDropTarget, parentOfPath } from './utils/dragMove';
 import { FileListView } from './components/FileListView';
 import { FolderPickerModal } from './components/FolderPickerModal';
 import { LoginView } from './components/LoginView';
@@ -754,6 +755,44 @@ function DriveApp() {
     ? previewableItems.findIndex((i) => i.path === previewItem.path)
     : -1;
 
+  const handleDropMove = useCallback(
+    async (rawSources: string[], destination: string) => {
+      if (scope !== 'home') return;
+      const validSources = rawSources.filter((s) => !isInvalidDropTarget(s, destination));
+      if (validSources.length === 0) return;
+
+      const candidateNames = validSources
+        .filter((p) => parentOfPath(p) !== destination)
+        .map((p) => p.slice(p.lastIndexOf('/') + 1))
+        .filter(Boolean);
+
+      let conflictPolicy: ConflictStrategy = 'fail';
+      try {
+        if (candidateNames.length > 0) {
+          const { conflicts } = await api.checkConflicts(destination, candidateNames);
+          if (conflicts.length > 0) {
+            const choice = await askConflictChoice('move', destination, conflicts);
+            if (!choice) return;
+            conflictPolicy = choice;
+          }
+        }
+        const res = await api.move(validSources, destination, conflictPolicy);
+        notify(
+          'success',
+          res.skipped
+            ? `Moved ${res.moved} item(s), skipped ${res.skipped}`
+            : `Moved ${res.moved} item(s)`
+        );
+        setSelectedPaths(new Set());
+        await loadFiles(currentPath);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Move failed';
+        notify('error', msg);
+      }
+    },
+    [askConflictChoice, currentPath, loadFiles, notify, scope]
+  );
+
   if (authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 gap-2">
@@ -786,17 +825,17 @@ function DriveApp() {
     <div
       className="min-h-screen flex flex-col bg-zinc-50 dark:bg-zinc-950 relative"
       onDragEnter={(e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current++;
         setIsDragging(true);
       }}
       onDragOver={(e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
       }}
       onDragLeave={(e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current--;
         if (dragDepthRef.current <= 0) {
@@ -805,7 +844,7 @@ function DriveApp() {
         }
       }}
       onDrop={async (e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current = 0;
         setIsDragging(false);
@@ -916,6 +955,7 @@ function DriveApp() {
               if (selectedItems[0]) setRenameTarget(selectedItems[0]);
             }}
             onDeleteSelected={() => setDeleteTargets(selectedItems)}
+            onDropMove={scope === 'home' ? handleDropMove : undefined}
           />
 
           <main
@@ -1056,6 +1096,8 @@ function DriveApp() {
                   setContextMenu({ x: e.clientX, y: e.clientY, item });
                 }}
                 readOnly={false}
+                canMove={scope === 'home'}
+                onDropMove={handleDropMove}
               />
             ) : (
               <FileGridView
@@ -1065,6 +1107,8 @@ function DriveApp() {
                 onOpenItem={handleOpenItem}
                 onToggleStar={handleToggleStar}
                 showParentPath={scope === 'search' || scope === 'recent' || scope === 'starred'}
+                canMove={scope === 'home'}
+                onDropMove={handleDropMove}
                 onContextMenu={(e, item) => {
                   e.preventDefault();
                   e.stopPropagation();
