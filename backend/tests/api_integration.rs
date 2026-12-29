@@ -16,8 +16,21 @@ use ferrodrive::routes;
 use ferrodrive::security::crypto::load_or_init_master_key;
 use ferrodrive::security::rate_limit::RateLimiter;
 use ferrodrive::state::AppState;
+use rand::distributions::Alphanumeric;
+use rand::Rng;
 
-const ADMIN_PASS: &str = "AdminTestPass!2026";
+fn random_test_secret() -> String {
+    rand::thread_rng()
+        .sample_iter(&Alphanumeric)
+        .take(24)
+        .map(char::from)
+        .collect()
+}
+
+fn admin_pass() -> &'static str {
+    static PASS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PASS.get_or_init(random_test_secret).as_str()
+}
 
 async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -28,7 +41,7 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
     std::fs::create_dir_all(&temp_dir).unwrap();
 
     let master_key = load_or_init_master_key(None, &db_path).expect("master key");
-    let admin_hash = hash_password(ADMIN_PASS).expect("hash admin password");
+    let admin_hash = hash_password(admin_pass()).expect("hash admin password");
 
     let config = Arc::new(Config {
         app_port: 0,
@@ -117,7 +130,7 @@ async fn login(client: &Client, base: &str, username: &str, password: &str) -> V
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK, "login failed for {username}");
+    assert_eq!(res.status(), StatusCode::OK, "login request failed");
     res.json().await.unwrap()
 }
 
@@ -164,7 +177,7 @@ async fn test_auth_csrf_password_change_and_rate_limit() {
     let (base, _tmp) = spawn_test_server(6).await;
     let client = new_client();
 
-    let me = login(&client, &base, "admin", ADMIN_PASS).await;
+    let me = login(&client, &base, "admin", admin_pass()).await;
     assert_eq!(me["authenticated"], true);
     assert_eq!(me["user"]["role"], "admin");
 
@@ -188,27 +201,28 @@ async fn test_auth_csrf_password_change_and_rate_limit() {
     assert_eq!(csrf_no_hdr.status(), StatusCode::FORBIDDEN);
 
     // Self-service password change
-    let new_pw = "NewStrongPass!2026";
+    let new_pw = random_test_secret();
     let pw_res = client
         .post(format!("{base}/api/auth/local/password"))
         .header("X-Requested-With", "XMLHttpRequest")
-        .json(&json!({ "currentPassword": ADMIN_PASS, "newPassword": new_pw }))
+        .json(&json!({ "currentPassword": admin_pass(), "newPassword": &new_pw }))
         .send()
         .await
         .unwrap();
     assert_eq!(pw_res.status(), StatusCode::OK);
 
     let client2 = new_client();
-    let me2 = login(&client2, &base, "admin", new_pw).await;
+    let me2 = login(&client2, &base, "admin", &new_pw).await;
     assert_eq!(me2["authenticated"], true);
 
     // Rate limiting on repeated bad logins (limit=6/60s on /api/auth/password/login)
+    let bad_pw = random_test_secret();
     let mut got_429 = false;
     for _ in 0..8 {
         let res = client
             .post(format!("{base}/api/auth/password/login"))
             .header("X-Requested-With", "XMLHttpRequest")
-            .json(&json!({ "providerId": "local", "username": "admin", "password": "wrong" }))
+            .json(&json!({ "providerId": "local", "username": "admin", "password": &bad_pw }))
             .send()
             .await
             .unwrap();
@@ -224,7 +238,7 @@ async fn test_auth_csrf_password_change_and_rate_limit() {
 async fn test_file_lifecycle_chunked_upload_range_and_zip() {
     let (base, tmp) = spawn_test_server(50).await;
     let client = new_client();
-    login(&client, &base, "admin", ADMIN_PASS).await;
+    login(&client, &base, "admin", admin_pass()).await;
 
     // mkdir
     let res = client
@@ -391,7 +405,7 @@ async fn test_file_lifecycle_chunked_upload_range_and_zip() {
 async fn test_admin_multi_idp_zero_restart_and_lockout_protection() {
     let (base, _tmp) = spawn_test_server(50).await;
     let admin = new_client();
-    let admin_me = login(&admin, &base, "admin", ADMIN_PASS).await;
+    let admin_me = login(&admin, &base, "admin", admin_pass()).await;
     let admin_id = admin_me["user"]["id"].as_str().unwrap();
 
     // Cannot disable local auth while no IdP is enabled
@@ -488,19 +502,20 @@ async fn test_admin_multi_idp_zero_restart_and_lockout_protection() {
     assert_eq!(providers["passwordProviders"][0]["id"], "corp-ldap");
 
     // Non-admin user is forbidden from /api/admin/*
+    let regular_pw = random_test_secret();
     admin
         .post(format!("{base}/api/admin/users"))
         .header("X-Requested-With", "XMLHttpRequest")
         .json(&json!({
             "username": "regular",
-            "password": "RegularPassword!23",
+            "password": &regular_pw,
             "role": "user"
         }))
         .send()
         .await
         .unwrap();
     let user_client = new_client();
-    login(&user_client, &base, "regular", "RegularPassword!23").await;
+    login(&user_client, &base, "regular", &regular_pw).await;
     assert_eq!(
         user_client
             .get(format!("{base}/api/admin/settings"))
@@ -516,15 +531,16 @@ async fn test_admin_multi_idp_zero_restart_and_lockout_protection() {
 async fn test_home_isolation_user_grants_and_public_shares() {
     let (base, _tmp) = spawn_test_server(50).await;
     let admin = new_client();
-    login(&admin, &base, "admin", ADMIN_PASS).await;
+    login(&admin, &base, "admin", admin_pass()).await;
 
+    let bob_pw = random_test_secret();
     let bob_user: Value = admin
         .post(format!("{base}/api/admin/users"))
         .header("X-Requested-With", "XMLHttpRequest")
         .json(&json!({
             "username": "bob",
             "displayName": "Bob Collaborator",
-            "password": "BobPassword!2026",
+            "password": &bob_pw,
             "role": "user"
         }))
         .send()
@@ -575,7 +591,7 @@ async fn test_home_isolation_user_grants_and_public_shares() {
 
     // Bob's Home is isolated and empty
     let bob = new_client();
-    login(&bob, &base, "bob", "BobPassword!2026").await;
+    login(&bob, &base, "bob", &bob_pw).await;
     let bob_home: Value = bob
         .get(format!("{base}/api/files?path=/"))
         .send()
@@ -669,12 +685,14 @@ async fn test_home_isolation_user_grants_and_public_shares() {
     );
 
     // Password-protected public share with maxDownloads = 1
+    let share_pw = random_test_secret();
+    let wrong_share_pw = random_test_secret();
     let share: Value = admin
         .post(format!("{base}/api/shares"))
         .header("X-Requested-With", "XMLHttpRequest")
         .json(&json!({
             "path": "/ProjectX/doc.txt",
-            "password": "secret-link-pw",
+            "password": &share_pw,
             "maxDownloads": 1
         }))
         .send()
@@ -698,7 +716,7 @@ async fn test_home_isolation_user_grants_and_public_shares() {
 
     assert_eq!(
         anon.post(format!("{base}/api/public/s/{token}/verify"))
-            .json(&json!({ "password": "wrong" }))
+            .json(&json!({ "password": &wrong_share_pw }))
             .send()
             .await
             .unwrap()
@@ -707,7 +725,7 @@ async fn test_home_isolation_user_grants_and_public_shares() {
     );
     assert_eq!(
         anon.post(format!("{base}/api/public/s/{token}/verify"))
-            .json(&json!({ "password": "secret-link-pw" }))
+            .json(&json!({ "password": &share_pw }))
             .send()
             .await
             .unwrap()
@@ -735,7 +753,19 @@ async fn test_home_isolation_user_grants_and_public_shares() {
 async fn test_security_hardening_regression() {
     let (base, tmp) = spawn_test_server(4).await;
     let client = new_client();
-    login(&client, &base, "admin", ADMIN_PASS).await;
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Non-UUID upload IDs are rejected with 400 Bad Request
+    assert_eq!(
+        client
+            .delete(format!("{base}/api/uploads/not-a-valid-uuid"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // 1. SPA root has CSP and Permissions-Policy headers
     let spa_resp = client.get(format!("{base}/")).send().await.unwrap();
@@ -873,6 +903,7 @@ async fn test_security_hardening_regression() {
 
     // 5. Spoofed CF-Connecting-IP / X-Forwarded-For cannot bypass rate limiter when trust_proxy=false
     let anon = new_client();
+    let bad_guess = random_test_secret();
     let mut got_429 = false;
     for i in 0..8 {
         let spoof_ip = format!("203.0.113.{}", i + 1);
@@ -884,7 +915,7 @@ async fn test_security_hardening_regression() {
             .json(&json!({
                 "providerId": "local",
                 "username": "nonexistent",
-                "password": "wrong"
+                "password": &bad_guess
             }))
             .send()
             .await
@@ -904,7 +935,7 @@ async fn test_security_hardening_regression() {
 async fn test_search_stars_recent_and_content_editor() {
     let (base, tmp) = spawn_test_server(50).await;
     let admin = new_client();
-    login(&admin, &base, "admin", ADMIN_PASS).await;
+    login(&admin, &base, "admin", admin_pass()).await;
 
     // Create nested folder structure & files
     for (p, n) in [("/", "Work"), ("/Work", "Deep")] {
@@ -1081,12 +1112,13 @@ async fn test_search_stars_recent_and_content_editor() {
     assert_eq!(preview, "# Updated by Owner");
 
     // Create bob and grant viewer -> 403, then editor -> 200
+    let bob_pw = random_test_secret();
     let bob_user: Value = admin
         .post(format!("{base}/api/admin/users"))
         .header("X-Requested-With", "XMLHttpRequest")
         .json(&json!({
             "username": "bob",
-            "password": "BobPassword!2026",
+            "password": &bob_pw,
             "displayName": "Bob",
             "role": "user"
         }))
@@ -1115,7 +1147,7 @@ async fn test_search_stars_recent_and_content_editor() {
     let gid = grant_v["id"].as_str().unwrap();
 
     let bob = new_client();
-    login(&bob, &base, "bob", "BobPassword!2026").await;
+    login(&bob, &base, "bob", &bob_pw).await;
 
     assert_eq!(
         bob.put(format!("{base}/api/files/content"))

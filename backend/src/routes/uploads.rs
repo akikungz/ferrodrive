@@ -25,8 +25,23 @@ use crate::security::path::{
 };
 use crate::state::AppState;
 
-fn upload_temp_dir(temp_dir: &Path, upload_id: &str) -> PathBuf {
-    temp_dir.join("uploads").join(upload_id)
+fn parse_upload_uuid(raw: &str) -> AppResult<Uuid> {
+    Uuid::parse_str(raw.trim()).map_err(|_| AppError::bad_request("Invalid upload session ID"))
+}
+
+fn safe_upload_temp_dir(temp_dir: &Path, upload_uuid: Uuid) -> AppResult<PathBuf> {
+    let uploads_root = temp_dir.join("uploads");
+    std::fs::create_dir_all(&uploads_root)?;
+    let uploads_canon = std::fs::canonicalize(&uploads_root)?;
+    // Reconstruct canonical hyphenated UUID string strictly from 128-bit integer value
+    let clean_segment = Uuid::from_u128(upload_uuid.as_u128())
+        .hyphenated()
+        .to_string();
+    let candidate = uploads_canon.join(clean_segment);
+    if !candidate.starts_with(&uploads_canon) {
+        return Err(AppError::forbidden("Invalid upload staging path"));
+    }
+    Ok(candidate)
 }
 
 #[derive(Deserialize)]
@@ -113,8 +128,9 @@ pub async fn init_upload(
         None
     };
 
-    let upload_id = Uuid::new_v4().to_string();
-    let dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    let upload_uuid = Uuid::new_v4();
+    let upload_id = upload_uuid.to_string();
+    let dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
     tokio::fs::create_dir_all(&dir).await?;
 
     let stored_target_dir = if virtual_prefix.is_empty() {
@@ -154,9 +170,11 @@ pub async fn upload_chunk(
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
+    let upload_uuid = parse_upload_uuid(&upload_id)?;
+    let clean_id = upload_uuid.to_string();
     let session = state
         .db
-        .get_upload_session(&upload_id)
+        .get_upload_session(&clean_id)
         .await?
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
@@ -169,7 +187,7 @@ pub async fn upload_chunk(
         return Err(AppError::bad_request("Chunk index out of bounds"));
     }
 
-    let dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    let dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
     tokio::fs::create_dir_all(&dir).await?;
     let chunk_path = dir.join(format!("chunk_{index}.part"));
     tokio::fs::write(&chunk_path, &body).await?;
@@ -192,7 +210,7 @@ pub async fn upload_chunk(
     let received_vec: Vec<usize> = received.into_iter().collect();
     let json_str = serde_json::to_string(&received_vec)
         .map_err(|e| AppError::internal(format!("Chunk tracking error: {e}")))?;
-    state.db.update_upload_chunks(&upload_id, &json_str).await?;
+    state.db.update_upload_chunks(&clean_id, &json_str).await?;
 
     Ok(Json(json!({
         "chunk": index,
@@ -206,9 +224,11 @@ pub async fn complete_upload(
     AxumPath(upload_id): AxumPath<String>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
+    let upload_uuid = parse_upload_uuid(&upload_id)?;
+    let clean_id = upload_uuid.to_string();
     let session = state
         .db
-        .get_upload_session(&upload_id)
+        .get_upload_session(&clean_id)
         .await?
         .ok_or_else(|| AppError::not_found("Upload session not found"))?;
 
@@ -254,7 +274,7 @@ pub async fn complete_upload(
     let (parent_canon, final_target, final_rel_virtual) =
         resolve_parent_and_new_name(&root_canon, &final_parent_virtual, &final_name)?;
 
-    let temp_dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
+    let temp_dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
     let assembled_path = temp_dir.join("assembled.tmp");
 
     let mut out = tokio::fs::File::create(&assembled_path).await?;
@@ -293,7 +313,8 @@ pub async fn complete_upload(
             apply_ownership(&final_target, state.config.puid, state.config.pgid);
         }
         Err(e) if is_cross_device_error(&e) => {
-            let staging_in_target = parent_canon.join(format!(".ferrodrive-tmp-{upload_id}"));
+            let staging_in_target =
+                parent_canon.join(format!(".ferrodrive-tmp-{}", Uuid::new_v4()));
             let copy_res = async {
                 let mut src = tokio::fs::File::open(&assembled_path).await?;
                 let mut dst = tokio::fs::File::create(&staging_in_target).await?;
@@ -316,7 +337,7 @@ pub async fn complete_upload(
     }
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    let _ = state.db.delete_upload_session(&upload_id).await;
+    let _ = state.db.delete_upload_session(&clean_id).await;
 
     let full_virtual = if virtual_prefix.is_empty() {
         final_rel_virtual
@@ -336,17 +357,19 @@ pub async fn cancel_upload(
     AxumPath(upload_id): AxumPath<String>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    if let Some(session) = state.db.get_upload_session(&upload_id).await? {
+    let upload_uuid = parse_upload_uuid(&upload_id)?;
+    let clean_id = upload_uuid.to_string();
+    if let Some(session) = state.db.get_upload_session(&clean_id).await? {
         if session.user_id != user.id {
             return Err(AppError::forbidden(
                 "Not authorized for this upload session",
             ));
         }
-        let _ = state.db.delete_upload_session(&upload_id).await;
-    }
-    let temp_dir = upload_temp_dir(&state.config.temp_dir, &upload_id);
-    if temp_dir.exists() {
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        let _ = state.db.delete_upload_session(&clean_id).await;
+        let temp_dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
+        if temp_dir.exists() {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        }
     }
     Ok(Json(json!({ "ok": true })))
 }

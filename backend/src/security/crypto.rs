@@ -1,10 +1,9 @@
 use std::path::Path;
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
+use aes_gcm::aead::{Aead, KeyInit, OsRng as AeadOsRng};
+use aes_gcm::{AeadCore, Aes256Gcm, Nonce};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
@@ -40,9 +39,7 @@ pub fn load_or_init_master_key(env_secret: Option<&str>, db_path: &Path) -> AppR
         let trimmed = secret.trim();
         if trimmed.len() >= 16 {
             let digest = Sha256::digest(trimmed.as_bytes());
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&digest);
-            return Ok(key);
+            return Ok(digest.into());
         }
     }
 
@@ -56,9 +53,7 @@ pub fn load_or_init_master_key(env_secret: Option<&str>, db_path: &Path) -> AppR
     if key_path.exists() {
         let raw = std::fs::read_to_string(&key_path)?;
         if let Some(bytes) = hex_decode(&raw) {
-            if bytes.len() == 32 {
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&bytes);
+            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
                 return Ok(key);
             }
         }
@@ -68,8 +63,7 @@ pub fn load_or_init_master_key(env_secret: Option<&str>, db_path: &Path) -> AppR
         )));
     }
 
-    let mut key = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut key);
+    let key: [u8; 32] = Aes256Gcm::generate_key(AeadOsRng).into();
     let encoded = hex_encode(&key);
     std::fs::write(&key_path, format!("{encoded}\n"))?;
 
@@ -90,15 +84,13 @@ pub fn load_or_init_master_key(env_secret: Option<&str>, db_path: &Path) -> AppR
 pub fn encrypt_secret(key: &[u8; 32], plaintext: &str) -> AppResult<String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| AppError::internal(format!("Cipher init error: {e}")))?;
-    let mut nonce_bytes = [0u8; 12];
-    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    let nonce = Aes256Gcm::generate_nonce(&mut AeadOsRng);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|e| AppError::internal(format!("Secret encryption failed: {e}")))?;
 
     let mut combined = Vec::with_capacity(12 + ciphertext.len());
-    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(nonce.as_slice());
     combined.extend_from_slice(&ciphertext);
     Ok(URL_SAFE_NO_PAD.encode(combined))
 }
@@ -131,8 +123,8 @@ mod tests {
 
     #[test]
     fn test_encrypt_decrypt_roundtrip_and_wrong_key() {
-        let key1 = [7u8; 32];
-        let key2 = [9u8; 32];
+        let key1: [u8; 32] = Aes256Gcm::generate_key(AeadOsRng).into();
+        let key2: [u8; 32] = Aes256Gcm::generate_key(AeadOsRng).into();
         let secret = "super-oidc-client-secret-2026!ไทย";
 
         let enc1 = encrypt_secret(&key1, secret).unwrap();
@@ -153,10 +145,9 @@ mod tests {
         let k2 = load_or_init_master_key(None, &db_path).unwrap();
         assert_eq!(k1, k2);
 
-        let env_k1 =
-            load_or_init_master_key(Some("my-very-long-env-secret-key"), &db_path).unwrap();
-        let env_k2 =
-            load_or_init_master_key(Some("my-very-long-env-secret-key"), &db_path).unwrap();
+        let env_secret = hex_encode(&Aes256Gcm::generate_key(AeadOsRng));
+        let env_k1 = load_or_init_master_key(Some(&env_secret), &db_path).unwrap();
+        let env_k2 = load_or_init_master_key(Some(&env_secret), &db_path).unwrap();
         assert_eq!(env_k1, env_k2);
         assert_ne!(env_k1, k1);
     }

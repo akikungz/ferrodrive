@@ -39,6 +39,16 @@ import type {
   ViewMode,
 } from './types';
 
+function sanitizeTheme(raw: unknown): ThemeMode {
+  if (raw === 'dark') return 'dark';
+  if (raw === 'light') return 'light';
+  return 'system';
+}
+
+function sanitizeViewMode(raw: unknown): ViewMode {
+  return raw === 'grid' ? 'grid' : 'list';
+}
+
 function applyTheme(mode: ThemeMode) {
   const root = document.documentElement;
   if (mode === 'dark') {
@@ -108,7 +118,7 @@ export default function App() {
 
 function PublicShareRoute({ token }: { token: string }) {
   useEffect(() => {
-    const saved = (localStorage.getItem('ferrodrive_theme') as ThemeMode) || 'system';
+    const saved = sanitizeTheme(localStorage.getItem('ferrodrive_theme'));
     applyTheme(saved);
   }, []);
   return <PublicShareView token={token} />;
@@ -125,11 +135,11 @@ function DriveApp() {
     userIsolationMode: 'per_user',
   });
 
-  const [theme, setTheme] = useState<ThemeMode>(
-    () => (localStorage.getItem('ferrodrive_theme') as ThemeMode) || 'system'
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    sanitizeTheme(localStorage.getItem('ferrodrive_theme'))
   );
-  const [viewMode, setViewMode] = useState<ViewMode>(
-    () => (localStorage.getItem('ferrodrive_view') as ViewMode) || 'list'
+  const [viewMode, setViewMode] = useState<ViewMode>(() =>
+    sanitizeViewMode(localStorage.getItem('ferrodrive_view'))
   );
 
   const [currentPath, setCurrentPath] = useState(() => {
@@ -207,9 +217,10 @@ function DriveApp() {
   }, []);
 
   useEffect(() => {
-    applyTheme(theme);
-    localStorage.setItem('ferrodrive_theme', theme);
-    if (theme === 'system') {
+    const safeTheme = sanitizeTheme(theme);
+    applyTheme(safeTheme);
+    localStorage.setItem('ferrodrive_theme', safeTheme);
+    if (safeTheme === 'system') {
       const mq = window.matchMedia('(prefers-color-scheme: dark)');
       const handler = () => applyTheme('system');
       mq.addEventListener('change', handler);
@@ -224,8 +235,12 @@ function DriveApp() {
         setAuthMode(res.mode);
         if (res.authenticated && res.user) {
           setUser(res.user);
-          if (res.user.preferences?.theme) setTheme(res.user.preferences.theme);
-          if (res.user.preferences?.viewMode) setViewMode(res.user.preferences.viewMode);
+          if (res.user.preferences?.theme) {
+            setTheme(sanitizeTheme(res.user.preferences.theme));
+          }
+          if (res.user.preferences?.viewMode) {
+            setViewMode(sanitizeViewMode(res.user.preferences.viewMode));
+          }
         }
       })
       .catch(() => {})
@@ -341,14 +356,16 @@ function DriveApp() {
   }, []);
 
   const handleThemeChange = (next: ThemeMode) => {
-    setTheme(next);
-    api.updatePreferences({ theme: next }).catch(() => {});
+    const safeNext = sanitizeTheme(next);
+    setTheme(safeNext);
+    api.updatePreferences({ theme: safeNext }).catch(() => {});
   };
 
   const handleViewModeChange = (next: ViewMode) => {
-    setViewMode(next);
-    localStorage.setItem('ferrodrive_view', next);
-    api.updatePreferences({ viewMode: next }).catch(() => {});
+    const safeNext = sanitizeViewMode(next);
+    setViewMode(safeNext);
+    localStorage.setItem('ferrodrive_view', safeNext);
+    api.updatePreferences({ viewMode: safeNext }).catch(() => {});
   };
 
   const handleSortChange = (field: SortField) => {
@@ -629,8 +646,12 @@ function DriveApp() {
           setAuthMode(auth.mode);
           if (auth.user) {
             setUser(auth.user);
-            if (auth.user.preferences?.theme) setTheme(auth.user.preferences.theme);
-            if (auth.user.preferences?.viewMode) setViewMode(auth.user.preferences.viewMode);
+            if (auth.user.preferences?.theme) {
+              setTheme(sanitizeTheme(auth.user.preferences.theme));
+            }
+            if (auth.user.preferences?.viewMode) {
+              setViewMode(sanitizeViewMode(auth.user.preferences.viewMode));
+            }
           }
         }}
       />
