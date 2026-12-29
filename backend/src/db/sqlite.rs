@@ -93,6 +93,7 @@ impl SqliteRepository {
                 total_size INTEGER NOT NULL,
                 total_chunks INTEGER NOT NULL,
                 received_chunks_json TEXT NOT NULL DEFAULT '[]',
+                conflict_policy TEXT NOT NULL DEFAULT 'overwrite',
                 expires_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );",
@@ -204,6 +205,15 @@ impl SqliteRepository {
         if !oidc_cols.contains("provider_id") {
             sqlx::query(
                 "ALTER TABLE oidc_states ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'default'",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+
+        let upload_cols = self.table_columns("upload_sessions").await?;
+        if !upload_cols.contains("conflict_policy") {
+            sqlx::query(
+                "ALTER TABLE upload_sessions ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'overwrite'",
             )
             .execute(&self.pool)
             .await?;
@@ -604,8 +614,8 @@ impl MetadataRepository for SqliteRepository {
 
     async fn create_upload_session(&self, upload: &UploadSession) -> AppResult<()> {
         sqlx::query(
-            "INSERT INTO upload_sessions (id, user_id, target_dir, relative_path, filename, total_size, total_chunks, received_chunks_json, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO upload_sessions (id, user_id, target_dir, relative_path, filename, total_size, total_chunks, received_chunks_json, conflict_policy, expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&upload.id)
         .bind(&upload.user_id)
@@ -615,6 +625,7 @@ impl MetadataRepository for SqliteRepository {
         .bind(upload.total_size)
         .bind(upload.total_chunks)
         .bind(&upload.received_chunks_json)
+        .bind(&upload.conflict_policy)
         .bind(&upload.expires_at)
         .execute(&self.pool)
         .await?;
@@ -635,6 +646,7 @@ impl MetadataRepository for SqliteRepository {
             total_size: r.get("total_size"),
             total_chunks: r.get("total_chunks"),
             received_chunks_json: r.get("received_chunks_json"),
+            conflict_policy: r.get("conflict_policy"),
             expires_at: r.get("expires_at"),
         }))
     }

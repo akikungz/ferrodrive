@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::auth::get_authenticated_user;
 use crate::db::UploadSession;
 use crate::error::{AppError, AppResult};
-use crate::routes::files::is_cross_device_error;
+use crate::routes::files::{is_cross_device_error, unique_numbered_name, ConflictStrategy};
 use crate::security::access::{
     ensure_not_reserved_home_name, resolve_virtual_scope, ResolvedScope, SHARED_ROOT_SEGMENT,
 };
@@ -44,6 +44,10 @@ fn safe_upload_temp_dir(temp_dir: &Path, upload_uuid: Uuid) -> AppResult<PathBuf
     Ok(candidate)
 }
 
+fn default_upload_conflict() -> ConflictStrategy {
+    ConflictStrategy::Overwrite
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitUploadPayload {
@@ -52,6 +56,8 @@ pub struct InitUploadPayload {
     pub relative_path: Option<String>,
     pub total_size: i64,
     pub total_chunks: i64,
+    #[serde(default = "default_upload_conflict")]
+    pub conflict: ConflictStrategy,
 }
 
 async fn resolve_writable_upload_target(
@@ -128,6 +134,25 @@ pub async fn init_upload(
         None
     };
 
+    if payload.conflict == ConflictStrategy::Fail {
+        let mut check_path = base_canon.clone();
+        for seg in parse_safe_segments(&rel_dir)? {
+            check_path.push(seg);
+        }
+        if let Some(ref rel) = clean_rel {
+            for seg in parse_safe_segments(rel)? {
+                check_path.push(seg);
+            }
+        } else {
+            check_path.push(&valid_name);
+        }
+        if check_path.starts_with(&base_canon) && std::fs::symlink_metadata(&check_path).is_ok() {
+            return Err(AppError::conflict(format!(
+                "\"{valid_name}\" already exists"
+            )));
+        }
+    }
+
     let upload_uuid = Uuid::new_v4();
     let upload_id = upload_uuid.to_string();
     let dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
@@ -153,6 +178,7 @@ pub async fn init_upload(
             total_size: payload.total_size,
             total_chunks: payload.total_chunks,
             received_chunks_json: "[]".to_string(),
+            conflict_policy: payload.conflict.as_str().to_string(),
             expires_at,
         })
         .await?;
@@ -190,6 +216,9 @@ pub async fn upload_chunk(
     let dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
     tokio::fs::create_dir_all(&dir).await?;
     let chunk_path = dir.join(format!("chunk_{index}.part"));
+    if !chunk_path.starts_with(&dir) {
+        return Err(AppError::forbidden("Invalid chunk path"));
+    }
     tokio::fs::write(&chunk_path, &body).await?;
 
     // Derive authoritative received chunk indices from disk so concurrent chunk uploads cannot lose updates
@@ -271,10 +300,55 @@ pub async fn complete_upload(
         (rel_target_dir.clone(), session.filename.clone())
     };
 
-    let (parent_canon, final_target, final_rel_virtual) =
+    let (parent_canon, mut final_target, mut final_rel_virtual) =
         resolve_parent_and_new_name(&root_canon, &final_parent_virtual, &final_name)?;
 
     let temp_dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
+    let conflict_strategy = ConflictStrategy::from_db(&session.conflict_policy);
+    if std::fs::symlink_metadata(&final_target).is_ok() {
+        match conflict_strategy {
+            ConflictStrategy::Fail => {
+                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                let _ = state.db.delete_upload_session(&clean_id).await;
+                return Err(AppError::conflict(format!(
+                    "\"{final_name}\" already exists"
+                )));
+            }
+            ConflictStrategy::Skip => {
+                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                let _ = state.db.delete_upload_session(&clean_id).await;
+                let full_virtual = if virtual_prefix.is_empty() {
+                    final_rel_virtual
+                } else {
+                    format!("{virtual_prefix}{final_rel_virtual}")
+                };
+                return Ok(Json(json!({
+                    "path": full_virtual,
+                    "size": 0,
+                    "skipped": true,
+                })));
+            }
+            ConflictStrategy::KeepBoth => {
+                let dedup = unique_numbered_name(&parent_canon, &final_name);
+                final_target = parent_canon.join(&dedup);
+                final_rel_virtual = if final_parent_virtual == "/" {
+                    format!("/{dedup}")
+                } else {
+                    format!("{final_parent_virtual}/{dedup}")
+                };
+            }
+            ConflictStrategy::Overwrite => {
+                if final_target.is_dir() {
+                    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                    let _ = state.db.delete_upload_session(&clean_id).await;
+                    return Err(AppError::conflict(format!(
+                        "Cannot overwrite folder \"{final_name}\" with a file"
+                    )));
+                }
+            }
+        }
+    }
+
     let assembled_path = temp_dir.join("assembled.tmp");
 
     let mut out = tokio::fs::File::create(&assembled_path).await?;

@@ -3,6 +3,14 @@ export type ViewMode = 'list' | 'grid';
 export type SortField = 'name' | 'size' | 'modified';
 export type SortOrder = 'asc' | 'desc';
 export type AccessPermission = 'owner' | 'editor' | 'viewer';
+export type ConflictStrategy = 'fail' | 'overwrite' | 'keep_both' | 'skip';
+
+export interface ConflictEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+  modifiedAt: string;
+}
 export type FileScope = 'home' | 'shared_root' | 'shared_item' | 'starred' | 'recent' | 'search' | 'trash';
 
 export type FileCategory =
@@ -262,7 +270,8 @@ export interface UploadTask {
   targetDir: string;
   relativePath?: string;
   displayName: string;
-  status: 'queued' | 'uploading' | 'assembling' | 'done' | 'error' | 'cancelled';
+  conflict?: ConflictStrategy;
+  status: 'queued' | 'uploading' | 'assembling' | 'done' | 'skipped' | 'error' | 'cancelled';
   loadedBytes: number;
   totalBytes: number;
   progress: number;

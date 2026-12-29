@@ -11,6 +11,7 @@ import { api, runChunkedUpload } from './api';
 import { AdminSettingsModal } from './components/AdminSettingsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { ConflictModal, type ConflictChoice } from './components/ConflictModal';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { ConfirmDeleteModal, TextPromptModal } from './components/DialogModals';
 import { FileGridView } from './components/FileGridView';
@@ -28,6 +29,8 @@ import type {
   AccessPermission,
   AuthMode,
   BreadcrumbItem,
+  ConflictEntry,
+  ConflictStrategy,
   FileItem,
   FileScope,
   SortField,
@@ -190,6 +193,12 @@ function DriveApp() {
   });
   const [showAdminModal, setShowAdminModal] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
+  const [conflictDialog, setConflictDialog] = useState<{
+    operation: 'upload' | 'move' | 'copy';
+    destination: string;
+    conflicts: ConflictEntry[];
+    resolve: (choice: ConflictChoice | null) => void;
+  } | null>(null);
 
   const [uploads, setUploads] = useState<UploadTask[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -482,6 +491,26 @@ function DriveApp() {
     [notify]
   );
 
+  const askConflictChoice = useCallback(
+    (
+      operation: 'upload' | 'move' | 'copy',
+      destination: string,
+      conflicts: ConflictEntry[]
+    ): Promise<ConflictChoice | null> =>
+      new Promise((resolve) => {
+        setConflictDialog({
+          operation,
+          destination,
+          conflicts,
+          resolve: (choice) => {
+            setConflictDialog(null);
+            resolve(choice);
+          },
+        });
+      }),
+    []
+  );
+
   const enqueueUploads = useCallback(
     async (entries: Array<{ file: File; relativePath?: string }>) => {
       if (entries.length === 0) return;
@@ -490,12 +519,38 @@ function DriveApp() {
         return;
       }
       const targetDir = currentPath;
-      const newTasks: UploadTask[] = entries.map((e) => ({
+      let filteredEntries = entries;
+      let conflictPolicy: ConflictStrategy = 'overwrite';
+
+      try {
+        const names = entries.map((e) => e.relativePath || e.file.name);
+        const { conflicts } = await api.checkConflicts(targetDir, names);
+        if (conflicts.length > 0) {
+          const choice = await askConflictChoice('upload', targetDir, conflicts);
+          if (!choice) return;
+          if (choice === 'skip') {
+            const conflictNames = new Set(conflicts.map((c) => c.name));
+            filteredEntries = entries.filter(
+              (e) => !conflictNames.has(e.relativePath || e.file.name)
+            );
+            notify('info', `Skipped ${entries.length - filteredEntries.length} conflicting file(s)`);
+            if (filteredEntries.length === 0) return;
+            conflictPolicy = 'skip';
+          } else {
+            conflictPolicy = choice;
+          }
+        }
+      } catch {
+        // Proceed with upload; server enforces conflict handling
+      }
+
+      const newTasks: UploadTask[] = filteredEntries.map((e) => ({
         id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
         file: e.file,
         targetDir,
         relativePath: e.relativePath,
         displayName: e.relativePath || e.file.name,
+        conflict: conflictPolicy,
         status: 'queued',
         loadedBytes: 0,
         totalBytes: e.file.size,
@@ -518,10 +573,11 @@ function DriveApp() {
           );
 
           try {
-            await runChunkedUpload({
+            const result = await runChunkedUpload({
               file: task.file,
               targetDir: task.targetDir,
               relativePath: task.relativePath,
+              conflict: task.conflict,
               signal: task.abortController.signal,
               onInit: (uploadId) => {
                 setUploads((prev) =>
@@ -537,14 +593,20 @@ function DriveApp() {
                 );
               },
             });
-            completedAny = true;
-            setUploads((prev) =>
-              prev.map((t) =>
-                t.id === task.id
-                  ? { ...t, status: 'done', progress: 100, loadedBytes: t.totalBytes }
-                  : t
-              )
-            );
+            if (result.skipped) {
+              setUploads((prev) =>
+                prev.map((t) => (t.id === task.id ? { ...t, status: 'skipped' } : t))
+              );
+            } else {
+              completedAny = true;
+              setUploads((prev) =>
+                prev.map((t) =>
+                  t.id === task.id
+                    ? { ...t, status: 'done', progress: 100, loadedBytes: t.totalBytes }
+                    : t
+                )
+              );
+            }
           } catch (err: any) {
             if (err?.name === 'AbortError') {
               setUploads((prev) =>
@@ -568,7 +630,7 @@ function DriveApp() {
         loadFiles(targetDir);
       }
     },
-    [canWrite, currentPath, loadFiles, notify]
+    [askConflictChoice, canWrite, currentPath, loadFiles, notify]
   );
 
   const handleCancelUpload = useCallback((taskId: string) => {
@@ -611,7 +673,8 @@ function DriveApp() {
         pickerState ||
         shareState.open ||
         showAdminModal ||
-        showChangePassword
+        showChangePassword ||
+        conflictDialog !== null
       ) {
         return;
       }
@@ -658,6 +721,7 @@ function DriveApp() {
     shareState.open,
     showAdminModal,
     showChangePassword,
+    conflictDialog,
     handleOpenItem,
   ]);
 
@@ -1155,17 +1219,57 @@ function DriveApp() {
           initialPath={scope === 'home' ? currentPath : '/'}
           sourcePaths={pickerState.paths}
           onConfirm={async (destination) => {
+            const candidateNames = pickerState.paths
+              .filter((p) => {
+                if (pickerState.mode !== 'move') return true;
+                const parent = p.slice(0, p.lastIndexOf('/')) || '/';
+                return parent !== destination;
+              })
+              .map((p) => p.slice(p.lastIndexOf('/') + 1))
+              .filter(Boolean);
+
+            let conflictPolicy: ConflictStrategy =
+              pickerState.mode === 'move' ? 'fail' : 'keep_both';
+            if (candidateNames.length > 0) {
+              const { conflicts } = await api.checkConflicts(destination, candidateNames);
+              if (conflicts.length > 0) {
+                const choice = await askConflictChoice(pickerState.mode, destination, conflicts);
+                if (!choice) return;
+                conflictPolicy = choice;
+              }
+            }
+
             if (pickerState.mode === 'move') {
-              await api.move(pickerState.paths, destination);
-              notify('success', `Moved ${pickerState.paths.length} item(s)`);
+              const res = await api.move(pickerState.paths, destination, conflictPolicy);
+              notify(
+                'success',
+                res.skipped
+                  ? `Moved ${res.moved} item(s), skipped ${res.skipped}`
+                  : `Moved ${res.moved} item(s)`
+              );
             } else {
-              await api.copy(pickerState.paths, destination);
-              notify('success', `Copied ${pickerState.paths.length} item(s) to My Home`);
+              const res = await api.copy(pickerState.paths, destination, conflictPolicy);
+              notify(
+                'success',
+                res.skipped
+                  ? `Copied ${res.copied} item(s), skipped ${res.skipped}`
+                  : `Copied ${res.copied} item(s) to My Home`
+              );
             }
             setSelectedPaths(new Set());
             await loadFiles(currentPath);
           }}
           onClose={() => setPickerState(null)}
+        />
+      )}
+
+      {conflictDialog && (
+        <ConflictModal
+          operation={conflictDialog.operation}
+          destination={conflictDialog.destination}
+          conflicts={conflictDialog.conflicts}
+          onResolve={conflictDialog.resolve}
+          onCancel={() => conflictDialog.resolve(null)}
         />
       )}
 

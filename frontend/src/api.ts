@@ -2,6 +2,8 @@ import type {
   AdminUserDto,
   AuthMeResponse,
   AuthProvidersResponse,
+  ConflictEntry,
+  ConflictStrategy,
   DirectoryUserDto,
   FileGrantDto,
   IdentityProviderDto,
@@ -285,17 +287,32 @@ export const api = {
     });
   },
 
-  move(sources: string[], destination: string): Promise<{ moved: number }> {
-    return request('/api/files/move', {
+  checkConflicts(destination: string, names: string[]): Promise<{ conflicts: ConflictEntry[] }> {
+    return request('/api/files/check-conflicts', {
       method: 'POST',
-      body: JSON.stringify({ sources, destination }),
+      body: JSON.stringify({ destination, names }),
     });
   },
 
-  copy(sources: string[], destination: string): Promise<{ copied: number }> {
+  move(
+    sources: string[],
+    destination: string,
+    conflict?: ConflictStrategy
+  ): Promise<{ moved: number; skipped?: number }> {
+    return request('/api/files/move', {
+      method: 'POST',
+      body: JSON.stringify({ sources, destination, conflict }),
+    });
+  },
+
+  copy(
+    sources: string[],
+    destination: string,
+    conflict?: ConflictStrategy
+  ): Promise<{ copied: number; skipped?: number }> {
     return request('/api/files/copy', {
       method: 'POST',
-      body: JSON.stringify({ sources, destination }),
+      body: JSON.stringify({ sources, destination, conflict }),
     });
   },
 
@@ -389,6 +406,7 @@ export const api = {
     relativePath?: string;
     totalSize: number;
     totalChunks: number;
+    conflict?: ConflictStrategy;
   }): Promise<{ uploadId: string; receivedChunks: number[] }> {
     return request('/api/uploads/init', {
       method: 'POST',
@@ -424,7 +442,10 @@ export const api = {
     }
   },
 
-  completeUpload(uploadId: string, signal?: AbortSignal): Promise<{ path: string; size: number }> {
+  completeUpload(
+    uploadId: string,
+    signal?: AbortSignal
+  ): Promise<{ path: string; size: number; skipped?: boolean }> {
     return request(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, {
       method: 'POST',
       signal,
@@ -523,11 +544,12 @@ export async function runChunkedUpload(params: {
   file: File;
   targetDir: string;
   relativePath?: string;
+  conflict?: ConflictStrategy;
   signal: AbortSignal;
   onInit?: (uploadId: string) => void;
   onProgress: (loadedBytes: number, totalBytes: number, status: 'uploading' | 'assembling') => void;
-}): Promise<{ path: string; size: number }> {
-  const { file, targetDir, relativePath, signal, onInit, onProgress } = params;
+}): Promise<{ path: string; size: number; skipped?: boolean }> {
+  const { file, targetDir, relativePath, conflict, signal, onInit, onProgress } = params;
   const totalSize = file.size;
   const totalChunks = totalSize === 0 ? 1 : Math.ceil(totalSize / CHUNK_SIZE);
 
@@ -537,6 +559,7 @@ export async function runChunkedUpload(params: {
     relativePath,
     totalSize,
     totalChunks,
+    conflict,
   });
 
   onInit?.(uploadId);

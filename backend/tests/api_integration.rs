@@ -1574,3 +1574,181 @@ async fn test_create_new_file_endpoint_and_permissions() {
         "ok"
     );
 }
+
+#[tokio::test]
+async fn test_conflict_resolution_upload_move_copy() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let client = new_client();
+    login(&client, &base, "admin", admin_pass()).await;
+
+    // Seed /a.txt and /Target/a.txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Target" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "a.txt", "content": "root-v1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Target", "name": "a.txt", "content": "target-v1" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // 1. check-conflicts detects a.txt and ignores missing.txt
+    let chk: Value = client
+        .post(format!("{base}/api/files/check-conflicts"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "destination": "/Target", "names": ["a.txt", "missing.txt"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chk["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(chk["conflicts"][0]["name"], "a.txt");
+
+    // 2. Upload with conflict=fail rejects immediately at init
+    assert_eq!(
+        client
+            .post(format!("{base}/api/uploads/init"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "targetDir": "/Target",
+                "filename": "a.txt",
+                "totalSize": 3,
+                "totalChunks": 1,
+                "conflict": "fail"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 3. Upload with conflict=keep_both saves as /Target/a (1).txt
+    let init: Value = client
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/Target",
+            "filename": "a.txt",
+            "totalSize": 6,
+            "totalChunks": 1,
+            "conflict": "keep_both"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let uid = init["uploadId"].as_str().unwrap();
+    assert_eq!(
+        client
+            .put(format!("{base}/api/uploads/{uid}/chunk/0"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(b"upload".to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let done: Value = client
+        .post(format!("{base}/api/uploads/{uid}/complete"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["path"], "/Target/a (1).txt");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Target/a.txt")).unwrap(),
+        "target-v1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Target/a (1).txt")).unwrap(),
+        "upload"
+    );
+
+    // 4. Copy with skip & overwrite
+    let copy_skip: Value = client
+        .post(format!("{base}/api/files/copy"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "sources": ["/a.txt"], "destination": "/Target", "conflict": "skip" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copy_skip["copied"], 0);
+    assert_eq!(copy_skip["skipped"], 1);
+
+    let copy_ow: Value = client
+        .post(format!("{base}/api/files/copy"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "sources": ["/a.txt"], "destination": "/Target", "conflict": "overwrite" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(copy_ow["copied"], 1);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("data/users/admin/Target/a.txt")).unwrap(),
+        "root-v1"
+    );
+
+    // 5. Move default fails with 409, move keep_both produces a (2).txt
+    assert_eq!(
+        client
+            .post(format!("{base}/api/files/move"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "sources": ["/a.txt"], "destination": "/Target" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mv_kb: Value = client
+        .post(format!("{base}/api/files/move"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "sources": ["/a.txt"], "destination": "/Target", "conflict": "keep_both" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mv_kb["moved"], 1);
+    assert!(tmp.path().join("data/users/admin/Target/a (2).txt").exists());
+}

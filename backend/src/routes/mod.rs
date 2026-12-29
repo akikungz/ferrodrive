@@ -117,6 +117,7 @@ pub fn build_router(state: AppState) -> Router {
             post(files::create_file).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route("/api/files/rename", post(files::rename))
+        .route("/api/files/check-conflicts", post(files::check_conflicts))
         .route("/api/files/move", post(files::move_items))
         .route("/api/files/copy", post(files::copy_items))
         .route("/api/files/download", get(files::download_file))

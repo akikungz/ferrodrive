@@ -768,10 +768,124 @@ pub async fn rename(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictStrategy {
+    Fail,
+    Overwrite,
+    KeepBoth,
+    Skip,
+}
+
+impl ConflictStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ConflictStrategy::Fail => "fail",
+            ConflictStrategy::Overwrite => "overwrite",
+            ConflictStrategy::KeepBoth => "keep_both",
+            ConflictStrategy::Skip => "skip",
+        }
+    }
+
+    pub fn from_db(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "fail" => ConflictStrategy::Fail,
+            "keep_both" => ConflictStrategy::KeepBoth,
+            "skip" => ConflictStrategy::Skip,
+            _ => ConflictStrategy::Overwrite,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CheckConflictsPayload {
+    pub destination: String,
+    pub names: Vec<String>,
+}
+
+pub async fn check_conflicts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CheckConflictsPayload>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let (base_canon, rel_dir) = match resolve_virtual_scope(&state, &user, &payload.destination)
+        .await?
+    {
+        ResolvedScope::Home { root_canon } => resolve_existing(&root_canon, &payload.destination)?,
+        ResolvedScope::SharedVirtualRoot => {
+            return Err(AppError::forbidden(
+                "Cannot write directly into Shared with me",
+            ));
+        }
+        ResolvedScope::SharedGrant {
+            grant_target_canon,
+            subpath,
+            permission,
+            ..
+        } => {
+            if !permission.can_write() {
+                return Err(AppError::forbidden(
+                    "Read-only access to this shared folder",
+                ));
+            }
+            if !grant_target_canon.is_dir() {
+                return Err(AppError::bad_request("Target is not a directory"));
+            }
+            resolve_existing(&grant_target_canon, &subpath)?
+        }
+    };
+
+    if !base_canon.is_dir() {
+        return Err(AppError::bad_request("Destination is not a directory"));
+    }
+    let _ = rel_dir;
+
+    let mut conflicts = Vec::new();
+    for raw_name in payload.names.iter().take(1_000) {
+        let Ok(segs) = parse_safe_segments(raw_name) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        let mut candidate = base_canon.clone();
+        let mut escaped = false;
+        for seg in &segs {
+            candidate.push(seg);
+            if !candidate.starts_with(&base_canon) {
+                escaped = true;
+                break;
+            }
+        }
+        if escaped {
+            continue;
+        }
+        if let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) {
+            let meta = if sym_meta.file_type().is_symlink() {
+                std::fs::metadata(&candidate).unwrap_or(sym_meta)
+            } else {
+                sym_meta
+            };
+            let is_dir = meta.is_dir();
+            conflicts.push(json!({
+                "name": raw_name,
+                "isDir": is_dir,
+                "size": if is_dir { 0 } else { meta.len() },
+                "modifiedAt": format_system_time(meta.modified()),
+            }));
+        }
+    }
+
+    Ok(Json(json!({ "conflicts": conflicts })))
+}
+
 #[derive(Deserialize)]
 pub struct MultiTargetPayload {
     pub sources: Vec<String>,
     pub destination: String,
+    #[serde(default)]
+    pub conflict: Option<ConflictStrategy>,
 }
 
 pub async fn move_items(
@@ -782,6 +896,7 @@ pub async fn move_items(
     let user = get_authenticated_user(&state, &headers).await?;
     let root = user_root_dir(&state.config, &user);
     let root_canon = ensure_root_canon(&root, state.config.puid, state.config.pgid)?;
+    let strategy = payload.conflict.unwrap_or(ConflictStrategy::Fail);
 
     let dst_scope = resolve_virtual_scope(&state, &user, &payload.destination).await?;
     if !matches!(dst_scope, ResolvedScope::Home { .. }) {
@@ -796,6 +911,7 @@ pub async fn move_items(
     }
 
     let mut moved = 0usize;
+    let mut skipped = 0usize;
     for src_rel in &payload.sources {
         let src_scope = resolve_virtual_scope(&state, &user, src_rel).await?;
         if !matches!(src_scope, ResolvedScope::Home { .. }) {
@@ -820,14 +936,60 @@ pub async fn move_items(
             ));
         }
 
-        let dst_path = dst_dir.join(&file_name);
+        let mut final_name = file_name.clone();
+        let mut dst_path = dst_dir.join(&final_name);
         if src_path == dst_path {
             continue;
         }
-        if dst_path.exists() {
-            return Err(AppError::conflict(format!(
-                "\"{file_name}\" already exists in destination"
-            )));
+        if std::fs::symlink_metadata(&dst_path).is_ok() {
+            match strategy {
+                ConflictStrategy::Fail => {
+                    return Err(AppError::conflict(format!(
+                        "\"{file_name}\" already exists in destination"
+                    )));
+                }
+                ConflictStrategy::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                ConflictStrategy::KeepBoth => {
+                    final_name = unique_numbered_name(&dst_dir, &file_name);
+                    dst_path = dst_dir.join(&final_name);
+                }
+                ConflictStrategy::Overwrite => {
+                    let src_is_dir = tokio::fs::symlink_metadata(&src_path)
+                        .await
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let dst_is_dir = tokio::fs::symlink_metadata(&dst_path)
+                        .await
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if src_is_dir != dst_is_dir {
+                        return Err(AppError::conflict(format!(
+                            "Cannot overwrite \"{file_name}\": type mismatch between file and folder"
+                        )));
+                    }
+                    let existing_virtual = if dst_virtual_dir == "/" {
+                        format!("/{final_name}")
+                    } else {
+                        format!("{dst_virtual_dir}/{final_name}")
+                    };
+                    delete_no_follow(&dst_path).await?;
+                    let _ = state
+                        .db
+                        .delete_shares_under_path(&user.id, &existing_virtual)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_grants_under_path(&user.id, &existing_virtual)
+                        .await;
+                    let _ = state
+                        .db
+                        .delete_stars_under_path(&user.id, &existing_virtual)
+                        .await;
+                }
+            }
         }
 
         move_path_safe(
@@ -839,9 +1001,9 @@ pub async fn move_items(
         )
         .await?;
         let new_virtual = if dst_virtual_dir == "/" {
-            format!("/{file_name}")
+            format!("/{final_name}")
         } else {
-            format!("{dst_virtual_dir}/{file_name}")
+            format!("{dst_virtual_dir}/{final_name}")
         };
         let _ = state
             .db
@@ -854,7 +1016,7 @@ pub async fn move_items(
         moved += 1;
     }
 
-    Ok(Json(json!({ "moved": moved })))
+    Ok(Json(json!({ "moved": moved, "skipped": skipped })))
 }
 
 pub(crate) async fn move_path_safe(
@@ -925,6 +1087,7 @@ pub async fn copy_items(
         state.config.puid,
         state.config.pgid,
     )?;
+    let strategy = payload.conflict.unwrap_or(ConflictStrategy::KeepBoth);
 
     let dst_scope = resolve_virtual_scope(&state, &user, &payload.destination).await?;
     if !matches!(dst_scope, ResolvedScope::Home { .. }) {
@@ -939,6 +1102,7 @@ pub async fn copy_items(
     }
 
     let mut copied = 0usize;
+    let mut skipped = 0usize;
     for src_rel in &payload.sources {
         // Copying FROM a shared item (even as Viewer) INTO your own Home IS allowed!
         let (src_root, src_path, is_same_home, src_virtual) =
@@ -974,7 +1138,39 @@ pub async fn copy_items(
             .and_then(|n| n.to_str())
             .ok_or_else(|| AppError::bad_request("Invalid source name"))?;
         ensure_not_reserved_home_name(&dst_virtual_dir, orig_name)?;
-        let new_name = unique_copy_name(&dst_dir, orig_name);
+
+        let direct_dst = dst_dir.join(orig_name);
+        let new_name = if std::fs::symlink_metadata(&direct_dst).is_ok() {
+            match strategy {
+                ConflictStrategy::Fail => {
+                    return Err(AppError::conflict(format!(
+                        "\"{orig_name}\" already exists in destination"
+                    )));
+                }
+                ConflictStrategy::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                ConflictStrategy::KeepBoth => unique_copy_name(&dst_dir, orig_name),
+                ConflictStrategy::Overwrite => {
+                    if src_path == direct_dst {
+                        skipped += 1;
+                        continue;
+                    }
+                    let src_is_dir = src_path.is_dir();
+                    let dst_is_dir = direct_dst.is_dir();
+                    if src_is_dir != dst_is_dir {
+                        return Err(AppError::conflict(format!(
+                            "Cannot overwrite \"{orig_name}\": type mismatch between file and folder"
+                        )));
+                    }
+                    delete_no_follow(&direct_dst).await?;
+                    orig_name.to_string()
+                }
+            }
+        } else {
+            orig_name.to_string()
+        };
         let dst_path = dst_dir.join(new_name);
 
         copy_recursive_safe(
@@ -988,7 +1184,7 @@ pub async fn copy_items(
         copied += 1;
     }
 
-    Ok(Json(json!({ "copied": copied })))
+    Ok(Json(json!({ "copied": copied, "skipped": skipped })))
 }
 
 async fn copy_recursive_safe(
@@ -1907,4 +2103,27 @@ pub async fn save_file_content(
         "size": updated_meta.len(),
         "modifiedAt": format_system_time(updated_meta.modified()),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unique_numbered_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        assert_eq!(unique_numbered_name(dir, "report.pdf"), "report.pdf");
+        std::fs::write(dir.join("report.pdf"), b"1").unwrap();
+        assert_eq!(unique_numbered_name(dir, "report.pdf"), "report (1).pdf");
+        std::fs::write(dir.join("report (1).pdf"), b"2").unwrap();
+        assert_eq!(unique_numbered_name(dir, "report.pdf"), "report (2).pdf");
+
+        std::fs::write(dir.join(".env"), b"A=1").unwrap();
+        assert_eq!(unique_numbered_name(dir, ".env"), ".env (1)");
+
+        std::fs::create_dir(dir.join("Docs")).unwrap();
+        assert_eq!(unique_numbered_name(dir, "Docs"), "Docs (1)");
+    }
 }

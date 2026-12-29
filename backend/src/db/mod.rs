@@ -91,6 +91,7 @@ pub struct UploadSession {
     pub total_size: i64,
     pub total_chunks: i64,
     pub received_chunks_json: String,
+    pub conflict_policy: String,
     pub expires_at: String,
 }
 
