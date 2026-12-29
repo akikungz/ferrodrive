@@ -2131,3 +2131,346 @@ async fn test_admin_audit_logs_and_session_revocation() {
     assert!(actions.contains(&"admin.user_create"));
     assert!(actions.contains(&"admin.session_revoke"));
 }
+
+#[tokio::test]
+async fn test_storage_map_and_duplicates() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Reserved @storage folder name cannot be created at root
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "@storage" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Create folders & files: two duplicates, one unique, one moved to trash
+    admin
+        .post(format!("{base}/api/files/mkdir"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "Projects" }))
+        .send()
+        .await
+        .unwrap();
+
+    let dup_payload = "ferrodrive-duplicate-payload-0123456789".repeat(20);
+    let unique_payload = "unique-content-code-rs";
+    let trashed_payload = "trashed-bytes-1234567890";
+
+    for (path, name, content) in [
+        ("/Projects", "copy-a.txt", dup_payload.as_str()),
+        ("/", "copy-b.txt", dup_payload.as_str()),
+        ("/Projects", "main.rs", unique_payload),
+        ("/", "old.txt", trashed_payload),
+    ] {
+        assert_eq!(
+            admin
+                .post(format!("{base}/api/files/create"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .json(&json!({ "path": path, "name": name, "content": content }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+    }
+
+    // Move /old.txt to trash so trashBytes > 0
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/files"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "paths": ["/old.txt"], "permanent": false }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Check /api/files/storage-map
+    let map_res: Value = admin
+        .get(format!("{base}/api/files/storage-map?path=/&depth=3"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_home = (dup_payload.len() * 2 + unique_payload.len()) as u64;
+    assert_eq!(map_res["totalBytes"].as_u64().unwrap(), expected_home);
+    assert_eq!(map_res["fileCount"].as_u64().unwrap(), 3);
+    assert_eq!(
+        map_res["quota"]["homeBytes"].as_u64().unwrap(),
+        expected_home
+    );
+    assert_eq!(
+        map_res["quota"]["trashBytes"].as_u64().unwrap(),
+        trashed_payload.len() as u64
+    );
+    assert_eq!(
+        map_res["quota"]["usedBytes"].as_u64().unwrap(),
+        expected_home + trashed_payload.len() as u64
+    );
+    assert!(map_res["quota"]["totalBytes"].as_u64().unwrap() > 0);
+    assert!(map_res["largestFiles"].as_array().unwrap().len() == 3);
+    let cats = map_res["categories"].as_array().unwrap();
+    let code_bytes = cats.iter().find(|c| c["id"] == "code").unwrap()["bytes"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(code_bytes, unique_payload.len() as u64);
+
+    // Check /api/files/duplicates
+    let dup_res: Value = admin
+        .get(format!("{base}/api/files/duplicates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let groups = dup_res["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]["wastedBytes"].as_u64().unwrap(),
+        dup_payload.len() as u64
+    );
+    assert_eq!(
+        dup_res["totalWastedBytes"].as_u64().unwrap(),
+        dup_payload.len() as u64
+    );
+    assert_eq!(groups[0]["files"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_public_file_drop_upload_only_share() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create a drop folder containing a private existing file
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "DropBox" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(
+                &json!({ "path": "/DropBox", "name": "existing.txt", "content": "secret-original" })
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Reject mode="upload" on a file
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/shares"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/DropBox/existing.txt", "mode": "upload" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Create password-protected upload-only share link on /DropBox
+    let share_pw = random_test_secret();
+    let created: Value = admin
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/DropBox",
+            "mode": "upload",
+            "password": &share_pw
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["mode"], "upload");
+    let token = created["token"].as_str().unwrap().to_string();
+
+    let anon = new_client();
+    // Unauthenticated metadata requires password
+    let locked: Value = anon
+        .get(format!("{base}/api/public/s/{token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(locked["requiresPassword"], true);
+    assert_eq!(locked["mode"], "upload");
+
+    // Upload before unlock fails with 401
+    assert_eq!(
+        anon.post(format!("{base}/api/public/s/{token}/uploads/init"))
+            .json(&json!({ "filename": "a.txt", "totalSize": 3, "totalChunks": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Wrong password fails
+    assert_eq!(
+        anon.post(format!("{base}/api/public/s/{token}/verify"))
+            .json(&json!({ "password": "wrong-password" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Correct password unlocks
+    assert_eq!(
+        anon.post(format!("{base}/api/public/s/{token}/verify"))
+            .json(&json!({ "password": &share_pw }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Unlocked GET never leaks existing.txt
+    let unlocked: Value = anon
+        .get(format!("{base}/api/public/s/{token}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unlocked["mode"], "upload");
+    assert_eq!(unlocked["items"].as_array().unwrap().len(), 0);
+    assert!(!unlocked.to_string().contains("existing.txt"));
+
+    // Download endpoint is forbidden on upload-only links
+    assert_eq!(
+        anon.get(format!("{base}/api/public/s/{token}/download"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Upload a file with the SAME name ("existing.txt") -> KeepBoth preserves original!
+    let dropped_bytes = b"anonymous-drop-content";
+    let init_res: Value = anon
+        .post(format!("{base}/api/public/s/{token}/uploads/init"))
+        .json(&json!({
+            "filename": "existing.txt",
+            "totalSize": dropped_bytes.len(),
+            "totalChunks": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = init_res["uploadId"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        anon.put(format!("{base}/api/public/s/{token}/uploads/{id}/chunk/0"))
+            .body(dropped_bytes.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let done_res: Value = anon
+        .post(format!("{base}/api/public/s/{token}/uploads/{id}/complete"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done_res["name"], "existing (1).txt");
+
+    // Verify original file is untouched and dropped file is present
+    let orig_text = admin
+        .get(format!(
+            "{base}/api/files/preview?path=/DropBox/existing.txt"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(orig_text, "secret-original");
+
+    let dropped_text = admin
+        .get(format!(
+            "{base}/api/files/preview?path=/DropBox/existing%20(1).txt"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(dropped_text, "anonymous-drop-content");
+
+    // Owner quota enforcement returns 507 on public file drop init
+    admin
+        .put(format!("{base}/api/admin/settings"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "appName": "Ferrodrive",
+            "appBaseUrl": "",
+            "localAuthEnabled": true,
+            "allowPublicShares": true,
+            "trashRetentionDays": 30,
+            "defaultQuotaBytes": 50
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        anon.post(format!("{base}/api/public/s/{token}/uploads/init"))
+            .json(&json!({
+                "filename": "too-big.bin",
+                "totalSize": 100,
+                "totalChunks": 1
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+}

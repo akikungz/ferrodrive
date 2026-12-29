@@ -2,6 +2,12 @@ import { Check, MoreHorizontal, Star } from 'lucide-react';
 import { useState } from 'react';
 import { api, formatBytes } from '../api';
 import type { FileItem } from '../types';
+import {
+  DRAG_MOVE_MIME,
+  isInternalDrag,
+  isInvalidDropTarget,
+  readDraggedPaths,
+} from '../utils/dragMove';
 import { FileIcon } from './FileIcon';
 
 interface FileGridViewProps {
@@ -12,6 +18,8 @@ interface FileGridViewProps {
   onToggleStar?: (item: FileItem) => void;
   onContextMenu: (e: React.MouseEvent, item: FileItem) => void;
   showParentPath?: boolean;
+  canMove?: boolean;
+  onDropMove?: (sources: string[], targetDir: string) => void;
 }
 
 function GridThumbnail({ item }: { item: FileItem }) {
@@ -48,19 +56,68 @@ export function FileGridView({
   onToggleStar,
   onContextMenu,
   showParentPath = false,
+  canMove = false,
+  onDropMove,
 }: FileGridViewProps) {
+  const [draggingPath, setDraggingPath] = useState<string | null>(null);
+  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
+
   return (
     <div className="p-3 sm:p-5 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
       {items.map((item) => {
         const isSelected = selectedPaths.has(item.path);
+        const isDropTarget = dropTargetPath === item.path;
+        const isDragged = draggingPath === item.path;
         return (
           <div
             key={item.path}
+            draggable={canMove}
+            onDragStart={(e) => {
+              if (!canMove) return;
+              const dragPaths = selectedPaths.has(item.path)
+                ? Array.from(selectedPaths)
+                : [item.path];
+              e.dataTransfer.setData(DRAG_MOVE_MIME, JSON.stringify(dragPaths));
+              e.dataTransfer.effectAllowed = 'move';
+              setDraggingPath(item.path);
+            }}
+            onDragEnd={() => {
+              setDraggingPath(null);
+              setDropTargetPath(null);
+            }}
+            onDragOver={(e) => {
+              if (!canMove || !item.isDir || !isInternalDrag(e.dataTransfer)) return;
+              if (draggingPath && isInvalidDropTarget(draggingPath, item.path)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              e.dataTransfer.dropEffect = 'move';
+              if (dropTargetPath !== item.path) setDropTargetPath(item.path);
+            }}
+            onDragLeave={() => {
+              if (dropTargetPath === item.path) setDropTargetPath(null);
+            }}
+            onDrop={(e) => {
+              if (!canMove || !item.isDir || !isInternalDrag(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setDropTargetPath(null);
+              setDraggingPath(null);
+              const sources = readDraggedPaths(e.dataTransfer).filter(
+                (s) => !isInvalidDropTarget(s, item.path)
+              );
+              if (sources.length > 0 && onDropMove) {
+                onDropMove(sources, item.path);
+              }
+            }}
             onClick={(e) => onToggleSelect(item.path, e)}
             onDoubleClick={() => onOpenItem(item)}
             onContextMenu={(e) => onContextMenu(e, item)}
             className={`group relative rounded-xl border overflow-hidden select-none cursor-pointer transition-all ${
-              isSelected
+              isDragged ? 'opacity-50' : ''
+            } ${
+              isDropTarget
+                ? 'border-blue-500 bg-blue-500/10 ring-2 ring-blue-500'
+                : isSelected
                 ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30 ring-2 ring-blue-500/30'
                 : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-zinc-300 dark:hover:border-zinc-700 hover:shadow-sm'
             }`}

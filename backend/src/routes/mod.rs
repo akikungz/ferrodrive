@@ -3,6 +3,7 @@ pub mod auth;
 pub mod files;
 pub mod grants;
 pub mod shares;
+pub mod storage;
 pub mod thumbnails;
 pub mod trash;
 pub mod uploads;
@@ -43,6 +44,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/public/s/{token}/verify",
             post(shares::verify_public_share),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/init",
+            post(shares::init_public_upload),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -131,6 +136,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/files/download", get(files::download_file))
         .route("/api/files/preview", get(files::preview_file))
         .route("/api/files/thumbnail", get(thumbnails::get_thumbnail))
+        .route("/api/files/storage-map", get(storage::get_storage_map))
+        .route("/api/files/duplicates", get(storage::get_duplicates))
         .route("/api/files/zip", post(files::download_zip))
         .route(
             "/api/trash",
@@ -154,6 +161,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/public/s/{token}/download",
             get(shares::download_public_share),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/{upload_id}/chunk/{index}",
+            put(shares::upload_public_chunk).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/{upload_id}/complete",
+            post(shares::complete_public_upload),
+        )
+        .route(
+            "/api/public/s/{token}/uploads/{upload_id}",
+            delete(shares::cancel_public_upload),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),

@@ -1,7 +1,7 @@
 # ==============================================================================
 # Stage 1: Build React + Vite + Tailwind frontend
 # ==============================================================================
-FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
@@ -10,17 +10,28 @@ COPY frontend/ ./
 RUN npm run build
 
 # ==============================================================================
-# Stage 2: Build Rust backend with embedded frontend assets
+# Stage 2: Build Rust backend with cached dependency layer
 # ==============================================================================
 FROM rust:1-bookworm AS backend-builder
 
-WORKDIR /app
+WORKDIR /app/backend
+COPY backend/Cargo.toml backend/Cargo.lock ./
+
+# Pre-compile and cache external Cargo dependencies in a dedicated Docker layer.
+# Only invalidated when Cargo.toml or Cargo.lock changes.
+RUN mkdir -p src && \
+    printf 'fn main() {}\n' > src/main.rs && \
+    touch src/lib.rs && \
+    cargo build --release --locked && \
+    rm -rf src
+
 # Copy built frontend into ../frontend/dist relative to backend/
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
-COPY backend/ /app/backend/
+COPY backend/src /app/backend/src
 
-WORKDIR /app/backend
-RUN cargo build --release --locked || cargo build --release
+# Touch entrypoints so Cargo recompiles the ferrodrive crate against cached deps
+RUN touch src/main.rs src/lib.rs && \
+    cargo build --release --locked
 
 # ==============================================================================
 # Stage 3: Minimal runtime image

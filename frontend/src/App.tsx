@@ -15,6 +15,7 @@ import { ConflictModal, type ConflictChoice } from './components/ConflictModal';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { ConfirmDeleteModal, TextPromptModal } from './components/DialogModals';
 import { FileGridView } from './components/FileGridView';
+import { isInternalDrag, isInvalidDropTarget, parentOfPath } from './utils/dragMove';
 import { FileListView } from './components/FileListView';
 import { FolderPickerModal } from './components/FolderPickerModal';
 import { LoginView } from './components/LoginView';
@@ -23,6 +24,7 @@ import { PublicShareView } from './components/PublicShareView';
 import { ShareModal } from './components/ShareModal';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
+import { StorageView } from './components/StorageView';
 import { TrashView } from './components/TrashView';
 import { UploadTray } from './components/UploadTray';
 import type {
@@ -215,6 +217,7 @@ function DriveApp() {
     scope !== 'recent' &&
     scope !== 'search' &&
     scope !== 'trash' &&
+    scope !== 'storage' &&
     (permission === 'owner' || permission === 'editor');
   const canEditPreview =
     previewItem !== null &&
@@ -273,7 +276,13 @@ function DriveApp() {
       try {
         const trimmedSearch = search.trim();
         let res;
-        if (recursiveSearch && trimmedSearch && pathToLoad !== '/@shared' && pathToLoad !== '/@trash') {
+        if (
+          recursiveSearch &&
+          trimmedSearch &&
+          pathToLoad !== '/@shared' &&
+          pathToLoad !== '/@trash' &&
+          pathToLoad !== '/@storage'
+        ) {
           const searchBase =
             pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
           const sres = await api.searchFiles(trimmedSearch, searchBase);
@@ -285,6 +294,22 @@ function DriveApp() {
           ]);
           setItems(sres.items);
           setStorage(sres.storage);
+          return;
+        }
+        if (pathToLoad === '/@storage') {
+          const sres = await api.getStorageMap('/', 1);
+          setCurrentPath('/@storage');
+          setScope('storage');
+          setPermission('owner');
+          setBreadcrumbs([
+            { name: 'My Home', path: '/' },
+            { name: 'Storage', path: '/@storage' },
+          ]);
+          setItems([]);
+          setStorage(sres.quota);
+          const url = new URL(window.location.href);
+          url.searchParams.set('path', '/@storage');
+          window.history.replaceState({}, '', url.toString());
           return;
         }
         if (pathToLoad === '/@trash') {
@@ -730,6 +755,44 @@ function DriveApp() {
     ? previewableItems.findIndex((i) => i.path === previewItem.path)
     : -1;
 
+  const handleDropMove = useCallback(
+    async (rawSources: string[], destination: string) => {
+      if (scope !== 'home') return;
+      const validSources = rawSources.filter((s) => !isInvalidDropTarget(s, destination));
+      if (validSources.length === 0) return;
+
+      const candidateNames = validSources
+        .filter((p) => parentOfPath(p) !== destination)
+        .map((p) => p.slice(p.lastIndexOf('/') + 1))
+        .filter(Boolean);
+
+      let conflictPolicy: ConflictStrategy = 'fail';
+      try {
+        if (candidateNames.length > 0) {
+          const { conflicts } = await api.checkConflicts(destination, candidateNames);
+          if (conflicts.length > 0) {
+            const choice = await askConflictChoice('move', destination, conflicts);
+            if (!choice) return;
+            conflictPolicy = choice;
+          }
+        }
+        const res = await api.move(validSources, destination, conflictPolicy);
+        notify(
+          'success',
+          res.skipped
+            ? `Moved ${res.moved} item(s), skipped ${res.skipped}`
+            : `Moved ${res.moved} item(s)`
+        );
+        setSelectedPaths(new Set());
+        await loadFiles(currentPath);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Move failed';
+        notify('error', msg);
+      }
+    },
+    [askConflictChoice, currentPath, loadFiles, notify, scope]
+  );
+
   if (authLoading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 text-zinc-500 gap-2">
@@ -762,17 +825,17 @@ function DriveApp() {
     <div
       className="min-h-screen flex flex-col bg-zinc-50 dark:bg-zinc-950 relative"
       onDragEnter={(e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current++;
         setIsDragging(true);
       }}
       onDragOver={(e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
       }}
       onDragLeave={(e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current--;
         if (dragDepthRef.current <= 0) {
@@ -781,7 +844,7 @@ function DriveApp() {
         }
       }}
       onDrop={async (e) => {
-        if (!canWrite || !e.dataTransfer.types.includes('Files')) return;
+        if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
         dragDepthRef.current = 0;
         setIsDragging(false);
@@ -876,7 +939,7 @@ function DriveApp() {
             onRefresh={() => loadFiles(currentPath)}
             loading={loadingFiles}
             itemCount={scope === 'trash' ? trashItems.length : items.length}
-            selectedCount={scope === 'trash' ? 0 : selectedItems.length}
+            selectedCount={scope === 'trash' || scope === 'storage' ? 0 : selectedItems.length}
             onClearSelection={() => setSelectedPaths(new Set())}
             onDownloadSelected={() => handleDownloadPaths(selectedItems)}
             onShareSelected={() => {
@@ -892,6 +955,7 @@ function DriveApp() {
               if (selectedItems[0]) setRenameTarget(selectedItems[0]);
             }}
             onDeleteSelected={() => setDeleteTargets(selectedItems)}
+            onDropMove={scope === 'home' ? handleDropMove : undefined}
           />
 
           <main
@@ -905,7 +969,20 @@ function DriveApp() {
               setContextMenu({ x: e.clientX, y: e.clientY, item: null });
             }}
           >
-            {scope === 'trash' ? (
+            {scope === 'storage' ? (
+              <StorageView
+                storage={storage}
+                onNavigate={navigate}
+                onOpenTrash={() => navigate('/@trash')}
+                onRefreshStorage={() => {
+                  api
+                    .getStorageMap('/', 1)
+                    .then((res) => setStorage(res.quota))
+                    .catch(() => {});
+                }}
+                onNotify={notify}
+              />
+            ) : scope === 'trash' ? (
               <TrashView
                 items={trashItems}
                 retentionDays={trashRetentionDays}
@@ -1019,6 +1096,8 @@ function DriveApp() {
                   setContextMenu({ x: e.clientX, y: e.clientY, item });
                 }}
                 readOnly={false}
+                canMove={scope === 'home'}
+                onDropMove={handleDropMove}
               />
             ) : (
               <FileGridView
@@ -1028,6 +1107,8 @@ function DriveApp() {
                 onOpenItem={handleOpenItem}
                 onToggleStar={handleToggleStar}
                 showParentPath={scope === 'search' || scope === 'recent' || scope === 'starred'}
+                canMove={scope === 'home'}
+                onDropMove={handleDropMove}
                 onContextMenu={(e, item) => {
                   e.preventDefault();
                   e.stopPropagation();

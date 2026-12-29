@@ -5,6 +5,7 @@ import {
   Link2,
   PanelLeftClose,
   PanelLeftOpen,
+  PieChart,
   Star,
   Trash2,
   Users,
@@ -92,6 +93,16 @@ export function Sidebar({
       },
     },
     {
+      id: 'storage',
+      label: 'Storage',
+      icon: PieChart,
+      active: scope === 'storage',
+      onClick: () => {
+        onNavigate('/@storage');
+        onCloseMobile();
+      },
+    },
+    {
       id: 'shares',
       label: 'Share Links',
       icon: Link2,
@@ -105,32 +116,29 @@ export function Sidebar({
 
   const hasQuota = storage?.quotaBytes != null && storage.quotaBytes > 0;
   const usedBytes = storage?.usedBytes ?? 0;
-  const usedPercent = hasQuota
+  const quotaPercent = hasQuota
     ? Math.min(100, Math.max(0, (usedBytes / storage!.quotaBytes!) * 100))
-    : storage && storage.totalBytes > 0
-    ? Math.min(
-        100,
-        Math.max(2, ((storage.totalBytes - storage.freeBytes) / storage.totalBytes) * 100)
-      )
     : 0;
-  const barColor =
-    hasQuota && usedPercent >= 95
+  const quotaBarColor =
+    quotaPercent >= 95
       ? 'bg-red-500'
-      : hasQuota && usedPercent >= 80
+      : quotaPercent >= 80
       ? 'bg-amber-500'
       : 'bg-blue-500';
-  const footerLabel = hasQuota
-    ? `${formatBytes(usedBytes)} of ${formatBytes(storage!.quotaBytes!)}`
-    : storage && storage.totalBytes > 0
-    ? `${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}`
-    : '';
-  const footerTooltip = hasQuota
-    ? `Quota: ${formatBytes(usedBytes)} used of ${formatBytes(storage!.quotaBytes!)}`
-    : storage && storage.totalBytes > 0
-    ? `${formatBytes(storage.freeBytes)} free of ${formatBytes(storage.totalBytes)}${
-        storage.usedBytes != null ? ` · Your usage: ${formatBytes(storage.usedBytes)}` : ''
-      }`
-    : '';
+  const diskTotal = storage?.totalBytes ?? 0;
+  const diskFree = storage?.freeBytes ?? 0;
+  const diskPercent =
+    diskTotal > 0 ? Math.min(100, Math.max(2, ((diskTotal - diskFree) / diskTotal) * 100)) : 0;
+  const footerTooltip = [
+    hasQuota
+      ? `My Quota: ${formatBytes(usedBytes)} / ${formatBytes(storage!.quotaBytes!)}`
+      : `My Usage: ${formatBytes(usedBytes)} (Unlimited)`,
+    diskTotal > 0
+      ? `Shared Storage: ${formatBytes(diskFree)} free of ${formatBytes(diskTotal)}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   const renderContent = (isCollapsed: boolean, isMobile = false) => (
     <div className="h-full flex flex-col py-2.5 px-2 select-none">
@@ -195,29 +203,67 @@ export function Sidebar({
         ))}
       </nav>
 
-      {/* Subtle single-line storage / quota footer */}
-      {storage && (hasQuota || storage.totalBytes > 0) && (
+      {/* Dual storage footer: ALWAYS shows personal usage/quota AND shared storage */}
+      {storage && (hasQuota || diskTotal > 0 || storage.usedBytes != null) && (
         <div className="pt-2 mt-2 border-t border-zinc-200/80 dark:border-zinc-800/80 px-1.5">
-          {isCollapsed ? (
-            <div
-              className="flex justify-center py-1 text-zinc-400 dark:text-zinc-500"
-              title={footerTooltip}
-            >
-              <HardDrive className="w-4 h-4" />
-            </div>
-          ) : (
-            <div className="px-1 py-1" title={footerTooltip}>
-              <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden mb-1.5">
-                <div
-                  className={`h-full rounded-full ${barColor}`}
-                  style={{ width: `${usedPercent}%` }}
-                />
+          <button
+            type="button"
+            onClick={() => {
+              onNavigate('/@storage');
+              onCloseMobile();
+            }}
+            title={footerTooltip}
+            className="w-full text-left rounded-lg px-1.5 py-1.5 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors"
+          >
+            {isCollapsed ? (
+              <div className="flex justify-center py-0.5 text-zinc-400 dark:text-zinc-500">
+                <HardDrive className="w-4 h-4" />
               </div>
-              <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate tabular-nums">
-                {footerLabel}
+            ) : (
+              <div className="space-y-2">
+                {/* Personal Usage / Quota */}
+                <div>
+                  <div className="flex items-center justify-between text-[10px] text-zinc-500 dark:text-zinc-400 mb-0.5">
+                    <span className="font-medium">My usage</span>
+                    {!hasQuota && (
+                      <span className="text-emerald-600 dark:text-emerald-400">Unlimited</span>
+                    )}
+                  </div>
+                  {hasQuota && (
+                    <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden mb-1">
+                      <div
+                        className={`h-full rounded-full ${quotaBarColor}`}
+                        style={{ width: `${quotaPercent}%` }}
+                      />
+                    </div>
+                  )}
+                  <div className="text-[11px] text-zinc-700 dark:text-zinc-300 truncate tabular-nums">
+                    {hasQuota
+                      ? `${formatBytes(usedBytes)} / ${formatBytes(storage.quotaBytes!)}`
+                      : `${formatBytes(usedBytes)} used`}
+                  </div>
+                </div>
+
+                {/* Shared Storage / Host Volume */}
+                {diskTotal > 0 && (
+                  <div>
+                    <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 mb-0.5">
+                      Shared storage
+                    </div>
+                    <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden mb-1">
+                      <div
+                        className="h-full rounded-full bg-slate-500 dark:bg-slate-400"
+                        style={{ width: `${diskPercent}%` }}
+                      />
+                    </div>
+                    <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate tabular-nums">
+                      {formatBytes(diskFree)} free / {formatBytes(diskTotal)}
+                    </div>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            )}
+          </button>
         </div>
       )}
     </div>

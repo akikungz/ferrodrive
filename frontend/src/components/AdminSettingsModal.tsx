@@ -100,6 +100,10 @@ export function AdminSettingsModal({
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const [users, setUsers] = useState<AdminUserDto[]>([]);
+  const [editingQuotaUserId, setEditingQuotaUserId] = useState<string | null>(null);
+  const [quotaMode, setQuotaMode] = useState<'default' | 'unlimited' | 'custom'>('default');
+  const [quotaValue, setQuotaValue] = useState('1');
+  const [quotaUnit, setQuotaUnit] = useState<'MB' | 'GB'>('GB');
   const [showNewUser, setShowNewUser] = useState(false);
   const [newUser, setNewUser] = useState({
     username: '',
@@ -1124,41 +1128,122 @@ export function AdminSettingsModal({
                             /users/{u.rootFolder}
                           </td>
                           <td className="py-2.5 px-3 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const raw = window.prompt(
-                                  `Set storage quota for "${u.username}" in MB (blank = system default, 0 = unlimited):`,
-                                  u.quotaBytes == null
-                                    ? ''
-                                    : u.quotaBytes === 0
-                                    ? '0'
-                                    : String(Math.round(u.quotaBytes / (1024 * 1024)))
+                            {(() => {
+                              const used = u.usedBytes ?? 0;
+                              const eff = u.effectiveQuotaBytes && u.effectiveQuotaBytes > 0 ? u.effectiveQuotaBytes : null;
+                              const pct = eff ? Math.min(100, Math.max(0, (used / eff) * 100)) : 0;
+                              const barColor = pct >= 95 ? 'bg-red-500' : pct >= 80 ? 'bg-amber-500' : 'bg-blue-500';
+                              if (editingQuotaUserId === u.id) {
+                                return (
+                                  <div className="p-2 rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50/40 dark:bg-blue-950/20 space-y-1.5 min-w-[200px]">
+                                    <select
+                                      aria-label={`Quota mode for ${u.username}`}
+                                      value={quotaMode}
+                                      onChange={(e) => setQuotaMode(e.target.value as 'default' | 'unlimited' | 'custom')}
+                                      className="w-full h-7 px-1.5 text-[11px] rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                                    >
+                                      <option value="default">Use System Default</option>
+                                      <option value="unlimited">Unlimited</option>
+                                      <option value="custom">Custom Limit</option>
+                                    </select>
+                                    {quotaMode === 'custom' && (
+                                      <div className="flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min="1"
+                                          step="any"
+                                          aria-label={`Quota value for ${u.username}`}
+                                          value={quotaValue}
+                                          onChange={(e) => setQuotaValue(e.target.value)}
+                                          className="w-20 h-7 px-1.5 text-[11px] rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 tabular-nums"
+                                        />
+                                        <select
+                                          aria-label={`Quota unit for ${u.username}`}
+                                          value={quotaUnit}
+                                          onChange={(e) => setQuotaUnit(e.target.value as 'MB' | 'GB')}
+                                          className="h-7 px-1.5 text-[11px] rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                                        >
+                                          <option value="MB">MB</option>
+                                          <option value="GB">GB</option>
+                                        </select>
+                                      </div>
+                                    )}
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (quotaMode === 'default') {
+                                            await handleUpdateUser(u.id, { clearQuota: true });
+                                          } else if (quotaMode === 'unlimited') {
+                                            await handleUpdateUser(u.id, { quotaBytes: 0 });
+                                          } else {
+                                            const n = Number(quotaValue.trim());
+                                            if (!Number.isFinite(n) || n <= 0) {
+                                              onNotify('error', 'Enter a positive quota size');
+                                              return;
+                                            }
+                                            const mult = quotaUnit === 'GB' ? 1024 * 1024 * 1024 : 1024 * 1024;
+                                            await handleUpdateUser(u.id, { quotaBytes: Math.round(n * mult) });
+                                          }
+                                          setEditingQuotaUserId(null);
+                                        }}
+                                        className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingQuotaUserId(null)}
+                                        className="px-2 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 text-[11px]"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  </div>
                                 );
-                                if (raw === null) return;
-                                const trimmed = raw.trim();
-                                if (trimmed === '') {
-                                  handleUpdateUser(u.id, { clearQuota: true });
-                                } else {
-                                  const mb = Number(trimmed);
-                                  if (Number.isFinite(mb) && mb >= 0) {
-                                    handleUpdateUser(u.id, {
-                                      quotaBytes: Math.round(mb * 1024 * 1024),
-                                    });
-                                  }
-                                }
-                              }}
-                              className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 tabular-nums"
-                              title="Click to edit storage quota"
-                            >
-                              <span>{formatBytes(u.usedBytes ?? 0)}</span>
-                              <span className="text-zinc-400">/</span>
-                              <span>
-                                {u.effectiveQuotaBytes && u.effectiveQuotaBytes > 0
-                                  ? formatBytes(u.effectiveQuotaBytes)
-                                  : 'Unlimited'}
-                              </span>
-                            </button>
+                              }
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingQuotaUserId(u.id);
+                                    if (u.quotaBytes == null) {
+                                      setQuotaMode('default');
+                                      setQuotaValue('1');
+                                      setQuotaUnit('GB');
+                                    } else if (u.quotaBytes === 0) {
+                                      setQuotaMode('unlimited');
+                                      setQuotaValue('1');
+                                      setQuotaUnit('GB');
+                                    } else {
+                                      setQuotaMode('custom');
+                                      const gb = u.quotaBytes / (1024 * 1024 * 1024);
+                                      if (gb >= 1 && Number.isInteger(Math.round(gb * 10) / 10)) {
+                                        setQuotaValue(String(Math.round(gb * 10) / 10));
+                                        setQuotaUnit('GB');
+                                      } else {
+                                        setQuotaValue(String(Math.max(1, Math.round(u.quotaBytes / (1024 * 1024)))));
+                                        setQuotaUnit('MB');
+                                      }
+                                    }
+                                  }}
+                                  className="text-left group min-w-[130px] rounded px-1.5 py-1 border border-transparent hover:border-zinc-200 dark:hover:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/60 transition-colors"
+                                  title="Click to edit storage quota"
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-[11px] font-medium tabular-nums">
+                                    <span>{formatBytes(used)}</span>
+                                    <span className="text-zinc-400">
+                                      {eff ? `/ ${formatBytes(eff)}` : 'Unlimited'}
+                                    </span>
+                                  </div>
+                                  {eff && (
+                                    <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden mt-1">
+                                      <div className={`h-full rounded-full ${barColor}`} style={{ width: `${pct}%` }} />
+                                    </div>
+                                  )}
+                                </button>
+                              );
+                            })()}
                           </td>
                           <td className="py-2.5 px-3">
                             <select

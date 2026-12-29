@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
   ChevronRight,
   Cloud,
   Download,
@@ -8,6 +9,7 @@ import {
   Home,
   Loader2,
   Lock,
+  UploadCloud,
 } from 'lucide-react';
 import { api, formatBytes, formatDate } from '../api';
 import type { FileItem, PublicShareResponse } from '../types';
@@ -30,6 +32,55 @@ export function PublicShareView({ token }: PublicShareViewProps) {
   const [pwError, setPwError] = useState<string | null>(null);
 
   const [previewItem, setPreviewItem] = useState<FileItem | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [dropActive, setDropActive] = useState(false);
+  const [dropItems, setDropItems] = useState<
+    Array<{
+      id: string;
+      name: string;
+      size: number;
+      progress: number;
+      status: 'uploading' | 'done' | 'error';
+      savedName?: string;
+      error?: string;
+    }>
+  >([]);
+
+  const handleDropFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    for (const file of files) {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      setDropItems((prev) => [
+        { id, name: file.name, size: file.size, progress: 0, status: 'uploading' },
+        ...prev,
+      ]);
+      try {
+        const res = await api.publicFileDropUpload({
+          token,
+          file,
+          onProgress: (loaded, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 100;
+            setDropItems((prev) =>
+              prev.map((item) => (item.id === id ? { ...item, progress: pct } : item))
+            );
+          },
+        });
+        setDropItems((prev) =>
+          prev.map((item) =>
+            item.id === id
+              ? { ...item, status: 'done', progress: 100, savedName: res.name }
+              : item
+          )
+        );
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Upload failed';
+        setDropItems((prev) =>
+          prev.map((item) => (item.id === id ? { ...item, status: 'error', error: msg } : item))
+        );
+      }
+    }
+  };
 
   const loadShare = useCallback(
     async (targetSubpath = '/') => {
@@ -110,7 +161,7 @@ export function PublicShareView({ token }: PublicShareViewProps) {
           <span className="text-sm text-zinc-600 dark:text-zinc-300 truncate">{data.name}</span>
         </div>
 
-        {!data.requiresPassword && (
+        {!data.requiresPassword && data.mode !== 'upload' && (
           <a
             href={api.publicShareDownloadUrl(token, subpath)}
             className="h-9 px-3.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-medium flex items-center gap-1.5 shrink-0"
@@ -160,6 +211,107 @@ export function PublicShareView({ token }: PublicShareViewProps) {
                 Unlock
               </button>
             </form>
+          </div>
+        ) : data.mode === 'upload' ? (
+          <div className="flex-1 flex items-center justify-center p-4">
+            <div className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-6 sm:p-8 shadow-lg space-y-5">
+              <div className="text-center">
+                <div className="w-14 h-14 rounded-2xl bg-indigo-100 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center mx-auto mb-3">
+                  <UploadCloud className="w-7 h-7" />
+                </div>
+                <h1 className="text-lg font-semibold break-all">Upload files to &ldquo;{data.name}&rdquo;</h1>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+                  This is an upload-only file drop link. Existing folder contents are kept private.
+                </p>
+                {data.expiresAt && (
+                  <p className="text-[11px] text-zinc-400 mt-1">
+                    Expires {formatDate(data.expiresAt)}
+                  </p>
+                )}
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropActive(true);
+                }}
+                onDragLeave={() => setDropActive(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDropActive(false);
+                  if (e.dataTransfer.files?.length) {
+                    handleDropFiles(e.dataTransfer.files);
+                  }
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                className={`rounded-xl border-2 border-dashed p-8 text-center cursor-pointer transition-colors ${
+                  dropActive
+                    ? 'border-blue-500 bg-blue-50/70 dark:bg-blue-950/30'
+                    : 'border-zinc-300 dark:border-zinc-700 hover:border-blue-400 hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+                }`}
+              >
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      handleDropFiles(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+                <UploadCloud className="w-8 h-8 text-zinc-400 mx-auto mb-2" />
+                <div className="text-sm font-medium text-zinc-700 dark:text-zinc-200">
+                  Drag &amp; drop files here, or click to select
+                </div>
+                <div className="text-[11px] text-zinc-500 mt-1">
+                  Supports large files with chunked upload
+                </div>
+              </div>
+
+              {dropItems.length > 0 && (
+                <ul className="space-y-2 max-h-56 overflow-y-auto">
+                  {dropItems.map((item) => (
+                    <li
+                      key={item.id}
+                      className="rounded-lg border border-zinc-200 dark:border-zinc-800 px-3 py-2 text-xs space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium truncate">
+                          {item.savedName || item.name}
+                        </span>
+                        <span className="shrink-0 tabular-nums text-zinc-500">
+                          {item.status === 'uploading' && `${item.progress}%`}
+                          {item.status === 'done' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Uploaded
+                            </span>
+                          )}
+                          {item.status === 'error' && (
+                            <span className="text-red-500">Failed</span>
+                          )}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400">{formatBytes(item.size)}</div>
+                      {item.status === 'uploading' && (
+                        <div className="h-1 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                          <div
+                            className="h-full bg-blue-600 transition-all"
+                            style={{ width: `${item.progress}%` }}
+                          />
+                        </div>
+                      )}
+                      {item.error && (
+                        <div className="text-[11px] text-red-500">{item.error}</div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           </div>
         ) : data.isDir ? (
           <>

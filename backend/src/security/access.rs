@@ -9,7 +9,8 @@ use crate::security::path::{
 use crate::state::AppState;
 
 pub const SHARED_ROOT_SEGMENT: &str = "@shared";
-pub const RESERVED_HOME_SEGMENTS: &[&str] = &["@shared", "@starred", "@recent", "@trash"];
+pub const RESERVED_HOME_SEGMENTS: &[&str] =
+    &["@shared", "@starred", "@recent", "@trash", "@storage"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessPermission {
