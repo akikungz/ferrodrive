@@ -76,6 +76,7 @@ export function parseBrowserLocation(pathname: string, search = ''): ParsedRoute
   const rest = segs.slice(1);
 
   switch (head) {
+    case '@home':
     case 'files': {
       return {
         virtualPath: rest.length > 0 ? `/${rest.join('/')}` : '/',
@@ -83,6 +84,7 @@ export function parseBrowserLocation(pathname: string, search = ''): ParsedRoute
         sharesTab: DEFAULT_SHARES_TAB,
       };
     }
+    case '@shared':
     case 'shared': {
       return {
         virtualPath: rest.length > 0 ? `/@shared/${rest.join('/')}` : '/@shared',
@@ -90,20 +92,26 @@ export function parseBrowserLocation(pathname: string, search = ''): ParsedRoute
         sharesTab: DEFAULT_SHARES_TAB,
       };
     }
+    case '@starred':
     case 'starred':
       return { virtualPath: '/@starred', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
+    case '@recent':
     case 'recent':
       return { virtualPath: '/@recent', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
+    case '@trash':
     case 'trash':
       return { virtualPath: '/@trash', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
+    case '@storage':
     case 'storage':
       return { virtualPath: '/@storage', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
+    case '@shares':
     case 'shares':
       return {
         virtualPath: '/@shares',
         adminTab: DEFAULT_ADMIN_TAB,
         sharesTab: parseSharesTab(rest[0]),
       };
+    case '@admin':
     case 'admin':
       return {
         virtualPath: '/@admin',
@@ -130,26 +138,26 @@ export function buildBrowserPath(
   const trimmed = normalized.replace(/\/+$/, '') || '/';
 
   if (trimmed === '/') return '/';
-  if (trimmed === '/@starred') return '/starred';
-  if (trimmed === '/@recent') return '/recent';
-  if (trimmed === '/@trash') return '/trash';
-  if (trimmed === '/@storage') return '/storage';
+  if (trimmed === '/@starred') return '/@starred';
+  if (trimmed === '/@recent') return '/@recent';
+  if (trimmed === '/@trash') return '/@trash';
+  if (trimmed === '/@storage') return '/@storage';
   if (trimmed === '/@shares') {
     const tab = opts?.sharesTab ?? DEFAULT_SHARES_TAB;
-    return tab === 'users' ? '/shares/users' : '/shares';
+    return tab === 'users' ? '/@shares/users' : '/@shares';
   }
   if (trimmed === '/@admin') {
     const tab = opts?.adminTab ?? DEFAULT_ADMIN_TAB;
-    return tab === 'idp' ? '/admin' : `/admin/${tab}`;
+    return tab === 'idp' ? '/@admin' : `/@admin/${tab}`;
   }
   if (trimmed === '/@shared' || trimmed.startsWith('/@shared/')) {
     const sub = trimmed.slice('/@shared'.length);
     const segs = splitCleanSegments(sub);
-    return segs.length > 0 ? `/shared/${encodeSegments(segs)}` : '/shared';
+    return segs.length > 0 ? `/@shared/${encodeSegments(segs)}` : '/@shared';
   }
 
   const segs = splitCleanSegments(trimmed);
-  return segs.length > 0 ? `/files/${encodeSegments(segs)}` : '/';
+  return segs.length > 0 ? `/@home/${encodeSegments(segs)}` : '/';
 }
 
 /**
