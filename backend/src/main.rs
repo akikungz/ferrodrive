@@ -10,6 +10,7 @@ use ferrodrive::config::{Config, RuntimeSettings};
 use ferrodrive::db::sqlite::SqliteRepository;
 use ferrodrive::db::{IdentityProviderRecord, MetadataRepository};
 use ferrodrive::routes;
+use ferrodrive::routes::app_passwords::AppPasswordCache;
 use ferrodrive::security::crypto::{encrypt_secret, load_or_init_master_key};
 use ferrodrive::security::rate_limit::RateLimiter;
 use ferrodrive::state::AppState;
@@ -146,6 +147,7 @@ async fn main() {
         runtime_settings,
         http_client,
         oidc_cache: OidcCache::new(),
+        app_password_cache: AppPasswordCache::new(),
         db: db.clone(),
         rate_limiter: rate_limiter.clone(),
     };

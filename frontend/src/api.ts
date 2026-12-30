@@ -1,11 +1,13 @@
 import type {
   ActiveSessionDto,
   AdminUserDto,
+  AppPasswordDto,
   AuditLogEntryDto,
   AuthMeResponse,
   AuthProvidersResponse,
   ConflictEntry,
   ConflictStrategy,
+  CreatedAppPasswordDto,
   DirectoryUserDto,
   DuplicatesResponse,
   FileGrantDto,
@@ -105,6 +107,23 @@ export const api = {
     return request('/api/auth/local/password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
+    });
+  },
+
+  listAppPasswords(): Promise<{ appPasswords: AppPasswordDto[] }> {
+    return request('/api/auth/app-passwords');
+  },
+
+  createAppPassword(label: string): Promise<CreatedAppPasswordDto> {
+    return request('/api/auth/app-passwords', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+  },
+
+  deleteAppPassword(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/auth/app-passwords/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     });
   },
 

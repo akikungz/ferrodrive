@@ -10,6 +10,7 @@ import { useUploadQueue } from './hooks/useUploadQueue';
 import { readDroppedEntries } from './utils/dropEntries';
 import { applyTheme, sanitizeTheme, sanitizeViewMode } from './utils/theme';
 import { AdminSettingsModal } from './components/AdminSettingsModal';
+import { AppPasswordsModal } from './components/AppPasswordsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ConflictModal, type ConflictChoice } from './components/ConflictModal';
@@ -126,6 +127,7 @@ function DriveApp() {
     item: null,
   });
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [showAppPasswords, setShowAppPasswords] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [conflictDialog, setConflictDialog] = useState<{
     operation: 'upload' | 'move' | 'copy';
@@ -716,6 +718,7 @@ function DriveApp() {
         onNewFile={() => setShowNewFile(true)}
         onNewFolder={() => setShowNewFolder(true)}
         onOpenAdmin={() => setShowAdminModal(true)}
+        onOpenAppPasswords={() => setShowAppPasswords(true)}
         onOpenChangePassword={() => setShowChangePassword(true)}
         onLogout={async () => {
           await api.logout().catch(() => {});
@@ -1163,6 +1166,14 @@ function DriveApp() {
               allowPublicShares: settings.allowPublicShares,
             }));
           }}
+        />
+      )}
+
+      {showAppPasswords && (
+        <AppPasswordsModal
+          username={user.username}
+          onClose={() => setShowAppPasswords(false)}
+          onNotify={notify}
         />
       )}
 

@@ -798,6 +798,7 @@ pub async fn update_user(
         .find_user_by_id(&id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
+    state.app_password_cache.invalidate_user(&id);
     let used = compute_user_used_bytes_async(state.config.clone(), updated.clone()).await;
     let settings = state.runtime_settings.read().await.clone();
     let eff = effective_user_quota(&updated, &settings);
@@ -843,6 +844,7 @@ pub async fn delete_user(
         }
     }
     state.db.delete_user(&id).await?;
+    state.app_password_cache.invalidate_user(&id);
     let trash_dir = crate::routes::trash::user_trash_dir(&state.config, &target);
     if trash_dir.exists() {
         let _ = tokio::fs::remove_dir_all(&trash_dir).await;

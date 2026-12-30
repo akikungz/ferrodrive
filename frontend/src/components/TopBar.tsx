@@ -5,6 +5,7 @@ import {
   FolderPlus,
   FolderSearch,
   FolderUp,
+  HardDrive,
   KeyRound,
   LayoutGrid,
   List,
@@ -43,6 +44,7 @@ interface TopBarProps {
   onNewFile: () => void;
   onNewFolder: () => void;
   onOpenAdmin: () => void;
+  onOpenAppPasswords: () => void;
   onOpenChangePassword: () => void;
   onLogout: () => void;
 }
@@ -70,6 +72,7 @@ export function TopBar({
   onNewFile,
   onNewFolder,
   onOpenAdmin,
+  onOpenAppPasswords,
   onOpenChangePassword,
   onLogout,
 }: TopBarProps) {
@@ -387,6 +390,17 @@ export function TopBar({
                     Admin Settings
                   </button>
                 )}
+
+                <button
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    onOpenAppPasswords();
+                  }}
+                  className="w-full px-3.5 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <HardDrive className="w-4 h-4 text-zinc-500" />
+                  App Passwords (WebDAV)
+                </button>
 
                 {user.authProvider === 'local' && (
                   <button

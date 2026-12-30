@@ -147,6 +147,17 @@ impl SqliteRepository {
             );",
             "CREATE INDEX IF NOT EXISTS idx_trash_user ON trash_items(user_id);",
             "CREATE INDEX IF NOT EXISTS idx_trash_expires ON trash_items(expires_at);",
+            "CREATE TABLE IF NOT EXISTS app_passwords (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                token_prefix TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                last_used_at TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );",
+            "CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords(user_id);",
         ];
 
         for stmt in statements {

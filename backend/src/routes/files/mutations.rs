@@ -722,7 +722,7 @@ pub async fn copy_items(
     Ok(Json(json!({ "copied": copied, "skipped": skipped })))
 }
 
-async fn copy_recursive_safe(
+pub(crate) async fn copy_recursive_safe(
     src: &Path,
     dst: &Path,
     root_canon: &Path,

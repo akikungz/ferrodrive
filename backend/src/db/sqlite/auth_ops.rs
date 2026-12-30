@@ -3,7 +3,10 @@ use std::collections::HashMap;
 use sqlx::Row;
 
 use super::SqliteRepository;
-use crate::db::{AuditLogEntry, IdentityProviderRecord, OidcState, Session, SessionWithUser, User};
+use crate::db::{
+    AppPasswordRecord, AuditLogEntry, IdentityProviderRecord, OidcState, Session, SessionWithUser,
+    User,
+};
 use crate::error::AppResult;
 
 impl SqliteRepository {
@@ -481,5 +484,107 @@ impl SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
+    }
+
+    pub(super) async fn create_app_password_impl(&self, rec: &AppPasswordRecord) -> AppResult<()> {
+        sqlx::query(
+            "INSERT INTO app_passwords (id, user_id, label, token_prefix, password_hash, last_used_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&rec.id)
+        .bind(&rec.user_id)
+        .bind(&rec.label)
+        .bind(&rec.token_prefix)
+        .bind(&rec.password_hash)
+        .bind(&rec.last_used_at)
+        .bind(&rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn list_app_passwords_impl(
+        &self,
+        user_id: &str,
+    ) -> AppResult<Vec<AppPasswordRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, label, token_prefix, password_hash, last_used_at, created_at
+             FROM app_passwords
+             WHERE user_id = ?
+             ORDER BY created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AppPasswordRecord {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                label: r.get("label"),
+                token_prefix: r.get("token_prefix"),
+                password_hash: r.get("password_hash"),
+                last_used_at: r.get("last_used_at"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub(super) async fn find_app_password_by_prefix_impl(
+        &self,
+        prefix: &str,
+    ) -> AppResult<Option<(AppPasswordRecord, User)>> {
+        let row = sqlx::query(
+            "SELECT ap.id AS ap_id, ap.user_id AS ap_user_id, ap.label AS ap_label,
+                    ap.token_prefix AS ap_token_prefix, ap.password_hash AS ap_password_hash,
+                    ap.last_used_at AS ap_last_used_at, ap.created_at AS ap_created_at,
+                    u.*
+             FROM app_passwords ap
+             JOIN users u ON u.id = ap.user_id
+             WHERE ap.token_prefix = ?
+             LIMIT 1",
+        )
+        .bind(prefix)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| {
+            let rec = AppPasswordRecord {
+                id: r.get("ap_id"),
+                user_id: r.get("ap_user_id"),
+                label: r.get("ap_label"),
+                token_prefix: r.get("ap_token_prefix"),
+                password_hash: r.get("ap_password_hash"),
+                last_used_at: r.get("ap_last_used_at"),
+                created_at: r.get("ap_created_at"),
+            };
+            let user = Self::row_to_user(r);
+            (rec, user)
+        }))
+    }
+
+    pub(super) async fn touch_app_password_impl(
+        &self,
+        id: &str,
+        last_used_at: &str,
+    ) -> AppResult<()> {
+        sqlx::query("UPDATE app_passwords SET last_used_at = ? WHERE id = ?")
+            .bind(last_used_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn delete_app_password_impl(
+        &self,
+        id: &str,
+        user_id: &str,
+    ) -> AppResult<bool> {
+        let res = sqlx::query("DELETE FROM app_passwords WHERE id = ? AND user_id = ?")
+            .bind(id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
     }
 }
