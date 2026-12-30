@@ -264,6 +264,7 @@ export interface RuntimeSettingsDto {
   allowPublicShares: boolean;
   trashRetentionDays?: number;
   defaultQuotaBytes?: number | null;
+  webdavDeleteToTrash?: boolean;
 }
 
 export interface OidcConfigDto {
@@ -328,6 +329,16 @@ export interface ActiveSessionDto {
   username: string;
   displayName: string;
   role: string;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  isCurrent: boolean;
+}
+
+export interface UserSessionDto {
+  id: string;
   ipAddress: string;
   userAgent: string;
   createdAt: string;

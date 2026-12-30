@@ -56,6 +56,7 @@ export function AdminView({
     allowPublicShares: true,
     trashRetentionDays: 30,
     defaultQuotaBytes: null,
+    webdavDeleteToTrash: true,
   });
   const [defaultQuotaValue, setDefaultQuotaValue] = useState('');
   const [defaultQuotaUnit, setDefaultQuotaUnit] = useState<'MB' | 'GB'>('GB');
@@ -354,6 +355,7 @@ export function AdminView({
       role?: 'admin' | 'user';
       disabled?: boolean;
       newPassword?: string;
+      revokeAppPasswords?: boolean;
       quotaBytes?: number | null;
       clearQuota?: boolean;
     }
@@ -367,20 +369,19 @@ export function AdminView({
     }
   };
 
-  const handleDeleteUser = async (u: AdminUserDto) => {
-    if (
-      !window.confirm(
-        `Delete user "${u.username}" from Ferrodrive? Raw files in /data/users/${u.rootFolder} will remain untouched on disk.`
-      )
-    ) {
-      return;
-    }
+  const handleDeleteUser = async (u: AdminUserDto, deleteFiles: boolean) => {
     try {
-      await api.deleteAdminUser(u.id);
+      await api.deleteAdminUser(u.id, { deleteFiles });
       setUsers((prev) => prev.filter((x) => x.id !== u.id));
-      onNotify('success', `Deleted user "${u.username}"`);
+      onNotify(
+        'success',
+        deleteFiles
+          ? `Deleted user "${u.username}" and Home folder`
+          : `Deleted user "${u.username}" (Home folder archived)`
+      );
     } catch (err: unknown) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to delete user');
+      throw err;
     }
   };
 

@@ -32,6 +32,8 @@ pub struct RuntimeSettings {
     pub trash_retention_days: u32,
     #[serde(default)]
     pub default_quota_bytes: Option<u64>,
+    #[serde(default = "default_true")]
+    pub webdav_delete_to_trash: bool,
 }
 
 fn default_app_name() -> String {
@@ -55,6 +57,7 @@ impl Default for RuntimeSettings {
             allow_public_shares: true,
             trash_retention_days: default_trash_retention_days(),
             default_quota_bytes: None,
+            webdav_delete_to_trash: true,
         }
     }
 }

@@ -242,8 +242,18 @@ pub trait MetadataRepository: Send + Sync {
     async fn get_session(&self, id: &str) -> AppResult<Option<Session>>;
     async fn touch_session(&self, id: &str, last_seen_at: &str) -> AppResult<()>;
     async fn list_active_sessions(&self, now_iso: &str) -> AppResult<Vec<SessionWithUser>>;
+    async fn list_user_active_sessions(
+        &self,
+        user_id: &str,
+        now_iso: &str,
+    ) -> AppResult<Vec<Session>>;
     async fn delete_session(&self, id: &str) -> AppResult<()>;
     async fn delete_user_sessions(&self, user_id: &str) -> AppResult<u64>;
+    async fn delete_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep_session_id: &str,
+    ) -> AppResult<u64>;
     async fn delete_expired_sessions(&self, now_iso: &str) -> AppResult<u64>;
 
     // Audit logs
@@ -265,6 +275,7 @@ pub trait MetadataRepository: Send + Sync {
     ) -> AppResult<Option<(AppPasswordRecord, User)>>;
     async fn touch_app_password(&self, id: &str, last_used_at: &str) -> AppResult<()>;
     async fn delete_app_password(&self, id: &str, user_id: &str) -> AppResult<bool>;
+    async fn delete_all_user_app_passwords(&self, user_id: &str) -> AppResult<u64>;
 
     // OIDC states
     async fn create_oidc_state(&self, oidc_state: &OidcState) -> AppResult<()>;
@@ -325,6 +336,12 @@ pub trait MetadataRepository: Send + Sync {
     async fn list_stars(&self, user_id: &str) -> AppResult<Vec<String>>;
     async fn add_star(&self, user_id: &str, file_path: &str, created_at: &str) -> AppResult<()>;
     async fn remove_star(&self, user_id: &str, file_path: &str) -> AppResult<bool>;
+    async fn update_stars_path_prefix(
+        &self,
+        user_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> AppResult<()>;
     async fn delete_stars_under_path(&self, user_id: &str, target_path: &str) -> AppResult<()>;
 
     // Trash / Recycle Bin items
@@ -335,5 +352,6 @@ pub trait MetadataRepository: Send + Sync {
     async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>>;
 
     // Maintenance / Backups
+    async fn current_schema_version(&self) -> AppResult<i64>;
     async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()>;
 }

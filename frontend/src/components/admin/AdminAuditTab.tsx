@@ -38,8 +38,10 @@ export function AdminAuditTab({
                   <option value="auth.">Auth (auth.*)</option>
                   <option value="admin.">Admin (admin.*)</option>
                   <option value="share.">Shares (share.*)</option>
+                  <option value="grant.">Grants (grant.*)</option>
                   <option value="files.">Files (files.*)</option>
                   <option value="trash.">Trash (trash.*)</option>
+                  <option value="webdav.">WebDAV (webdav.*)</option>
                 </select>
                 <input
                   type="text"

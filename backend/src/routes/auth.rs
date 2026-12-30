@@ -327,6 +327,11 @@ pub async fn change_local_password(
     }
     let new_hash = hash_password(&payload.new_password)?;
     state.db.update_user_password(&user.id, &new_hash).await?;
+    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    state
+        .db
+        .delete_other_user_sessions(&user.id, &current_sid)
+        .await?;
     state
         .record_audit(
             Some(&user),
@@ -586,4 +591,89 @@ pub async fn update_preferences(
         .update_user_preferences(&user.id, &prefs_json)
         .await?;
     Ok(Json(json!({ "preferences": prefs })))
+}
+
+pub async fn list_my_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let now_iso = Utc::now().to_rfc3339();
+    let rows = state
+        .db
+        .list_user_active_sessions(&user.id, &now_iso)
+        .await?;
+    let sessions: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "ipAddress": s.ip_address,
+                "userAgent": s.user_agent,
+                "createdAt": s.created_at,
+                "lastSeenAt": s.last_seen_at,
+                "expiresAt": s.expires_at,
+                "isCurrent": !current_sid.is_empty() && s.id == current_sid,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "sessions": sessions })))
+}
+
+pub async fn revoke_my_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let session = state
+        .db
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Session not found"))?;
+    if session.user_id != user.id {
+        return Err(AppError::forbidden("Cannot revoke another user's session"));
+    }
+    if !current_sid.is_empty() && session.id == current_sid {
+        return Err(AppError::bad_request(
+            "Cannot revoke your current session; use Logout instead",
+        ));
+    }
+    state.db.delete_session(&session_id).await?;
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "auth.session_revoke",
+            &session_id,
+            "Revoked an active session",
+            &headers,
+        )
+        .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn revoke_other_my_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<impl IntoResponse> {
+    let user = get_authenticated_user(&state, &headers).await?;
+    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let revoked = state
+        .db
+        .delete_other_user_sessions(&user.id, &current_sid)
+        .await?;
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "auth.session_revoke_others",
+            &user.username,
+            &format!("Revoked {revoked} other active session(s)"),
+            &headers,
+        )
+        .await;
+    Ok(Json(json!({ "ok": true, "revoked": revoked })))
 }

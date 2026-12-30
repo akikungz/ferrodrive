@@ -135,6 +135,25 @@ Every authenticated user (OIDC, LDAP, or Local) can mount their isolated Home fo
 
 > **Reverse proxy note:** WebDAV `PUT` streams directly to disk without hitting Ferrodrive's API body limit. If you upload large files through WebDAV behind Nginx, increase `client_max_body_size` (e.g. `client_max_body_size 0;`) on `location /dav/`.
 
+> **Trash & OS metadata note:** By default (**Admin Settings → System → Move WebDAV deletes to Trash**), deleting files over WebDAV moves them to Trash just like the web UI, while OS junk/temp files (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`, `~$*`, `.~lock.*`, `.tmp`, `.swp`, `.part`) are deleted permanently so they do not clutter your Recycle Bin.
+
+---
+
+## Backup & Restore
+
+Ferrodrive stores user files directly on disk (`/data/users/<folder>/`) and metadata in SQLite (`/opt/ferrodrive/db/app.db`).
+
+### Backing Up
+1. **Metadata (`app.db`):** Download a consistent online snapshot via **Admin Settings → System → Database Backup** (streams SQLite `VACUUM INTO` without stopping the server).
+2. **Master Encryption Key (`.master.key`):** Also back up `/opt/ferrodrive/db/.master.key` (or record your `SESSION_SECRET` env var) so encrypted OIDC/LDAP client secrets remain decryptable.
+3. **User Files:** Back up `/opt/ferrodrive/data` using ZFS snapshots, `restic`, `borg`, or `rsync`.
+
+### Restoring
+1. Stop the container (`docker compose stop ferrodrive`).
+2. Replace `/opt/ferrodrive/db/app.db` with your backup snapshot (and remove stale `app.db-wal` / `app.db-shm` files if present).
+3. Ensure `/opt/ferrodrive/db/.master.key` (or matching `SESSION_SECRET`) and `/opt/ferrodrive/data` are in place.
+4. Start the container (`docker compose up -d`). Schema migrations run automatically on startup.
+
 ---
 
 ## Reverse Proxy Configuration

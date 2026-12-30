@@ -1,4 +1,6 @@
-use axum::extract::{Path as AxumPath, State};
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -17,7 +19,7 @@ use crate::db::{IdentityProviderRecord, User};
 use crate::error::{AppError, AppResult};
 use crate::security::crypto::{decrypt_secret, encrypt_secret};
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
-use crate::security::quota::{compute_user_used_bytes_async, effective_user_quota};
+use crate::security::quota::{effective_user_quota, get_or_compute_user_breakdown};
 use crate::state::AppState;
 
 fn sanitize_idp_id(raw: &str) -> AppResult<String> {
@@ -110,6 +112,7 @@ pub async fn update_settings(
         allow_public_shares: payload.allow_public_shares,
         trash_retention_days: payload.trash_retention_days.clamp(1, 365),
         default_quota_bytes: payload.default_quota_bytes.filter(|&n| n > 0),
+        webdav_delete_to_trash: payload.webdav_delete_to_trash,
     };
 
     let now = Utc::now().to_rfc3339();
@@ -164,6 +167,18 @@ pub async fn update_settings(
             &now,
         )
         .await?;
+    state
+        .db
+        .set_setting(
+            "webdav_delete_to_trash",
+            if cleaned.webdav_delete_to_trash {
+                "true"
+            } else {
+                "false"
+            },
+            &now,
+        )
+        .await?;
 
     *state.runtime_settings.write().await = cleaned.clone();
     state
@@ -173,10 +188,11 @@ pub async fn update_settings(
             "admin.settings_update",
             "system",
             &format!(
-                "localAuth={}, publicShares={}, trashDays={}",
+                "localAuth={}, publicShares={}, trashDays={}, webdavDeleteToTrash={}",
                 cleaned.local_auth_enabled,
                 cleaned.allow_public_shares,
-                cleaned.trash_retention_days
+                cleaned.trash_retention_days,
+                cleaned.webdav_delete_to_trash
             ),
             &headers,
         )
@@ -614,12 +630,33 @@ pub async fn list_users(
     let _admin = require_admin_user(&state, &headers).await?;
     let users = state.db.list_users().await?;
     let settings = state.runtime_settings.read().await.clone();
-    let mut dto = Vec::with_capacity(users.len());
-    for u in &users {
-        let used = compute_user_used_bytes_async(state.config.clone(), u.clone()).await;
-        let eff = effective_user_quota(u, &settings);
-        dto.push(admin_user_json(u, used, eff));
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(4));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, u) in users.iter().cloned().enumerate() {
+        let sem = sem.clone();
+        let st = state.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let (home, trash) = get_or_compute_user_breakdown(&st, &u).await;
+            (idx, home.saturating_add(trash))
+        });
     }
+    let mut used_by_idx = vec![0u64; users.len()];
+    while let Some(res) = set.join_next().await {
+        if let Ok((idx, used)) = res {
+            used_by_idx[idx] = used;
+        }
+    }
+
+    let dto: Vec<serde_json::Value> = users
+        .iter()
+        .enumerate()
+        .map(|(idx, u)| {
+            let eff = effective_user_quota(u, &settings);
+            admin_user_json(u, used_by_idx[idx], eff)
+        })
+        .collect();
     Ok(Json(json!({ "users": dto })))
 }
 
@@ -658,19 +695,24 @@ pub async fn create_local_user(
     }
 
     let base_folder = sanitize_dir_segment(username);
-    let root_folder = if state
-        .db
-        .find_user_by_root_folder(&base_folder)
-        .await?
-        .is_none()
-    {
-        base_folder
-    } else {
-        sanitize_dir_segment(&format!(
+    let users_dir = state.config.data_dir.join("users");
+    let mut candidate = base_folder.clone();
+    loop {
+        let db_free = state
+            .db
+            .find_user_by_root_folder(&candidate)
+            .await?
+            .is_none();
+        let fs_free = std::fs::symlink_metadata(users_dir.join(&candidate)).is_err();
+        if db_free && fs_free {
+            break;
+        }
+        candidate = sanitize_dir_segment(&format!(
             "local_{base_folder}_{}",
             &Uuid::new_v4().to_string()[..6]
-        ))
-    };
+        ));
+    }
+    let root_folder = candidate;
 
     let role = match payload.role.as_deref() {
         Some("admin") => "admin".to_string(),
@@ -728,6 +770,8 @@ pub struct UpdateUserPayload {
     pub disabled: Option<bool>,
     pub new_password: Option<String>,
     #[serde(default)]
+    pub revoke_app_passwords: bool,
+    #[serde(default)]
     pub quota_bytes: Option<i64>,
     #[serde(default)]
     pub clear_quota: bool,
@@ -781,6 +825,11 @@ pub async fn update_user(
             }
             let hash = hash_password(pw)?;
             state.db.update_user_password(&id, &hash).await?;
+            let _ = state.db.delete_user_sessions(&id).await;
+            if payload.revoke_app_passwords {
+                let _ = state.db.delete_all_user_app_passwords(&id).await;
+                state.app_password_cache.invalidate_user(&id);
+            }
         }
     }
 
@@ -799,7 +848,8 @@ pub async fn update_user(
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
     state.app_password_cache.invalidate_user(&id);
-    let used = compute_user_used_bytes_async(state.config.clone(), updated.clone()).await;
+    let (home_bytes, trash_bytes) = get_or_compute_user_breakdown(&state, &updated).await;
+    let used = home_bytes.saturating_add(trash_bytes);
     let settings = state.runtime_settings.read().await.clone();
     let eff = effective_user_quota(&updated, &settings);
     state
@@ -815,10 +865,18 @@ pub async fn update_user(
     Ok(Json(admin_user_json(&updated, used, eff)))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteUserQuery {
+    #[serde(default)]
+    pub delete_files: bool,
+}
+
 pub async fn delete_user(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<DeleteUserQuery>,
 ) -> AppResult<impl IntoResponse> {
     let admin = require_admin_user(&state, &headers).await?;
     if id == admin.id {
@@ -843,8 +901,47 @@ pub async fn delete_user(
             ));
         }
     }
+
+    let home_dir = user_root_dir(&state.config, &target);
+    let audit_detail = if tokio::fs::symlink_metadata(&home_dir).await.is_ok() {
+        if query.delete_files {
+            crate::routes::files::delete_no_follow(&home_dir).await?;
+            "Deleted user account and permanently deleted Home folder".to_string()
+        } else {
+            let archive_root = state.config.data_dir.join(".archived-users");
+            tokio::fs::create_dir_all(&archive_root).await?;
+            let archive_canon =
+                ensure_root_canon(&archive_root, state.config.puid, state.config.pgid)?;
+            let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+            let mut archive_name = format!("{}-{stamp}", target.root_folder);
+            while tokio::fs::symlink_metadata(archive_canon.join(&archive_name))
+                .await
+                .is_ok()
+            {
+                archive_name = format!(
+                    "{}-{stamp}-{}",
+                    target.root_folder,
+                    &Uuid::new_v4().to_string()[..6]
+                );
+            }
+            let dst = archive_canon.join(&archive_name);
+            crate::routes::files::move_path_safe(
+                &home_dir,
+                &dst,
+                &archive_canon,
+                state.config.puid,
+                state.config.pgid,
+            )
+            .await?;
+            format!("Deleted user account (archived Home to .archived-users/{archive_name})")
+        }
+    } else {
+        "Deleted user account (no Home folder on disk)".to_string()
+    };
+
     state.db.delete_user(&id).await?;
     state.app_password_cache.invalidate_user(&id);
+    state.quota_cache.invalidate_user(&id);
     let trash_dir = crate::routes::trash::user_trash_dir(&state.config, &target);
     if trash_dir.exists() {
         let _ = tokio::fs::remove_dir_all(&trash_dir).await;
@@ -855,7 +952,7 @@ pub async fn delete_user(
             &admin.username,
             "admin.user_delete",
             &target.username,
-            "Deleted user account",
+            &audit_detail,
             &headers,
         )
         .await;
@@ -993,11 +1090,36 @@ pub async fn list_audit_logs(
     Ok(Json(json!({ "logs": logs })))
 }
 
+struct TempFileReader {
+    file: tokio::fs::File,
+    cleanup_path: Option<std::path::PathBuf>,
+}
+
+impl tokio::io::AsyncRead for TempFileReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.file).poll_read(cx, buf)
+    }
+}
+
+impl Drop for TempFileReader {
+    fn drop(&mut self) {
+        if let Some(path) = self.cleanup_path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 pub async fn download_backup(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<axum::response::Response> {
+    use axum::body::Body;
     use axum::http::{header, HeaderValue, StatusCode};
+    use tokio_util::io::ReaderStream;
 
     let admin = require_admin_user(&state, &headers).await?;
     let backups_root = state.config.temp_dir.join("backups");
@@ -1011,15 +1133,25 @@ pub async fn download_backup(
         return Err(AppError::forbidden("Invalid backup staging path"));
     }
 
-    let backup_res = state.db.backup_database(&snapshot_path).await;
-    let bytes_res = match backup_res {
-        Ok(()) => tokio::fs::read(&snapshot_path)
-            .await
-            .map_err(AppError::from),
-        Err(e) => Err(e),
+    if let Err(e) = state.db.backup_database(&snapshot_path).await {
+        let _ = tokio::fs::remove_file(&snapshot_path).await;
+        return Err(e);
+    }
+
+    let file = match tokio::fs::File::open(&snapshot_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&snapshot_path).await;
+            return Err(AppError::from(e));
+        }
     };
-    let _ = tokio::fs::remove_file(&snapshot_path).await;
-    let bytes = bytes_res?;
+    let file_len = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&snapshot_path).await;
+            return Err(AppError::from(e));
+        }
+    };
 
     state
         .record_audit(
@@ -1027,18 +1159,28 @@ pub async fn download_backup(
             &admin.username,
             "admin.db_backup",
             "app.db",
-            &format!("Downloaded SQLite metadata backup ({} bytes)", bytes.len()),
+            &format!("Downloaded SQLite metadata backup ({file_len} bytes)"),
             &headers,
         )
         .await;
 
+    let reader = TempFileReader {
+        file,
+        cleanup_path: Some(snapshot_path),
+    };
+    let stream = ReaderStream::with_capacity(reader, 64 * 1024);
+    let body = Body::from_stream(stream);
+
     let stamp = Utc::now().format("%Y%m%d-%H%M%S");
     let filename = format!("ferrodrive-backup-{stamp}.db");
-    let mut resp = (StatusCode::OK, bytes).into_response();
+    let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/vnd.sqlite3"),
     );
+    if let Ok(cl) = HeaderValue::from_str(&file_len.to_string()) {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, cl);
+    }
     if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
         resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
     }

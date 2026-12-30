@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -10,6 +12,84 @@ use crate::error::{AppError, AppResult};
 use crate::routes::trash::user_trash_dir;
 use crate::security::path::disk_space_info;
 use crate::state::AppState;
+
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(60);
+const QUOTA_CACHE_MAX_ENTRIES: usize = 2_048;
+
+#[derive(Clone, Copy)]
+struct CachedQuotaEntry {
+    home_bytes: u64,
+    trash_bytes: u64,
+    cached_at: Instant,
+}
+
+#[derive(Clone, Default)]
+pub struct QuotaCache {
+    inner: Arc<Mutex<HashMap<String, CachedQuotaEntry>>>,
+}
+
+impl QuotaCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, user_id: &str) -> Option<(u64, u64)> {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(user_id) {
+            if now.duration_since(entry.cached_at) < QUOTA_CACHE_TTL {
+                return Some((entry.home_bytes, entry.trash_bytes));
+            }
+            map.remove(user_id);
+        }
+        None
+    }
+
+    pub fn insert(&self, user_id: &str, home_bytes: u64, trash_bytes: u64) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= QUOTA_CACHE_MAX_ENTRIES {
+            map.retain(|_, v| now.duration_since(v.cached_at) < QUOTA_CACHE_TTL);
+            if map.len() >= QUOTA_CACHE_MAX_ENTRIES {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest);
+                }
+            }
+        }
+        map.insert(
+            user_id.to_string(),
+            CachedQuotaEntry {
+                home_bytes,
+                trash_bytes,
+                cached_at: now,
+            },
+        );
+    }
+
+    pub fn invalidate_user(&self, user_id: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(user_id);
+    }
+
+    pub fn cleanup(&self) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| now.duration_since(v.cached_at) < QUOTA_CACHE_TTL);
+    }
+}
+
+pub async fn get_or_compute_user_breakdown(state: &AppState, user: &User) -> (u64, u64) {
+    if let Some(cached) = state.quota_cache.get(&user.id) {
+        return cached;
+    }
+    let breakdown = compute_user_storage_breakdown_async(state.config.clone(), user.clone()).await;
+    state.quota_cache.insert(&user.id, breakdown.0, breakdown.1);
+    breakdown
+}
 
 /// Resolves the effective storage quota for a user in bytes:
 /// - `Some(0)` -> explicitly unlimited (`None`)
@@ -91,8 +171,7 @@ pub async fn storage_info_json(
     home_root: &Path,
 ) -> serde_json::Value {
     let (total_bytes, free_bytes) = disk_space_info(home_root);
-    let (home_bytes, trash_bytes) =
-        compute_user_storage_breakdown_async(state.config.clone(), user.clone()).await;
+    let (home_bytes, trash_bytes) = get_or_compute_user_breakdown(state, user).await;
     let used_bytes = home_bytes.saturating_add(trash_bytes);
     let quota_bytes = {
         let settings = state.runtime_settings.read().await;
@@ -123,7 +202,8 @@ pub async fn enforce_user_quota(
     if additional_bytes == 0 {
         return Ok(());
     }
-    let used = compute_user_used_bytes_async(state.config.clone(), owner.clone()).await;
+    let (home_bytes, trash_bytes) = get_or_compute_user_breakdown(state, owner).await;
+    let used = home_bytes.saturating_add(trash_bytes);
     if used.saturating_add(additional_bytes) > limit {
         return Err(AppError::storage_full(format!(
             "Storage quota exceeded ({} used of {} limit)",
@@ -191,5 +271,15 @@ mod tests {
             effective_user_quota(&dummy_user(Some(500)), &settings),
             Some(500)
         );
+    }
+
+    #[test]
+    fn test_quota_cache_insert_get_invalidate() {
+        let cache = QuotaCache::new();
+        assert_eq!(cache.get("u1"), None);
+        cache.insert("u1", 1024, 256);
+        assert_eq!(cache.get("u1"), Some((1024, 256)));
+        cache.invalidate_user("u1");
+        assert_eq!(cache.get("u1"), None);
     }
 }

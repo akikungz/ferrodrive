@@ -129,6 +129,7 @@ pub async fn create_file(
     }
     drop(file);
     apply_ownership(&target, state.config.puid, state.config.pgid);
+    state.quota_cache.invalidate_user(&quota_owner.id);
 
     let meta = tokio::fs::metadata(&target).await?;
     let name = target
@@ -271,6 +272,10 @@ pub async fn rename(
                 .db
                 .update_grants_path_prefix(&user.id, &src_virtual, &dst_virtual)
                 .await;
+            let _ = state
+                .db
+                .update_stars_path_prefix(&user.id, &src_virtual, &dst_virtual)
+                .await;
 
             Ok(Json(json!({ "path": dst_virtual })))
         }
@@ -321,6 +326,10 @@ pub async fn rename(
             let _ = state
                 .db
                 .update_grants_path_prefix(&owner.id, &owner_old, &owner_new)
+                .await;
+            let _ = state
+                .db
+                .update_stars_path_prefix(&owner.id, &owner_old, &owner_new)
                 .await;
 
             Ok(Json(json!({
@@ -509,6 +518,7 @@ pub async fn move_items(
                         format!("{dst_virtual_dir}/{final_name}")
                     };
                     delete_no_follow(&dst_path).await?;
+                    state.quota_cache.invalidate_user(&user.id);
                     let _ = state
                         .db
                         .delete_shares_under_path(&user.id, &existing_virtual)
@@ -545,6 +555,10 @@ pub async fn move_items(
         let _ = state
             .db
             .update_grants_path_prefix(&user.id, &src_virtual, &new_virtual)
+            .await;
+        let _ = state
+            .db
+            .update_stars_path_prefix(&user.id, &src_virtual, &new_virtual)
             .await;
         moved += 1;
     }
@@ -718,6 +732,9 @@ pub async fn copy_items(
         .await?;
         copied += 1;
     }
+    if copied > 0 {
+        state.quota_cache.invalidate_user(&user.id);
+    }
 
     Ok(Json(json!({ "copied": copied, "skipped": skipped })))
 }
@@ -810,6 +827,7 @@ pub async fn delete_files(
                     .await?;
                 }
                 deleted += 1;
+                state.quota_cache.invalidate_user(&user.id);
             }
             ResolvedScope::SharedVirtualRoot => {
                 return Err(AppError::forbidden("Cannot delete Shared with me"));
@@ -860,6 +878,7 @@ pub async fn delete_files(
                         .await?;
                     }
                     deleted += 1;
+                    state.quota_cache.invalidate_user(&owner.id);
                 }
             }
         }

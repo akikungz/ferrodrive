@@ -252,6 +252,18 @@ fn parse_overwrite(headers: &HeaderMap) -> bool {
     )
 }
 
+pub fn is_os_ephemeral_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(lower.as_str(), ".ds_store" | "thumbs.db" | "desktop.ini")
+        || name.starts_with("._")
+        || name.starts_with("~$")
+        || name.starts_with(".~lock.")
+        || name.starts_with(".ferrodrive-")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".swp")
+        || lower.ends_with(".part")
+}
+
 fn is_cross_device(err: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -359,7 +371,17 @@ pub async fn handle_webdav(State(state): State<AppState>, req: Request) -> Respo
         }
         "PUT" => handle_put(&state, &user, &root_canon, &segments, req).await,
         "MKCOL" => handle_mkcol(&state, &user, &root_canon, &segments, req).await,
-        "DELETE" => handle_delete(&state, &user, &root_canon, &segments, &virtual_path).await,
+        "DELETE" => {
+            handle_delete(
+                &state,
+                &user,
+                &root_canon,
+                &segments,
+                &virtual_path,
+                req.headers(),
+            )
+            .await
+        }
         "COPY" | "MOVE" => {
             handle_copy_move(
                 &state,
@@ -689,6 +711,7 @@ async fn handle_put(
         return app_err_to_dav(e);
     }
     apply_ownership(&dest_path, state.config.puid, state.config.pgid);
+    state.quota_cache.invalidate_user(&user.id);
 
     state
         .record_audit(
@@ -796,6 +819,7 @@ async fn handle_delete(
     root_canon: &Path,
     segments: &[String],
     virtual_path: &str,
+    headers: &HeaderMap,
 ) -> Response {
     if segments.is_empty() {
         return dav_status(StatusCode::FORBIDDEN, "Cannot delete root directory");
@@ -804,31 +828,59 @@ async fn handle_delete(
         Ok(res) => res,
         Err(e) => return app_err_to_dav(e),
     };
-    if let Err(e) = delete_no_follow(&target).await {
-        return app_err_to_dav(e);
-    }
-    let _ = state
-        .db
-        .delete_shares_under_path(&user.id, &clean_virtual)
-        .await;
-    let _ = state
-        .db
-        .delete_grants_under_path(&user.id, &clean_virtual)
-        .await;
-    let _ = state
-        .db
-        .delete_stars_under_path(&user.id, &clean_virtual)
-        .await;
-    state
-        .record_audit(
-            Some(user),
-            &user.username,
-            "webdav.delete",
+    let move_to_trash = state.runtime_settings.read().await.webdav_delete_to_trash;
+    let leaf_name = segments.last().map(|s| s.as_str()).unwrap_or("");
+    if move_to_trash && !is_os_ephemeral_name(leaf_name) {
+        if let Err(e) = crate::routes::trash::move_to_user_trash(
+            state,
+            user,
+            &target,
+            root_canon,
             &clean_virtual,
-            "Deleted via WebDAV",
-            &HeaderMap::new(),
         )
-        .await;
+        .await
+        {
+            return app_err_to_dav(e);
+        }
+        state.quota_cache.invalidate_user(&user.id);
+        state
+            .record_audit(
+                Some(user),
+                &user.username,
+                "webdav.trash",
+                &clean_virtual,
+                "Moved to Trash via WebDAV",
+                headers,
+            )
+            .await;
+    } else {
+        if let Err(e) = delete_no_follow(&target).await {
+            return app_err_to_dav(e);
+        }
+        let _ = state
+            .db
+            .delete_shares_under_path(&user.id, &clean_virtual)
+            .await;
+        let _ = state
+            .db
+            .delete_grants_under_path(&user.id, &clean_virtual)
+            .await;
+        let _ = state
+            .db
+            .delete_stars_under_path(&user.id, &clean_virtual)
+            .await;
+        state.quota_cache.invalidate_user(&user.id);
+        state
+            .record_audit(
+                Some(user),
+                &user.username,
+                "webdav.delete",
+                &clean_virtual,
+                "Deleted via WebDAV",
+                headers,
+            )
+            .await;
+    }
     dav_empty(StatusCode::NO_CONTENT)
 }
 
@@ -942,6 +994,13 @@ async fn handle_copy_move(
             .db
             .update_grants_path_prefix(&user.id, &src_virtual, &dst_virtual)
             .await;
+        let _ = state
+            .db
+            .update_stars_path_prefix(&user.id, &src_virtual, &dst_virtual)
+            .await;
+        if dst_existed {
+            state.quota_cache.invalidate_user(&user.id);
+        }
         state
             .record_audit(
                 Some(user),
@@ -964,6 +1023,7 @@ async fn handle_copy_move(
         {
             return app_err_to_dav(e);
         }
+        state.quota_cache.invalidate_user(&user.id);
         state
             .record_audit(
                 Some(user),
@@ -981,4 +1041,47 @@ async fn handle_copy_move(
     } else {
         StatusCode::CREATED
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_os_ephemeral_name;
+
+    #[test]
+    fn ephemeral_exact_names_case_insensitive() {
+        assert!(is_os_ephemeral_name(".DS_Store"));
+        assert!(is_os_ephemeral_name(".ds_store"));
+        assert!(is_os_ephemeral_name("Thumbs.db"));
+        assert!(is_os_ephemeral_name("THUMBS.DB"));
+        assert!(is_os_ephemeral_name("desktop.ini"));
+        assert!(is_os_ephemeral_name("Desktop.INI"));
+    }
+
+    #[test]
+    fn ephemeral_prefixes() {
+        assert!(is_os_ephemeral_name("._report.pdf"));
+        assert!(is_os_ephemeral_name("~$budget.xlsx"));
+        assert!(is_os_ephemeral_name(".~lock.document.odt#"));
+        assert!(is_os_ephemeral_name(".ferrodrive-tmp-123"));
+        assert!(is_os_ephemeral_name(".ferrodrive-dav-abc.tmp"));
+    }
+
+    #[test]
+    fn ephemeral_suffixes_case_insensitive() {
+        assert!(is_os_ephemeral_name("upload.tmp"));
+        assert!(is_os_ephemeral_name("UPLOAD.TMP"));
+        assert!(is_os_ephemeral_name("notes.swp"));
+        assert!(is_os_ephemeral_name("NOTES.SWP"));
+        assert!(is_os_ephemeral_name("archive.part"));
+        assert!(is_os_ephemeral_name("archive.PART"));
+    }
+
+    #[test]
+    fn normal_files_are_not_ephemeral() {
+        assert!(!is_os_ephemeral_name("report.pdf"));
+        assert!(!is_os_ephemeral_name("notes.txt"));
+        assert!(!is_os_ephemeral_name("partial_list.csv"));
+        assert!(!is_os_ephemeral_name("template.docx"));
+        assert!(!is_os_ephemeral_name("ds_store.txt"));
+    }
 }

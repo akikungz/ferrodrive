@@ -330,6 +330,7 @@ pub async fn restore_trash(
     }
 
     if !restored_items.is_empty() {
+        state.quota_cache.invalidate_user(&user.id);
         state
             .record_audit(
                 Some(&user),
@@ -374,6 +375,7 @@ pub async fn delete_trash_permanently(
     }
 
     if deleted > 0 {
+        state.quota_cache.invalidate_user(&user.id);
         state
             .record_audit(
                 Some(&user),
@@ -410,6 +412,7 @@ pub async fn empty_trash(
     }
 
     if deleted > 0 {
+        state.quota_cache.invalidate_user(&user.id);
         state
             .record_audit(
                 Some(&user),

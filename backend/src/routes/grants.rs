@@ -157,6 +157,20 @@ pub async fn upsert_grant(
         })
         .await?;
 
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "grant.upsert",
+            &grant.file_path,
+            &format!(
+                "Granted {} access to '{}'",
+                grant.permission, grantee.username
+            ),
+            &headers,
+        )
+        .await;
+
     let dto = FileGrantWithUsers {
         grant,
         owner_username: user.username,
@@ -189,5 +203,20 @@ pub async fn delete_grant(
     }
 
     state.db.delete_file_grant(&id).await?;
+    let detail = if grant.owner_id == user.id {
+        format!("Revoked {} access grant", grant.permission)
+    } else {
+        format!("Left shared item ({} grant)", grant.permission)
+    };
+    state
+        .record_audit(
+            Some(&user),
+            &user.username,
+            "grant.delete",
+            &grant.file_path,
+            &detail,
+            &headers,
+        )
+        .await;
     Ok(Json(json!({ "ok": true })))
 }

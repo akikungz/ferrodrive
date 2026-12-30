@@ -12,6 +12,7 @@ use ferrodrive::db::MetadataRepository;
 use ferrodrive::routes;
 use ferrodrive::routes::app_passwords::AppPasswordCache;
 use ferrodrive::security::crypto::load_or_init_master_key;
+use ferrodrive::security::quota::QuotaCache;
 use ferrodrive::security::rate_limit::RateLimiter;
 use ferrodrive::state::AppState;
 
@@ -49,6 +50,8 @@ async fn main() {
         .await
         .expect("Failed to initialize SQLite database");
     let db: Arc<dyn MetadataRepository> = Arc::new(db_repo);
+    let schema_ver = db.current_schema_version().await.unwrap_or(0);
+    tracing::info!(schema_version = schema_ver, "SQLite database ready");
 
     // Bootstrap local fallback admin if no admin exists yet
     let _ = bootstrap_local_admin(&config, &db)
@@ -83,6 +86,10 @@ async fn main() {
             .get("default_quota_bytes")
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&n| n > 0),
+        webdav_delete_to_trash: stored_settings
+            .get("webdav_delete_to_trash")
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(true),
     }));
 
     let http_client = reqwest::Client::builder()
@@ -95,6 +102,7 @@ async fn main() {
         config.rate_limit_window_secs,
     );
 
+    let quota_cache = QuotaCache::new();
     let state = AppState {
         config: config.clone(),
         master_key,
@@ -102,6 +110,7 @@ async fn main() {
         http_client,
         oidc_cache: OidcCache::new(),
         app_password_cache: AppPasswordCache::new(),
+        quota_cache: quota_cache.clone(),
         db: db.clone(),
         rate_limiter: rate_limiter.clone(),
     };
@@ -168,6 +177,7 @@ async fn main() {
             let _ = cleanup_db.prune_old_audit_logs(&audit_cutoff).await;
             routes::thumbnails::cleanup_stale_thumbnails(&cleanup_config.temp_dir, 30 * 24 * 3600)
                 .await;
+            quota_cache.cleanup();
             rate_limiter.cleanup();
         }
     });

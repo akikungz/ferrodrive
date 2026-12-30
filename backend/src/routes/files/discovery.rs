@@ -524,6 +524,7 @@ pub async fn save_file_content(
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(AppError::from(err));
     }
+    state.quota_cache.invalidate_user(&quota_owner.id);
 
     let updated_meta = tokio::fs::metadata(&target).await?;
     Ok(Json(json!({
