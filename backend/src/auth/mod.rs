@@ -1,6 +1,8 @@
 pub mod ldap;
 pub mod oidc;
 
+use std::sync::Arc;
+
 use argon2::password_hash::{
     rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
@@ -14,7 +16,7 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::User;
+use crate::db::{MetadataRepository, User};
 use crate::error::{AppError, AppResult};
 use crate::security::csrf::is_https_request;
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
@@ -61,6 +63,54 @@ pub fn group_matches(user_groups: &[String], required: &str) -> bool {
     false
 }
 
+async fn is_root_folder_free(
+    config: &Config,
+    db: &Arc<dyn MetadataRepository>,
+    candidate: &str,
+) -> AppResult<bool> {
+    if db.find_user_by_root_folder(candidate).await?.is_some() {
+        return Ok(false);
+    }
+    let path = config.data_dir.join("users").join(candidate);
+    Ok(std::fs::symlink_metadata(&path).is_err())
+}
+
+/// Allocates a root folder name that does not collide with either an existing DB user
+/// or an orphaned directory/symlink on disk under `<data_dir>/users/`.
+pub async fn allocate_unique_root_folder(
+    config: &Config,
+    db: &Arc<dyn MetadataRepository>,
+    preferred_base: &str,
+    prefix_hint: Option<&str>,
+) -> AppResult<String> {
+    let base = sanitize_dir_segment(preferred_base);
+    if is_root_folder_free(config, db, &base).await? {
+        return Ok(base);
+    }
+
+    if let Some(prefix) = prefix_hint {
+        let p = prefix.trim();
+        if !p.is_empty() {
+            let hinted = sanitize_dir_segment(&format!("{p}_{preferred_base}"));
+            if is_root_folder_free(config, db, &hinted).await? {
+                return Ok(hinted);
+            }
+        }
+    }
+
+    for _ in 0..64 {
+        let candidate =
+            sanitize_dir_segment(&format!("{}_{}", base, &Uuid::new_v4().to_string()[..8]));
+        if is_root_folder_free(config, db, &candidate).await? {
+            return Ok(candidate);
+        }
+    }
+
+    Err(AppError::internal(
+        "Unable to allocate unique user root folder",
+    ))
+}
+
 /// Provisions or updates an external user (JIT) and ensures their Linux-style Home directory exists.
 pub async fn provision_authenticated_user(
     state: &AppState,
@@ -76,23 +126,13 @@ pub async fn provision_authenticated_user(
     let root_folder = if let Some(ref u) = existing {
         u.root_folder.clone()
     } else {
-        let base = sanitize_dir_segment(&identity.username);
-        if state.db.find_user_by_root_folder(&base).await?.is_none() {
-            base
-        } else {
-            let mut candidate =
-                sanitize_dir_segment(&format!("{}_{}", identity.provider_id, identity.username));
-            if state
-                .db
-                .find_user_by_root_folder(&candidate)
-                .await?
-                .is_some()
-            {
-                candidate =
-                    sanitize_dir_segment(&format!("{}_{}", base, &Uuid::new_v4().to_string()[..8]));
-            }
-            candidate
-        }
+        allocate_unique_root_folder(
+            &state.config,
+            &state.db,
+            &identity.username,
+            Some(&identity.provider_id),
+        )
+        .await?
     };
 
     // Preserve existing admin role if manually promoted in UI, or promote if IdP admin group matched

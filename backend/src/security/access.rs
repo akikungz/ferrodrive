@@ -9,8 +9,6 @@ use crate::security::path::{
 use crate::state::AppState;
 
 pub const SHARED_ROOT_SEGMENT: &str = "@shared";
-pub const RESERVED_HOME_SEGMENTS: &[&str] =
-    &["@shared", "@starred", "@recent", "@trash", "@storage"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessPermission {
@@ -58,17 +56,13 @@ pub enum ResolvedScope {
     },
 }
 
-/// Checks if a top-level entry name inside Home collides with reserved virtual namespaces.
+/// Checks if a top-level entry name inside Home collides with reserved virtual `@*` namespaces.
 pub fn ensure_not_reserved_home_name(parent_virtual: &str, name: &str) -> AppResult<()> {
     let trimmed = name.trim();
-    if parent_virtual == "/"
-        && RESERVED_HOME_SEGMENTS
-            .iter()
-            .any(|seg| trimmed.eq_ignore_ascii_case(seg))
-    {
-        return Err(AppError::forbidden(format!(
-            "'{trimmed}' is a reserved virtual folder name"
-        )));
+    if parent_virtual == "/" && trimmed.starts_with('@') {
+        return Err(AppError::forbidden(
+            "Top-level names starting with '@' are reserved",
+        ));
     }
     Ok(())
 }
@@ -147,8 +141,13 @@ mod tests {
         assert!(ensure_not_reserved_home_name("/", "@trash").is_err());
         assert!(ensure_not_reserved_home_name("/", "@starred").is_err());
         assert!(ensure_not_reserved_home_name("/", "@recent").is_err());
+        assert!(ensure_not_reserved_home_name("/", "@admin").is_err());
+        assert!(ensure_not_reserved_home_name("/", "@shares").is_err());
+        assert!(ensure_not_reserved_home_name("/", "@home").is_err());
+        assert!(ensure_not_reserved_home_name("/", "@custom").is_err());
         assert!(ensure_not_reserved_home_name("/Docs", "@shared").is_ok());
         assert!(ensure_not_reserved_home_name("/Docs", "@trash").is_ok());
+        assert!(ensure_not_reserved_home_name("/Docs", "@notes").is_ok());
         assert!(ensure_not_reserved_home_name("/", "Projects").is_ok());
     }
 

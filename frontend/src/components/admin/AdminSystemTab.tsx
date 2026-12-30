@@ -104,6 +104,25 @@ export function AdminSystemTab({
                 </div>
               </label>
 
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.webdavDeleteToTrash ?? true}
+                  onChange={(e) =>
+                    setSettings({ ...settings, webdavDeleteToTrash: e.target.checked })
+                  }
+                  className="mt-0.5 accent-blue-600"
+                />
+                <div>
+                  <div className="text-sm font-medium">Move WebDAV deletes to Trash</div>
+                  <div className="text-xs text-zinc-500">
+                    OS metadata files (<code className="font-mono">.DS_Store</code>,{' '}
+                    <code className="font-mono">._*</code>,{' '}
+                    <code className="font-mono">~$*</code>) are deleted permanently.
+                  </div>
+                </div>
+              </label>
+
               <label className="block">
                 <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
                   Trash Retention (days)

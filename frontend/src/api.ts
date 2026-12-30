@@ -25,6 +25,7 @@ import type {
   SortOrder,
   StorageMapResponse,
   UserPreferences,
+  UserSessionDto,
 } from './types';
 
 export const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB chunks
@@ -119,6 +120,20 @@ export const api = {
     return request(`/api/auth/app-passwords/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  },
+
+  listMySessions(): Promise<{ sessions: UserSessionDto[] }> {
+    return request('/api/auth/sessions');
+  },
+
+  revokeMySession(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  revokeOtherMySessions(): Promise<{ ok: boolean; revoked: number }> {
+    return request('/api/auth/sessions', { method: 'DELETE' });
   },
 
   logout(): Promise<{ ok: boolean }> {
@@ -221,6 +236,7 @@ export const api = {
       role?: 'admin' | 'user';
       disabled?: boolean;
       newPassword?: string;
+      revokeAppPasswords?: boolean;
       quotaBytes?: number | null;
       clearQuota?: boolean;
     }
@@ -231,8 +247,9 @@ export const api = {
     });
   },
 
-  deleteAdminUser(id: string): Promise<{ ok: boolean }> {
-    return request(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  deleteAdminUser(id: string, opts?: { deleteFiles?: boolean }): Promise<{ ok: boolean }> {
+    const qs = opts?.deleteFiles ? '?deleteFiles=true' : '';
+    return request(`/api/admin/users/${encodeURIComponent(id)}${qs}`, { method: 'DELETE' });
   },
 
   listAdminSessions(): Promise<{ sessions: ActiveSessionDto[] }> {

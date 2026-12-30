@@ -451,7 +451,22 @@ async fn verify_id_token(
     let jwk = jwk_opt
         .ok_or_else(|| AppError::unauthorized("Unable to find matching OIDC signing key"))?;
 
-    let (decoding_key, alg) = match jwk.kty.as_str() {
+    let (decoding_key, alg) = jwk_to_decoding_key(&jwk, header.alg)?;
+
+    let mut validation = Validation::new(alg);
+    validation.set_audience(&[&cfg.client_id]);
+    validation.set_issuer(&[cfg.issuer_url.trim_end_matches('/')]);
+
+    let token_data = decode::<serde_json::Value>(id_token, &decoding_key, &validation)
+        .map_err(|e| AppError::unauthorized(format!("Invalid id_token signature/claims: {e}")))?;
+
+    verify_nonce_claim(&token_data.claims, expected_nonce)?;
+
+    Ok(token_data.claims)
+}
+
+fn jwk_to_decoding_key(jwk: &Jwk, header_alg: Algorithm) -> AppResult<(DecodingKey, Algorithm)> {
+    match jwk.kty.as_str() {
         "RSA" => {
             let n = jwk
                 .n
@@ -463,12 +478,12 @@ async fn verify_id_token(
                 .ok_or_else(|| AppError::unauthorized("RSA JWK missing exponent"))?;
             let key = DecodingKey::from_rsa_components(n, e)
                 .map_err(|err| AppError::unauthorized(format!("Invalid RSA JWK: {err}")))?;
-            let alg = match header.alg {
+            let alg = match header_alg {
                 Algorithm::RS384 => Algorithm::RS384,
                 Algorithm::RS512 => Algorithm::RS512,
                 _ => Algorithm::RS256,
             };
-            (key, alg)
+            Ok((key, alg))
         }
         "EC" => {
             let x = jwk
@@ -481,33 +496,106 @@ async fn verify_id_token(
                 .ok_or_else(|| AppError::unauthorized("EC JWK missing y"))?;
             let key = DecodingKey::from_ec_components(x, y)
                 .map_err(|err| AppError::unauthorized(format!("Invalid EC JWK: {err}")))?;
-            let alg = match (jwk.crv.as_deref(), jwk.alg.as_deref(), header.alg) {
+            let alg = match (jwk.crv.as_deref(), jwk.alg.as_deref(), header_alg) {
                 (Some("P-384"), _, _) | (_, Some("ES384"), _) | (_, _, Algorithm::ES384) => {
                     Algorithm::ES384
                 }
                 _ => Algorithm::ES256,
             };
-            (key, alg)
+            Ok((key, alg))
         }
-        other => {
-            return Err(AppError::unauthorized(format!(
-                "Unsupported OIDC key type: {other}"
-            )));
+        "OKP" if jwk.crv.as_deref() == Some("Ed25519") => {
+            let x = jwk
+                .x
+                .as_deref()
+                .ok_or_else(|| AppError::unauthorized("Ed25519 JWK missing x"))?;
+            let key = DecodingKey::from_ed_components(x)
+                .map_err(|err| AppError::unauthorized(format!("Invalid Ed25519 JWK: {err}")))?;
+            Ok((key, Algorithm::EdDSA))
         }
-    };
+        other => Err(AppError::unauthorized(format!(
+            "Unsupported OIDC key type: {other}"
+        ))),
+    }
+}
 
-    let mut validation = Validation::new(alg);
-    validation.set_audience(&[&cfg.client_id]);
-    validation.set_issuer(&[cfg.issuer_url.trim_end_matches('/')]);
+fn verify_nonce_claim(claims: &serde_json::Value, expected_nonce: &str) -> AppResult<()> {
+    match claims.get("nonce").and_then(|v| v.as_str()) {
+        Some(n) if n == expected_nonce => Ok(()),
+        _ => Err(AppError::unauthorized("Invalid or missing OIDC nonce")),
+    }
+}
 
-    let token_data = decode::<serde_json::Value>(id_token, &decoding_key, &validation)
-        .map_err(|e| AppError::unauthorized(format!("Invalid id_token signature/claims: {e}")))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if let Some(nonce) = token_data.claims.get("nonce").and_then(|v| v.as_str()) {
-        if nonce != expected_nonce {
-            return Err(AppError::unauthorized("OIDC nonce mismatch"));
-        }
+    #[test]
+    fn test_verify_nonce_missing_rejected() {
+        let claims = serde_json::json!({ "sub": "user-1" });
+        let err = verify_nonce_claim(&claims, "expected-nonce").unwrap_err();
+        assert!(matches!(err, AppError::Unauthorized(_)));
     }
 
-    Ok(token_data.claims)
+    #[test]
+    fn test_verify_nonce_mismatch_rejected() {
+        let claims = serde_json::json!({ "sub": "user-1", "nonce": "wrong-nonce" });
+        let err = verify_nonce_claim(&claims, "expected-nonce").unwrap_err();
+        assert!(matches!(err, AppError::Unauthorized(_)));
+    }
+
+    #[test]
+    fn test_verify_nonce_match_accepted() {
+        let claims = serde_json::json!({ "sub": "user-1", "nonce": "expected-nonce" });
+        verify_nonce_claim(&claims, "expected-nonce").unwrap();
+    }
+
+    #[test]
+    fn test_jwk_okp_ed25519_decoding() {
+        // RFC 8037 Appendix A.2 Ed25519 public key vector
+        let jwk = Jwk {
+            kid: Some("ed-1".to_string()),
+            kty: "OKP".to_string(),
+            n: None,
+            e: None,
+            x: Some("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".to_string()),
+            y: None,
+            crv: Some("Ed25519".to_string()),
+            alg: Some("EdDSA".to_string()),
+        };
+        let (_key, alg) = jwk_to_decoding_key(&jwk, Algorithm::EdDSA).unwrap();
+        assert_eq!(alg, Algorithm::EdDSA);
+    }
+
+    #[test]
+    fn test_jwk_okp_unsupported_curve_rejected() {
+        let jwk = Jwk {
+            kid: None,
+            kty: "OKP".to_string(),
+            n: None,
+            e: None,
+            x: Some("11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo".to_string()),
+            y: None,
+            crv: Some("X25519".to_string()),
+            alg: None,
+        };
+        let err = jwk_to_decoding_key(&jwk, Algorithm::EdDSA).unwrap_err();
+        assert!(matches!(err, AppError::Unauthorized(_)));
+    }
+
+    #[test]
+    fn test_jwk_okp_missing_x_rejected() {
+        let jwk = Jwk {
+            kid: None,
+            kty: "OKP".to_string(),
+            n: None,
+            e: None,
+            x: None,
+            y: None,
+            crv: Some("Ed25519".to_string()),
+            alg: None,
+        };
+        let err = jwk_to_decoding_key(&jwk, Algorithm::EdDSA).unwrap_err();
+        assert!(matches!(err, AppError::Unauthorized(_)));
+    }
 }

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { KeyRound, Loader2, Trash2, UserPlus } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { AlertTriangle, KeyRound, Loader2, Trash2, UserPlus } from 'lucide-react';
 import { formatBytes } from '../../api';
 import type { AdminUserDto } from '../../types';
 
@@ -21,11 +21,12 @@ interface AdminUsersTabProps {
       role?: 'admin' | 'user';
       disabled?: boolean;
       newPassword?: string;
+      revokeAppPasswords?: boolean;
       quotaBytes?: number | null;
       clearQuota?: boolean;
     }
   ) => Promise<void>;
-  handleDeleteUser: (u: AdminUserDto) => Promise<void>;
+  handleDeleteUser: (u: AdminUserDto, deleteFiles: boolean) => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
 }
 
@@ -53,6 +54,23 @@ export function AdminUsersTab({
   const [quotaUnit, setQuotaUnit] = useState<'MB' | 'GB'>('GB');
   const [resettingPwUserId, setResettingPwUserId] = useState<string | null>(null);
   const [resetPwValue, setResetPwValue] = useState('');
+  const [resetRevokeAppPasswords, setResetRevokeAppPasswords] = useState(false);
+
+  const [deletingUser, setDeletingUser] = useState<AdminUserDto | null>(null);
+  const [deleteFiles, setDeleteFiles] = useState(false);
+  const [confirmUsername, setConfirmUsername] = useState('');
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  useEffect(() => {
+    if (!deletingUser) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isDeleting) {
+        setDeletingUser(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [deletingUser, isDeleting]);
 
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -344,42 +362,58 @@ export function AdminUsersTab({
                             <div className="inline-flex items-center gap-1">
                               {u.authProvider === 'local' && (
                                 resettingPwUserId === u.id ? (
-                                  <div className="inline-flex items-center gap-1">
-                                    <input
-                                      type="password"
-                                      minLength={8}
-                                      placeholder="New password (min 8)"
-                                      aria-label={`New password for ${u.username}`}
-                                      value={resetPwValue}
-                                      onChange={(e) => setResetPwValue(e.target.value)}
-                                      className="w-36 h-7 px-2 text-[11px] rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
-                                      autoFocus
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={async () => {
-                                        if (resetPwValue.length < 8) {
-                                          onNotify('error', 'Password must be at least 8 characters');
-                                          return;
-                                        }
-                                        await handleUpdateUser(u.id, { newPassword: resetPwValue });
-                                        setResettingPwUserId(null);
-                                        setResetPwValue('');
-                                      }}
-                                      className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium"
-                                    >
-                                      Save
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setResettingPwUserId(null);
-                                        setResetPwValue('');
-                                      }}
-                                      className="px-2 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 text-[11px]"
-                                    >
-                                      Cancel
-                                    </button>
+                                  <div className="inline-flex flex-col items-end gap-1">
+                                    <div className="inline-flex items-center gap-1">
+                                      <input
+                                        type="password"
+                                        minLength={8}
+                                        placeholder="New password (min 8)"
+                                        aria-label={`New password for ${u.username}`}
+                                        value={resetPwValue}
+                                        onChange={(e) => setResetPwValue(e.target.value)}
+                                        className="w-36 h-7 px-2 text-[11px] rounded border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                                        autoFocus
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          if (resetPwValue.length < 8) {
+                                            onNotify('error', 'Password must be at least 8 characters');
+                                            return;
+                                          }
+                                          await handleUpdateUser(u.id, {
+                                            newPassword: resetPwValue,
+                                            revokeAppPasswords: resetRevokeAppPasswords,
+                                          });
+                                          setResettingPwUserId(null);
+                                          setResetPwValue('');
+                                          setResetRevokeAppPasswords(false);
+                                        }}
+                                        className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setResettingPwUserId(null);
+                                          setResetPwValue('');
+                                          setResetRevokeAppPasswords(false);
+                                        }}
+                                        className="px-2 py-0.5 rounded border border-zinc-300 dark:border-zinc-700 text-[11px]"
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                    <label className="inline-flex items-center gap-1 text-[10px] text-zinc-500 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={resetRevokeAppPasswords}
+                                        onChange={(e) => setResetRevokeAppPasswords(e.target.checked)}
+                                        className="accent-blue-600"
+                                      />
+                                      Revoke WebDAV app passwords
+                                    </label>
                                   </div>
                                 ) : (
                                   <button
@@ -387,6 +421,7 @@ export function AdminUsersTab({
                                     onClick={() => {
                                       setResettingPwUserId(u.id);
                                       setResetPwValue('');
+                                      setResetRevokeAppPasswords(false);
                                     }}
                                     className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
                                     title="Reset password"
@@ -398,9 +433,15 @@ export function AdminUsersTab({
                               )}
                               {!isSelf && (
                                 <button
-                                  onClick={() => handleDeleteUser(u)}
+                                  type="button"
+                                  onClick={() => {
+                                    setDeletingUser(u);
+                                    setDeleteFiles(false);
+                                    setConfirmUsername('');
+                                  }}
                                   className="p-1.5 rounded hover:bg-red-50 dark:hover:bg-red-950/30 text-red-500"
                                   title="Delete user"
+                                  aria-label={`Delete user ${u.username}`}
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
@@ -413,6 +454,116 @@ export function AdminUsersTab({
                   </tbody>
                 </table>
               </div>
+
+              {deletingUser && (
+                <div
+                  className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+                  onClick={() => {
+                    if (!isDeleting) setDeletingUser(null);
+                  }}
+                >
+                  <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="delete-user-modal-title"
+                    onClick={(e) => e.stopPropagation()}
+                    className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-5 shadow-xl space-y-4"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="p-2 rounded-full bg-red-100 dark:bg-red-950/50 text-red-600 dark:text-red-400 shrink-0">
+                        <AlertTriangle className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h3
+                          id="delete-user-modal-title"
+                          className="text-sm font-semibold text-zinc-900 dark:text-zinc-100"
+                        >
+                          Delete user "{deletingUser.username}"?
+                        </h3>
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+                          By default, their Home folder{' '}
+                          <code className="font-mono">/data/users/{deletingUser.rootFolder}</code>{' '}
+                          will be archived to{' '}
+                          <code className="font-mono">
+                            /data/.archived-users/{deletingUser.rootFolder}-&lt;timestamp&gt;
+                          </code>
+                          .
+                        </p>
+                      </div>
+                    </div>
+
+                    <label className="flex items-start gap-2.5 p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/40 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={deleteFiles}
+                        onChange={(e) => {
+                          setDeleteFiles(e.target.checked);
+                          if (!e.target.checked) setConfirmUsername('');
+                        }}
+                        className="mt-0.5 accent-red-600"
+                      />
+                      <div className="text-xs">
+                        <div className="font-medium text-zinc-900 dark:text-zinc-100">
+                          Permanently delete Home folder and all files on disk
+                        </div>
+                        <div className="text-zinc-500 dark:text-zinc-400 mt-0.5">
+                          This cannot be undone. All user files in{' '}
+                          <code className="font-mono">/data/users/{deletingUser.rootFolder}</code>{' '}
+                          will be permanently erased.
+                        </div>
+                      </div>
+                    </label>
+
+                    {deleteFiles && (
+                      <label className="block">
+                        <span className="text-xs text-zinc-600 dark:text-zinc-400">
+                          Type <code className="font-mono font-semibold text-red-600 dark:text-red-400">{deletingUser.username}</code> to confirm permanent deletion:
+                        </span>
+                        <input
+                          type="text"
+                          value={confirmUsername}
+                          onChange={(e) => setConfirmUsername(e.target.value)}
+                          placeholder={deletingUser.username}
+                          autoFocus
+                          className="mt-1.5 w-full h-9 px-3 text-sm rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-zinc-950"
+                        />
+                      </label>
+                    )}
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => setDeletingUser(null)}
+                        className="h-9 px-3 rounded-lg border border-zinc-300 dark:border-zinc-700 text-xs font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-60"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          isDeleting || (deleteFiles && confirmUsername !== deletingUser.username)
+                        }
+                        onClick={async () => {
+                          setIsDeleting(true);
+                          try {
+                            await handleDeleteUser(deletingUser, deleteFiles);
+                            setDeletingUser(null);
+                          } catch {
+                            // error already notified by parent
+                          } finally {
+                            setIsDeleting(false);
+                          }
+                        }}
+                        className="h-9 px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                      >
+                        {isDeleting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        {deleteFiles ? 'Delete User & Files' : 'Delete & Archive Home'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
 
   );

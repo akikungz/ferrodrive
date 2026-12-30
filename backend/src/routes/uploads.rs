@@ -506,6 +506,7 @@ pub async fn complete_upload(
         state.config.pgid,
     )
     .await?;
+    state.quota_cache.invalidate_user(&quota_owner.id);
 
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
     let _ = state.db.delete_upload_session(&clean_id).await;

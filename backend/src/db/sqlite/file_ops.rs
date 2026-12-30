@@ -411,6 +411,56 @@ impl SqliteRepository {
         Ok(res.rows_affected() > 0)
     }
 
+    pub(super) async fn update_stars_path_prefix_impl(
+        &self,
+        user_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> AppResult<()> {
+        let stars = self.list_stars_impl(user_id).await?;
+        let old_trimmed = old_path.trim_end_matches('/');
+        let new_trimmed = new_path.trim_end_matches('/');
+        let old_prefix = format!("{old_trimmed}/");
+        for fp in stars {
+            let updated = if fp == old_path {
+                Some(new_path.to_string())
+            } else if fp.starts_with(&old_prefix) {
+                let suffix = &fp[old_trimmed.len()..];
+                Some(format!("{new_trimmed}{suffix}"))
+            } else {
+                None
+            };
+            if let Some(new_fp) = updated {
+                if new_fp == fp {
+                    continue;
+                }
+                let created_at = sqlx::query_scalar::<_, String>(
+                    "SELECT created_at FROM user_stars WHERE user_id = ? AND file_path = ?",
+                )
+                .bind(user_id)
+                .bind(&fp)
+                .fetch_optional(&self.pool)
+                .await?
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+                sqlx::query(
+                    "INSERT OR IGNORE INTO user_stars (user_id, file_path, created_at)
+                     VALUES (?, ?, ?)",
+                )
+                .bind(user_id)
+                .bind(&new_fp)
+                .bind(&created_at)
+                .execute(&self.pool)
+                .await?;
+                sqlx::query("DELETE FROM user_stars WHERE user_id = ? AND file_path = ?")
+                    .bind(user_id)
+                    .bind(&fp)
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn delete_stars_under_path_impl(
         &self,
         user_id: &str,

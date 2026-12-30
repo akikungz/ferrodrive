@@ -608,4 +608,31 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(page).toHaveURL(/\/@admin\/users$/);
     await expect(page.getByRole('button', { name: 'New Local User' })).toBeVisible();
   });
+
+  test('v1.0.0-rc.1 flows: self-service active sessions modal and audit filters', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(readBootstrapPassword());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // Open Active Sessions modal from Avatar Menu
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: 'Active Sessions' }).click();
+    await expect(page.getByRole('heading', { name: 'Active Sessions' })).toBeVisible();
+    await expect(page.getByText('current', { exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('heading', { name: 'Active Sessions' })).toBeHidden();
+
+    // Verify new Audit Log filter options (Grants & WebDAV)
+    await page.goto('/@admin/audit');
+    const actionSelect = page.getByLabel('Filter audit action');
+    await expect(actionSelect).toBeVisible();
+    await expect(actionSelect.locator('option[value="grant."]')).toHaveCount(1);
+    await expect(actionSelect.locator('option[value="webdav."]')).toHaveCount(1);
+    await page.goto('/@admin/system');
+    await expect(page.getByText('Move WebDAV deletes to Trash')).toBeVisible();
+  });
 });

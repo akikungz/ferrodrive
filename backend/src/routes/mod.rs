@@ -115,6 +115,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/auth/app-passwords/{id}",
             delete(app_passwords::delete_app_password),
         )
+        .route(
+            "/api/auth/sessions",
+            get(auth::list_my_sessions).delete(auth::revoke_other_my_sessions),
+        )
+        .route("/api/auth/sessions/{id}", delete(auth::revoke_my_session))
         .merge(admin_routes)
         .route(
             "/api/files",

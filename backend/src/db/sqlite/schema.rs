@@ -7,9 +7,12 @@ use crate::db::{FileGrant, FileGrantWithUsers, IdentityProviderRecord, Share, Tr
 use crate::error::AppResult;
 
 impl SqliteRepository {
-    pub(super) async fn table_columns(&self, table: &str) -> AppResult<HashSet<String>> {
+    pub(super) async fn table_columns_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        table: &str,
+    ) -> AppResult<HashSet<String>> {
         let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut **tx)
             .await?;
         Ok(rows
             .into_iter()
@@ -17,9 +20,68 @@ impl SqliteRepository {
             .collect())
     }
 
+    pub(super) async fn current_schema_version_impl(&self) -> AppResult<i64> {
+        let version: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(version.unwrap_or(0))
+    }
+
     pub(super) async fn migrate(&self) -> AppResult<()> {
+        sqlx::query("PRAGMA foreign_keys = ON;")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            );",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        let applied_rows = sqlx::query("SELECT version FROM schema_migrations")
+            .fetch_all(&self.pool)
+            .await?;
+        let applied: HashSet<i64> = applied_rows
+            .into_iter()
+            .map(|r| r.get::<i64, _>("version"))
+            .collect();
+
+        if !applied.contains(&1) {
+            let mut tx = self.pool.begin().await?;
+            Self::apply_migration_v1(&mut tx).await?;
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+            )
+            .bind(1i64)
+            .bind("001_baseline_v0_5_schema")
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+
+        if !applied.contains(&2) {
+            let mut tx = self.pool.begin().await?;
+            Self::apply_migration_v2(&mut tx).await?;
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+            )
+            .bind(2i64)
+            .bind("002_v1_indexes")
+            .bind(chrono::Utc::now().to_rfc3339())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn apply_migration_v1(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> AppResult<()> {
         let statements = [
-            "PRAGMA foreign_keys = ON;",
             "CREATE TABLE IF NOT EXISTS users (
                 id TEXT PRIMARY KEY,
                 subject TEXT NOT NULL UNIQUE,
@@ -161,34 +223,34 @@ impl SqliteRepository {
         ];
 
         for stmt in statements {
-            sqlx::query(stmt).execute(&self.pool).await?;
+            sqlx::query(stmt).execute(&mut **tx).await?;
         }
 
-        // Non-destructive column migrations for existing databases
-        let user_cols = self.table_columns("users").await?;
+        // Non-destructive column migrations for existing v0.1-v0.5 databases
+        let user_cols = Self::table_columns_tx(tx, "users").await?;
         if !user_cols.contains("role") {
             sqlx::query("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await?;
         }
         if !user_cols.contains("disabled") {
             sqlx::query("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await?;
         }
         if !user_cols.contains("groups_json") {
             sqlx::query("ALTER TABLE users ADD COLUMN groups_json TEXT NOT NULL DEFAULT '[]'")
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await?;
         }
         if !user_cols.contains("idp_id") {
             sqlx::query("ALTER TABLE users ADD COLUMN idp_id TEXT")
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await?;
         }
         if !user_cols.contains("quota_bytes") {
             sqlx::query("ALTER TABLE users ADD COLUMN quota_bytes INTEGER")
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await?;
         }
 
@@ -198,37 +260,37 @@ impl SqliteRepository {
              WHERE auth_provider = 'local'
                AND NOT EXISTS (SELECT 1 FROM users WHERE role = 'admin')",
         )
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
 
-        let oidc_cols = self.table_columns("oidc_states").await?;
+        let oidc_cols = Self::table_columns_tx(tx, "oidc_states").await?;
         if !oidc_cols.contains("provider_id") {
             sqlx::query(
                 "ALTER TABLE oidc_states ADD COLUMN provider_id TEXT NOT NULL DEFAULT 'default'",
             )
-            .execute(&self.pool)
+            .execute(&mut **tx)
             .await?;
         }
 
-        let upload_cols = self.table_columns("upload_sessions").await?;
+        let upload_cols = Self::table_columns_tx(tx, "upload_sessions").await?;
         if !upload_cols.contains("conflict_policy") {
             sqlx::query(
                 "ALTER TABLE upload_sessions ADD COLUMN conflict_policy TEXT NOT NULL DEFAULT 'overwrite'",
             )
-            .execute(&self.pool)
+            .execute(&mut **tx)
             .await?;
         }
 
-        let share_cols = self.table_columns("shares").await?;
+        let share_cols = Self::table_columns_tx(tx, "shares").await?;
         if !share_cols.contains("share_mode") {
             sqlx::query(
                 "ALTER TABLE shares ADD COLUMN share_mode TEXT NOT NULL DEFAULT 'download'",
             )
-            .execute(&self.pool)
+            .execute(&mut **tx)
             .await?;
         }
 
-        let session_cols = self.table_columns("sessions").await?;
+        let session_cols = Self::table_columns_tx(tx, "sessions").await?;
         for (col, ddl) in [
             (
                 "user_agent",
@@ -248,10 +310,22 @@ impl SqliteRepository {
             ),
         ] {
             if !session_cols.contains(col) {
-                sqlx::query(ddl).execute(&self.pool).await?;
+                sqlx::query(ddl).execute(&mut **tx).await?;
             }
         }
 
+        Ok(())
+    }
+
+    async fn apply_migration_v2(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> AppResult<()> {
+        let statements = [
+            "CREATE INDEX IF NOT EXISTS idx_shares_owner_path ON shares(owner_id, file_path);",
+            "CREATE INDEX IF NOT EXISTS idx_file_grants_owner_path ON file_grants(owner_id, file_path);",
+            "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+        ];
+        for stmt in statements {
+            sqlx::query(stmt).execute(&mut **tx).await?;
+        }
         Ok(())
     }
 

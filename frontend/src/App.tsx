@@ -38,6 +38,7 @@ import { TopBar } from './components/TopBar';
 import { StorageView } from './components/StorageView';
 import { TrashView } from './components/TrashView';
 import { UploadTray } from './components/UploadTray';
+import { UserSessionsModal } from './components/UserSessionsModal';
 import type {
   AccessPermission,
   AuthMode,
@@ -151,6 +152,7 @@ function DriveApp() {
     item: null,
   });
   const [showAppPasswords, setShowAppPasswords] = useState(false);
+  const [showSessions, setShowSessions] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [conflictDialog, setConflictDialog] = useState<{
     operation: 'upload' | 'move' | 'copy';
@@ -619,6 +621,8 @@ function DriveApp() {
         confirmEmptyTrash ||
         pickerState ||
         shareState.open ||
+        showAppPasswords ||
+        showSessions ||
         showChangePassword ||
         conflictDialog !== null
       ) {
@@ -668,6 +672,8 @@ function DriveApp() {
     confirmEmptyTrash,
     pickerState,
     shareState.open,
+    showAppPasswords,
+    showSessions,
     showChangePassword,
     conflictDialog,
     handleOpenItem,
@@ -837,6 +843,7 @@ function DriveApp() {
         onNewFolder={() => setShowNewFolder(true)}
         onOpenAdmin={() => navigate('/@admin')}
         onOpenAppPasswords={() => setShowAppPasswords(true)}
+        onOpenSessions={() => setShowSessions(true)}
         onOpenChangePassword={() => setShowChangePassword(true)}
         onLogout={async () => {
           await api.logout().catch(() => {});
@@ -1344,6 +1351,13 @@ function DriveApp() {
         <AppPasswordsModal
           username={user.username}
           onClose={() => setShowAppPasswords(false)}
+          onNotify={notify}
+        />
+      )}
+
+      {showSessions && (
+        <UserSessionsModal
+          onClose={() => setShowSessions(false)}
           onNotify={notify}
         />
       )}

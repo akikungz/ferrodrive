@@ -15,6 +15,7 @@ use ferrodrive::db::MetadataRepository;
 use ferrodrive::routes;
 use ferrodrive::routes::app_passwords::AppPasswordCache;
 use ferrodrive::security::crypto::load_or_init_master_key;
+use ferrodrive::security::quota::QuotaCache;
 use ferrodrive::security::rate_limit::RateLimiter;
 use ferrodrive::state::AppState;
 use rand::distributions::Alphanumeric;
@@ -87,6 +88,7 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
         http_client: Client::new(),
         oidc_cache: OidcCache::new(),
         app_password_cache: AppPasswordCache::new(),
+        quota_cache: QuotaCache::new(),
         db,
         rate_limiter: RateLimiter::new(rate_limit_max, 60),
     };
@@ -3101,4 +3103,443 @@ async fn test_file_details_metadata_dimensions_and_checksum() {
             .status(),
         StatusCode::FORBIDDEN
     );
+}
+
+#[tokio::test]
+async fn test_v1_rc_user_archive_and_collision_prevention() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create user charlie
+    let pw1 = random_test_secret();
+    let created: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "charlie",
+            "password": pw1,
+            "role": "user"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let charlie_id = created["id"].as_str().unwrap().to_string();
+    let charlie_folder = created["rootFolder"].as_str().unwrap().to_string();
+
+    // Charlie creates a secret file
+    let charlie = new_client();
+    login(&charlie, &base, "charlie", &pw1).await;
+    assert_eq!(
+        charlie
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "path": "/",
+                "name": "secret.txt",
+                "content": "old charlie secret"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Delete charlie with default archive mode
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/admin/users/{charlie_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Original home moved into .archived-users/
+    let orig_home = tmp.path().join("data").join("users").join(&charlie_folder);
+    assert!(!orig_home.exists(), "Original home should be archived");
+    let archived_dir = tmp.path().join("data").join(".archived-users");
+    assert!(archived_dir.exists());
+    let archived_entries: Vec<_> = std::fs::read_dir(&archived_dir)
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(archived_entries.len(), 1);
+    assert!(archived_entries[0].path().join("secret.txt").exists());
+
+    // Leave an orphan directory colliding with next user name "dana"
+    let orphan_dana = tmp.path().join("data").join("users").join("dana");
+    std::fs::create_dir_all(&orphan_dana).unwrap();
+    std::fs::write(orphan_dana.join("orphan.txt"), b"must not leak").unwrap();
+
+    let pw2 = random_test_secret();
+    let dana: Value = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "dana",
+            "password": pw2,
+            "role": "user"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dana_id = dana["id"].as_str().unwrap().to_string();
+    let dana_folder = dana["rootFolder"].as_str().unwrap().to_string();
+    assert_ne!(
+        dana_folder, "dana",
+        "New user must not inherit existing orphan folder on disk"
+    );
+
+    // Delete dana permanently (deleteFiles=true)
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/admin/users/{dana_id}?deleteFiles=true"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert!(!tmp
+        .path()
+        .join("data")
+        .join("users")
+        .join(&dana_folder)
+        .exists());
+}
+
+#[tokio::test]
+async fn test_v1_rc_reserved_at_prefix_and_star_sync() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Top-level @* names must be forbidden
+    for name in ["@admin", "@shares", "@home", "@anything"] {
+        assert_eq!(
+            admin
+                .post(format!("{base}/api/files/mkdir"))
+                .header("X-Requested-With", "XMLHttpRequest")
+                .json(&json!({ "path": "/", "name": name }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN,
+            "Expected {name} to be reserved at Home root"
+        );
+    }
+
+    // Subfolder @notes inside /Docs is allowed
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Docs" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs", "name": "@notes" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Star a file inside /Docs, rename it, then move it — star must follow
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs", "name": "a.txt", "content": "hi" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/star"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs/a.txt" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/rename"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs/a.txt", "newName": "b.txt" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let starred: Value = admin
+        .get(format!("{base}/api/files/starred"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred["items"][0]["path"], "/Docs/b.txt");
+
+    // Rename parent folder /Docs -> /DocsRenamed
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/rename"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/Docs", "newName": "DocsRenamed" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let starred2: Value = admin
+        .get(format!("{base}/api/files/starred"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(starred2["items"][0]["path"], "/DocsRenamed/b.txt");
+}
+
+#[tokio::test]
+async fn test_v1_rc_self_service_sessions_and_password_revocation() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    let user_pw = random_test_secret();
+    let new_pw = random_test_secret();
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/admin/users"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "username": "eve", "password": user_pw, "role": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let dev1 = new_client();
+    let dev2 = new_client();
+    login(&dev1, &base, "eve", &user_pw).await;
+    login(&dev2, &base, "eve", &user_pw).await;
+
+    // List self sessions from dev1
+    let sess_res: Value = dev1
+        .get(format!("{base}/api/auth/sessions"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions = sess_res["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    let current_id = sessions.iter().find(|s| s["isCurrent"] == true).unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let other_id = sessions.iter().find(|s| s["isCurrent"] == false).unwrap()["id"]
+        .as_str()
+        .unwrap();
+
+    // Cannot revoke current session
+    assert_eq!(
+        dev1.delete(format!("{base}/api/auth/sessions/{current_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Revoke other device
+    assert_eq!(
+        dev1.delete(format!("{base}/api/auth/sessions/{other_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dev2.get(format!("{base}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Log dev2 back in, then change password on dev1 -> dev2 kicked, dev1 stays
+    login(&dev2, &base, "eve", &user_pw).await;
+    assert_eq!(
+        dev1.post(format!("{base}/api/auth/local/password"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "currentPassword": user_pw, "newPassword": new_pw }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dev1.get(format!("{base}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dev2.get(format!("{base}/api/auth/me"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn test_v1_rc_webdav_trash_ephemeral_and_streaming_backup() {
+    let (base, tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create App Password for WebDAV
+    let ap_res: Value = admin
+        .post(format!("{base}/api/auth/app-passwords"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "label": "rc-test" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = ap_res["token"].as_str().unwrap();
+
+    // PUT normal file & OS ephemeral file
+    assert_eq!(
+        admin
+            .put(format!("{base}/dav/report.txt"))
+            .basic_auth("admin", Some(token))
+            .body("important")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        admin
+            .put(format!("{base}/dav/.DS_Store"))
+            .basic_auth("admin", Some(token))
+            .body("junk")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // DELETE normal file -> moves to Trash (default webdavDeleteToTrash = true)
+    assert_eq!(
+        admin
+            .delete(format!("{base}/dav/report.txt"))
+            .basic_auth("admin", Some(token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    // DELETE .DS_Store -> permanently deleted (not in Trash)
+    assert_eq!(
+        admin
+            .delete(format!("{base}/dav/.DS_Store"))
+            .basic_auth("admin", Some(token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let trash: Value = admin
+        .get(format!("{base}/api/trash"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = trash["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "report.txt");
+
+    // Audit log records IP (not empty) for webdav.trash / webdav.delete
+    let logs: Value = admin
+        .get(format!("{base}/api/admin/audit-logs?action=webdav."))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let log_arr = logs["logs"].as_array().unwrap();
+    assert!(log_arr.iter().any(|l| l["action"] == "webdav.trash"));
+    assert!(log_arr.iter().any(|l| l["action"] == "webdav.delete"));
+    assert!(log_arr
+        .iter()
+        .all(|l| l["ipAddress"].as_str().unwrap_or("") != "unknown"));
+
+    // Streaming backup includes Content-Length and schema_migrations table
+    let backup_res = admin
+        .get(format!("{base}/api/admin/backup"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(backup_res.status(), StatusCode::OK);
+    assert!(backup_res.headers().get(header::CONTENT_LENGTH).is_some());
+    let backup_bytes = backup_res.bytes().await.unwrap();
+    let restore_path = tmp.path().join("restored.db");
+    std::fs::write(&restore_path, &backup_bytes).unwrap();
+    let restored = SqliteRepository::connect(&restore_path).await.unwrap();
+    assert!(restored.current_schema_version().await.unwrap() >= 2);
 }

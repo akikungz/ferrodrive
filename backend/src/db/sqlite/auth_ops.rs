@@ -337,6 +337,35 @@ impl SqliteRepository {
             .collect())
     }
 
+    pub(super) async fn list_user_active_sessions_impl(
+        &self,
+        user_id: &str,
+        now_iso: &str,
+    ) -> AppResult<Vec<Session>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, expires_at, user_agent, ip_address, created_at, last_seen_at
+             FROM sessions
+             WHERE user_id = ? AND expires_at > ?
+             ORDER BY COALESCE(NULLIF(last_seen_at, ''), created_at, expires_at) DESC",
+        )
+        .bind(user_id)
+        .bind(now_iso)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Session {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                expires_at: r.get("expires_at"),
+                user_agent: r.get("user_agent"),
+                ip_address: r.get("ip_address"),
+                created_at: r.get("created_at"),
+                last_seen_at: r.get("last_seen_at"),
+            })
+            .collect())
+    }
+
     pub(super) async fn delete_session_impl(&self, id: &str) -> AppResult<()> {
         sqlx::query("DELETE FROM sessions WHERE id = ?")
             .bind(id)
@@ -348,6 +377,19 @@ impl SqliteRepository {
     pub(super) async fn delete_user_sessions_impl(&self, user_id: &str) -> AppResult<u64> {
         let res = sqlx::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
+    pub(super) async fn delete_other_user_sessions_impl(
+        &self,
+        user_id: &str,
+        keep_session_id: &str,
+    ) -> AppResult<u64> {
+        let res = sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id != ?")
+            .bind(user_id)
+            .bind(keep_session_id)
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
@@ -586,5 +628,13 @@ impl SqliteRepository {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected() > 0)
+    }
+
+    pub(super) async fn delete_all_user_app_passwords_impl(&self, user_id: &str) -> AppResult<u64> {
+        let res = sqlx::query("DELETE FROM app_passwords WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 }

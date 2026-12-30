@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Cloud,
   FilePlus2,
   FolderPlus,
@@ -45,6 +46,7 @@ interface TopBarProps {
   onNewFolder: () => void;
   onOpenAdmin: () => void;
   onOpenAppPasswords: () => void;
+  onOpenSessions: () => void;
   onOpenChangePassword: () => void;
   onLogout: () => void;
 }
@@ -73,6 +75,7 @@ export function TopBar({
   onNewFolder,
   onOpenAdmin,
   onOpenAppPasswords,
+  onOpenSessions,
   onOpenChangePassword,
   onLogout,
 }: TopBarProps) {
@@ -401,6 +404,17 @@ export function TopBar({
                 >
                   <HardDrive className="w-4 h-4 text-zinc-500" />
                   App Passwords (WebDAV)
+                </button>
+
+                <button
+                  onClick={() => {
+                    setUserMenuOpen(false);
+                    onOpenSessions();
+                  }}
+                  className="w-full px-3.5 py-2 text-sm flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  <Activity className="w-4 h-4 text-zinc-500" />
+                  Active Sessions
                 </button>
 
                 {user.authProvider === 'local' && (

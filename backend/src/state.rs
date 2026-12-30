@@ -10,6 +10,7 @@ use crate::config::{Config, RuntimeSettings};
 use crate::db::{AuditLogEntry, MetadataRepository, User};
 use crate::routes::app_passwords::AppPasswordCache;
 use crate::security::csrf::is_https_request;
+use crate::security::quota::QuotaCache;
 use crate::security::rate_limit::{extract_client_ip, RateLimiter};
 
 #[derive(Clone)]
@@ -20,6 +21,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub oidc_cache: OidcCache,
     pub app_password_cache: AppPasswordCache,
+    pub quota_cache: QuotaCache,
     pub db: Arc<dyn MetadataRepository>,
     pub rate_limiter: RateLimiter,
 }

@@ -120,11 +120,26 @@ impl MetadataRepository for SqliteRepository {
     async fn list_active_sessions(&self, now_iso: &str) -> AppResult<Vec<SessionWithUser>> {
         self.list_active_sessions_impl(now_iso).await
     }
+    async fn list_user_active_sessions(
+        &self,
+        user_id: &str,
+        now_iso: &str,
+    ) -> AppResult<Vec<Session>> {
+        self.list_user_active_sessions_impl(user_id, now_iso).await
+    }
     async fn delete_session(&self, id: &str) -> AppResult<()> {
         self.delete_session_impl(id).await
     }
     async fn delete_user_sessions(&self, user_id: &str) -> AppResult<u64> {
         self.delete_user_sessions_impl(user_id).await
+    }
+    async fn delete_other_user_sessions(
+        &self,
+        user_id: &str,
+        keep_session_id: &str,
+    ) -> AppResult<u64> {
+        self.delete_other_user_sessions_impl(user_id, keep_session_id)
+            .await
     }
     async fn delete_expired_sessions(&self, now_iso: &str) -> AppResult<u64> {
         self.delete_expired_sessions_impl(now_iso).await
@@ -160,6 +175,9 @@ impl MetadataRepository for SqliteRepository {
     }
     async fn delete_app_password(&self, id: &str, user_id: &str) -> AppResult<bool> {
         self.delete_app_password_impl(id, user_id).await
+    }
+    async fn delete_all_user_app_passwords(&self, user_id: &str) -> AppResult<u64> {
+        self.delete_all_user_app_passwords_impl(user_id).await
     }
     async fn create_oidc_state(&self, oidc_state: &OidcState) -> AppResult<()> {
         self.create_oidc_state_impl(oidc_state).await
@@ -268,6 +286,15 @@ impl MetadataRepository for SqliteRepository {
     async fn remove_star(&self, user_id: &str, file_path: &str) -> AppResult<bool> {
         self.remove_star_impl(user_id, file_path).await
     }
+    async fn update_stars_path_prefix(
+        &self,
+        user_id: &str,
+        old_path: &str,
+        new_path: &str,
+    ) -> AppResult<()> {
+        self.update_stars_path_prefix_impl(user_id, old_path, new_path)
+            .await
+    }
     async fn delete_stars_under_path(&self, user_id: &str, target_path: &str) -> AppResult<()> {
         self.delete_stars_under_path_impl(user_id, target_path)
             .await
@@ -286,6 +313,9 @@ impl MetadataRepository for SqliteRepository {
     }
     async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>> {
         self.list_expired_trash_items_impl(now_iso).await
+    }
+    async fn current_schema_version(&self) -> AppResult<i64> {
+        self.current_schema_version_impl().await
     }
     async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()> {
         self.backup_database_impl(dest_path).await
