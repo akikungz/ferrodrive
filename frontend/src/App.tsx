@@ -102,6 +102,7 @@ function DriveApp() {
   const [order, setOrder] = useState<SortOrder>('asc');
   const [search, setSearch] = useState('');
   const [recursiveSearch, setRecursiveSearch] = useState(false);
+  const [contentSearch, setContentSearch] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('ferrodrive_sidebar_collapsed') === '1'
   );
@@ -215,7 +216,7 @@ function DriveApp() {
         ) {
           const searchBase =
             pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
-          const sres = await api.searchFiles(trimmedSearch, searchBase);
+          const sres = await api.searchFiles(trimmedSearch, searchBase, 100, contentSearch);
           setScope('search');
           setPermission('owner');
           setBreadcrumbs([
@@ -297,7 +298,7 @@ function DriveApp() {
         setLoadingFiles(false);
       }
     },
-    [user, currentPath, sort, order, search, recursiveSearch, notify]
+    [user, currentPath, sort, order, search, recursiveSearch, contentSearch, notify]
   );
 
   useEffect(() => {
@@ -307,7 +308,7 @@ function DriveApp() {
     }, search ? 180 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, currentPath, sort, order, search, recursiveSearch]);
+  }, [user, currentPath, sort, order, search, recursiveSearch, contentSearch]);
 
   const handleToggleStar = useCallback(
     async (item: FileItem) => {
@@ -701,6 +702,8 @@ function DriveApp() {
         onSearchChange={setSearch}
         recursiveSearch={recursiveSearch}
         onToggleRecursiveSearch={() => setRecursiveSearch((r) => !r)}
+        contentSearch={contentSearch}
+        onToggleContentSearch={() => setContentSearch((c) => !c)}
         searchInputRef={searchInputRef}
         viewMode={viewMode}
         onViewModeChange={handleViewModeChange}

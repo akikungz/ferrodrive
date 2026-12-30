@@ -29,6 +29,8 @@ interface TopBarProps {
   onSearchChange: (val: string) => void;
   recursiveSearch: boolean;
   onToggleRecursiveSearch: () => void;
+  contentSearch: boolean;
+  onToggleContentSearch: () => void;
   searchInputRef: React.RefObject<HTMLInputElement | null>;
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
@@ -54,6 +56,8 @@ export function TopBar({
   onSearchChange,
   recursiveSearch,
   onToggleRecursiveSearch,
+  contentSearch,
+  onToggleContentSearch,
   searchInputRef,
   viewMode,
   onViewModeChange,
@@ -147,7 +151,7 @@ export function TopBar({
                     : 'Filter current folder...'
                 }
                 className={`w-full h-9 pl-9 ${
-                  showRecursiveToggle ? 'pr-20' : 'pr-9'
+                  showRecursiveToggle ? (recursiveSearch ? 'pr-32' : 'pr-20') : 'pr-9'
                 } text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800/80 border border-transparent focus:border-blue-500 focus:bg-white dark:focus:bg-zinc-900 focus:outline-none transition-colors placeholder:text-zinc-400 dark:placeholder:text-zinc-500`}
               />
               <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -161,21 +165,39 @@ export function TopBar({
                   </button>
                 )}
                 {showRecursiveToggle && (
-                  <button
-                    type="button"
-                    onClick={onToggleRecursiveSearch}
-                    title="Search all subfolders (Ctrl+K)"
-                    aria-label="Toggle recursive search"
-                    aria-pressed={recursiveSearch}
-                    className={`h-6 px-1.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors ${
-                      recursiveSearch
-                        ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
-                        : 'text-zinc-500 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80'
-                    }`}
-                  >
-                    <FolderSearch className="w-3 h-3" />
-                    <span>All</span>
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={onToggleRecursiveSearch}
+                      title="Search all subfolders (Ctrl+K)"
+                      aria-label="Toggle recursive search"
+                      aria-pressed={recursiveSearch}
+                      className={`h-6 px-1.5 rounded text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                        recursiveSearch
+                          ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                          : 'text-zinc-500 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80'
+                      }`}
+                    >
+                      <FolderSearch className="w-3 h-3" />
+                      <span>All</span>
+                    </button>
+                    {recursiveSearch && (
+                      <button
+                        type="button"
+                        onClick={onToggleContentSearch}
+                        title="Also search inside text, markdown, and code files"
+                        aria-label="Toggle content search"
+                        aria-pressed={contentSearch}
+                        className={`h-6 px-1.5 rounded text-[11px] font-medium flex items-center transition-colors ${
+                          contentSearch
+                            ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                            : 'text-zinc-500 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80'
+                        }`}
+                      >
+                        Text
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             </div>

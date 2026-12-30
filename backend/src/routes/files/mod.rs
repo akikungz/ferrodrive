@@ -1,3 +1,4 @@
+mod content_search;
 mod discovery;
 mod mutations;
 mod transfer;
@@ -53,6 +54,10 @@ pub struct FileEntryDto {
     pub grant_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub starred: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub match_line: Option<usize>,
 }
 
 pub fn build_breadcrumbs(virtual_path: &str, root_label: &str) -> Vec<BreadcrumbItem> {
@@ -214,6 +219,8 @@ pub fn read_directory_items(
             shared_by: None,
             grant_id: None,
             starred: None,
+            snippet: None,
+            match_line: None,
         });
     }
 
@@ -370,6 +377,8 @@ pub async fn list_files(
                     shared_by: Some(item.owner_display_name),
                     grant_id: Some(g.id),
                     starred: None,
+                    snippet: None,
+                    match_line: None,
                 });
             }
 

@@ -2614,3 +2614,71 @@ async fn test_admin_sqlite_backup_download() {
         .unwrap();
     assert!(!log_res["logs"].as_array().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn test_full_text_content_search() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    admin
+        .post(format!("{base}/api/files/mkdir"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "Notes" }))
+        .send()
+        .await
+        .unwrap();
+    admin
+        .post(format!("{base}/api/files/create"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/Notes",
+            "name": "architecture.md",
+            "content": "Line one\nSecret keyword: zephyrine-quantum-42\nLine three"
+        }))
+        .send()
+        .await
+        .unwrap();
+    admin
+        .post(format!("{base}/api/files/create"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/Notes",
+            "name": "binary.txt",
+            "content": "alpha\0zephyrine-quantum-42\0omega"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Without content=true -> no match on filename
+    let no_content: Value = admin
+        .get(format!("{base}/api/files/search?q=zephyrine-quantum-42"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(no_content["items"].as_array().unwrap().len(), 0);
+
+    // With content=true -> finds architecture.md line 2 and ignores binary.txt with NUL byte
+    let with_content: Value = admin
+        .get(format!(
+            "{base}/api/files/search?q=zephyrine-quantum-42&content=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = with_content["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "architecture.md");
+    assert_eq!(items[0]["matchLine"], 2);
+    assert!(items[0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("zephyrine-quantum-42"));
+}

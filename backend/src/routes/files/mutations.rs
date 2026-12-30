@@ -156,6 +156,8 @@ pub async fn create_file(
         shared_by,
         grant_id,
         starred: if is_home { Some(false) } else { None },
+        snippet: None,
+        match_line: None,
     };
 
     Ok((StatusCode::CREATED, Json(entry)))

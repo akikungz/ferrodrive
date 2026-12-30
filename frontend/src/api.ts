@@ -290,8 +290,9 @@ export const api = {
     return request(`/api/files?${qs.toString()}`);
   },
 
-  searchFiles(q: string, path = '/', limit = 100): Promise<SearchFilesResponse> {
+  searchFiles(q: string, path = '/', limit = 100, content = false): Promise<SearchFilesResponse> {
     const qs = new URLSearchParams({ q: q.trim(), path, limit: String(limit) });
+    if (content) qs.set('content', 'true');
     return request(`/api/files/search?${qs.toString()}`);
   },
 

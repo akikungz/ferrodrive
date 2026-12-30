@@ -94,6 +94,8 @@ export interface FileItem {
   sharedBy?: string;
   grantId?: string;
   starred?: boolean;
+  snippet?: string;
+  matchLine?: number;
 }
 
 export interface StorageInfo {
