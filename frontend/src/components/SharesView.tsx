@@ -17,22 +17,32 @@ import {
 } from 'lucide-react';
 import { api, formatDate, parentPath } from '../api';
 import type { FileGrantDto, ShareItem } from '../types';
+import type { SharesTab } from '../utils/routes';
 
 interface SharesViewProps {
   allowPublicShares: boolean;
+  activeTab?: SharesTab;
+  onTabChange?: (tab: SharesTab) => void;
   onNavigate: (path: string) => void;
   onNotify: (type: 'success' | 'error' | 'info', msg: string) => void;
 }
 
-type SharesTab = 'public' | 'users';
 type ModeFilter = 'all' | 'download' | 'upload';
 
 export function SharesView({
   allowPublicShares,
+  activeTab,
+  onTabChange,
   onNavigate,
   onNotify,
 }: SharesViewProps) {
-  const [tab, setTab] = useState<SharesTab>('public');
+  const [internalTab, setInternalTab] = useState<SharesTab>(activeTab ?? 'public');
+  const tab: SharesTab = activeTab ?? internalTab;
+
+  const setTab = (next: SharesTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [modeFilter, setModeFilter] = useState<ModeFilter>('all');
   const [query, setQuery] = useState('');
   const [shares, setShares] = useState<ShareItem[]>([]);
