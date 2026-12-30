@@ -366,6 +366,23 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(page.getByText(/Found 1 duplicate group/)).toBeVisible();
     await expect(page.getByText(/Reclaimable:/)).toBeVisible();
 
+    // Verify fixed viewport-locked sidebar does not stretch or scroll with main content
+    const vp = page.viewportSize()!;
+    const asideBoxBefore = await aside.boundingBox();
+    expect(asideBoxBefore).not.toBeNull();
+    expect(Math.abs(asideBoxBefore!.height - (vp.height - 56))).toBeLessThanOrEqual(2);
+    expect(asideBoxBefore!.y).toBe(56);
+    const homeBtnBox = await aside.getByRole('button', { name: 'My Home' }).boundingBox();
+    const sharedStorageBox = await aside.getByText('Shared storage').boundingBox();
+    expect(homeBtnBox!.y).toBeGreaterThanOrEqual(56);
+    expect(sharedStorageBox!.y + sharedStorageBox!.height).toBeLessThanOrEqual(vp.height);
+
+    await page.locator('main').evaluate((el) => {
+      el.scrollTop = 300;
+    });
+    const asideBoxAfter = await aside.boundingBox();
+    expect(asideBoxAfter!.y).toBe(56);
+
     // 4. Create a File Drop (upload-only) public share link on /DropBox and test as anonymous user
     await aside.getByRole('button', { name: 'My Home' }).click();
     await page.getByRole('button', { name: 'New Folder' }).first().click();

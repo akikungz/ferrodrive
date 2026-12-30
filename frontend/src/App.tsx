@@ -629,7 +629,7 @@ function DriveApp() {
 
   return (
     <div
-      className="min-h-screen flex flex-col bg-zinc-50 dark:bg-zinc-950 relative"
+      className="h-dvh overflow-hidden flex flex-col bg-zinc-50 dark:bg-zinc-950 relative"
       onDragEnter={(e) => {
         if (!canWrite || isInternalDrag(e.dataTransfer) || !e.dataTransfer.types.includes('Files')) return;
         e.preventDefault();
@@ -728,7 +728,7 @@ function DriveApp() {
         }}
       />
 
-      <div className="flex-1 flex min-h-0">
+      <div className="flex-1 flex min-h-0 overflow-hidden">
         <Sidebar
           scope={scope}
           collapsed={sidebarCollapsed}
@@ -740,7 +740,7 @@ function DriveApp() {
           onOpenShares={() => setShareState({ open: true, item: null })}
         />
 
-        <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
           {scope !== 'storage' && (
             <BreadcrumbBar
               scope={scope}
@@ -771,7 +771,7 @@ function DriveApp() {
           )}
 
           <main
-            className="flex-1 flex flex-col min-h-0"
+            className="flex-1 flex flex-col min-h-0 overflow-y-auto"
             onClick={() => {
               if (contextMenu) setContextMenu(null);
             }}

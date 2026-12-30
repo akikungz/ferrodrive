@@ -113,7 +113,7 @@ export function TopBar({
   const showViewToggle = scope !== 'storage' && scope !== 'trash';
 
   return (
-    <header className="sticky top-0 z-30 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md">
+    <header className="shrink-0 sticky top-0 z-30 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md">
       <div className="h-full px-3 sm:px-5 flex items-center gap-2 sm:gap-4">
         {/* Mobile sidebar menu trigger */}
         <button

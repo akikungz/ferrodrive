@@ -30,7 +30,7 @@ export function TrashView({
   return (
     <div className="flex-1 flex flex-col min-h-0">
       {/* Retention banner & bulk actions */}
-      <div className="px-3 sm:px-5 py-2.5 border-b border-zinc-200 dark:border-zinc-800 bg-amber-50/70 dark:bg-amber-950/20 flex items-center justify-between gap-3 flex-wrap">
+      <div className="shrink-0 px-3 sm:px-5 py-2.5 border-b border-zinc-200 dark:border-zinc-800 bg-amber-50/70 dark:bg-amber-950/20 flex items-center justify-between gap-3 flex-wrap">
         <p className="text-xs text-amber-800 dark:text-amber-300">
           {selectedItems.length > 0
             ? `${selectedItems.length} item(s) selected in Trash.`
@@ -81,7 +81,7 @@ export function TrashView({
           </p>
         </div>
       ) : (
-        <div className="w-full overflow-x-auto pb-20">
+        <div className="w-full flex-1 min-h-0 overflow-auto pb-20">
           <table className="w-full border-collapse text-sm">
             <thead>
               <tr className="border-b border-zinc-200 dark:border-zinc-800 text-left text-xs font-medium text-zinc-500 dark:text-zinc-400 select-none">
