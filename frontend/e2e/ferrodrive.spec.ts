@@ -600,9 +600,12 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await page.goBack();
     await expect(page).toHaveURL(/\/$/);
 
-    // 5. Legacy /?path=%2F%40storage bookmark canonicalizes to /@storage
-    await page.goto('/?path=%2F%40storage');
+    // 5. Direct deep links to /@storage and /@admin/users load cleanly
+    await page.goto('/@storage');
     await expect(page).toHaveURL(/\/@storage$/);
     await expect(page.getByRole('heading', { name: 'Storage Analyzer' })).toBeVisible();
+    await page.goto('/@admin/users');
+    await expect(page).toHaveURL(/\/@admin\/users$/);
+    await expect(page.getByRole('button', { name: 'New Local User' })).toBeVisible();
   });
 });

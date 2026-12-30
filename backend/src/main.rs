@@ -4,14 +4,14 @@ use std::sync::Arc;
 use chrono::Utc;
 use tracing_subscriber::EnvFilter;
 
-use ferrodrive::auth::oidc::{OidcCache, OidcProviderConfig};
+use ferrodrive::auth::oidc::OidcCache;
 use ferrodrive::bootstrap_local_admin;
 use ferrodrive::config::{Config, RuntimeSettings};
 use ferrodrive::db::sqlite::SqliteRepository;
-use ferrodrive::db::{IdentityProviderRecord, MetadataRepository};
+use ferrodrive::db::MetadataRepository;
 use ferrodrive::routes;
 use ferrodrive::routes::app_passwords::AppPasswordCache;
-use ferrodrive::security::crypto::{encrypt_secret, load_or_init_master_key};
+use ferrodrive::security::crypto::load_or_init_master_key;
 use ferrodrive::security::rate_limit::RateLimiter;
 use ferrodrive::state::AppState;
 
@@ -89,52 +89,6 @@ async fn main() {
         .timeout(std::time::Duration::from_secs(15))
         .build()
         .expect("Failed to initialize HTTP client");
-
-    // Optional one-time seed: if legacy OIDC env vars are set and DB has no IdPs yet
-    if config.oidc_enabled
-        && !config.oidc_issuer_url.is_empty()
-        && !config.oidc_client_id.is_empty()
-        && db
-            .list_identity_providers(false)
-            .await
-            .unwrap_or_default()
-            .is_empty()
-    {
-        let oidc_cfg = OidcProviderConfig {
-            issuer_url: config.oidc_issuer_url.clone(),
-            client_id: config.oidc_client_id.clone(),
-            scopes: config.oidc_scopes.clone(),
-            redirect_url: if config.oidc_redirect_url.is_empty() {
-                None
-            } else {
-                Some(config.oidc_redirect_url.clone())
-            },
-            username_claim: "preferred_username".to_string(),
-            groups_claim: "groups".to_string(),
-            allowed_group: None,
-            admin_group: None,
-        };
-        let secret_enc = if config.oidc_client_secret.is_empty() {
-            None
-        } else {
-            encrypt_secret(&master_key, &config.oidc_client_secret).ok()
-        };
-        let now = Utc::now().to_rfc3339();
-        let _ = db
-            .upsert_identity_provider(&IdentityProviderRecord {
-                id: "default-oidc".to_string(),
-                name: "SSO (OIDC)".to_string(),
-                kind: "oidc".to_string(),
-                enabled: true,
-                priority: 0,
-                config_json: serde_json::to_string(&oidc_cfg).unwrap_or_else(|_| "{}".to_string()),
-                secret_enc,
-                created_at: now.clone(),
-                updated_at: now,
-            })
-            .await;
-        tracing::info!("Seeded OIDC provider from environment variables into SQLite");
-    }
 
     let rate_limiter = RateLimiter::new(
         config.rate_limit_max_requests,
@@ -223,7 +177,6 @@ async fn main() {
     tracing::info!(
         addr = %addr,
         base_url = %config.app_base_url,
-        oidc_enabled = config.oidc_enabled,
         isolation = config.user_isolation_mode.as_str(),
         data_dir = ?config.data_dir,
         "Ferrodrive server listening"

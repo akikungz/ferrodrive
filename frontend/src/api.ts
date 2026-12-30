@@ -97,13 +97,6 @@ export const api = {
     });
   },
 
-  localLogin(username: string, password: string): Promise<AuthMeResponse> {
-    return request('/api/auth/local/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    });
-  },
-
   changeLocalPassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }> {
     return request('/api/auth/local/password', {
       method: 'POST',

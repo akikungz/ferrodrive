@@ -48,22 +48,12 @@ function parseSharesTab(seg: string | undefined): SharesTab {
 }
 
 /**
- * Parses the current browser `pathname` and `search` into Ferrodrive's internal virtual path
- * plus active sub-tab for `/admin/*` and `/shares/*`.
- * Also supports legacy `/?path=...` bookmarks for backwards compatibility.
+ * Parses the browser `pathname` into Ferrodrive's canonical `/@*` virtual path
+ * plus active sub-tab for `/@admin/*` and `/@shares/*`.
  */
-export function parseBrowserLocation(pathname: string, search = ''): ParsedRoute {
+export function parseBrowserLocation(pathname: string): ParsedRoute {
   const cleanPath = pathname.replace(/\/+$/, '') || '/';
-
   if (cleanPath === '/') {
-    const legacy = new URLSearchParams(search).get('path');
-    if (legacy && legacy.startsWith('/')) {
-      return {
-        virtualPath: legacy,
-        adminTab: DEFAULT_ADMIN_TAB,
-        sharesTab: DEFAULT_SHARES_TAB,
-      };
-    }
     return {
       virtualPath: '/',
       adminTab: DEFAULT_ADMIN_TAB,
@@ -77,42 +67,32 @@ export function parseBrowserLocation(pathname: string, search = ''): ParsedRoute
 
   switch (head) {
     case '@home':
-    case 'files': {
       return {
         virtualPath: rest.length > 0 ? `/${rest.join('/')}` : '/',
         adminTab: DEFAULT_ADMIN_TAB,
         sharesTab: DEFAULT_SHARES_TAB,
       };
-    }
     case '@shared':
-    case 'shared': {
       return {
         virtualPath: rest.length > 0 ? `/@shared/${rest.join('/')}` : '/@shared',
         adminTab: DEFAULT_ADMIN_TAB,
         sharesTab: DEFAULT_SHARES_TAB,
       };
-    }
     case '@starred':
-    case 'starred':
       return { virtualPath: '/@starred', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
     case '@recent':
-    case 'recent':
       return { virtualPath: '/@recent', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
     case '@trash':
-    case 'trash':
       return { virtualPath: '/@trash', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
     case '@storage':
-    case 'storage':
       return { virtualPath: '/@storage', adminTab: DEFAULT_ADMIN_TAB, sharesTab: DEFAULT_SHARES_TAB };
     case '@shares':
-    case 'shares':
       return {
         virtualPath: '/@shares',
         adminTab: DEFAULT_ADMIN_TAB,
         sharesTab: parseSharesTab(rest[0]),
       };
     case '@admin':
-    case 'admin':
       return {
         virtualPath: '/@admin',
         adminTab: parseAdminTab(rest[0]),
@@ -128,7 +108,7 @@ export function parseBrowserLocation(pathname: string, search = ''): ParsedRoute
 }
 
 /**
- * Builds a clean path-based browser URL from an internal virtual path and optional tab state.
+ * Builds a clean `/@*` browser URL from an internal virtual path and optional tab state.
  */
 export function buildBrowserPath(
   virtualPath: string,

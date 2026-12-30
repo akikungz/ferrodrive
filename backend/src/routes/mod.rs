@@ -31,8 +31,6 @@ struct Assets;
 
 pub fn build_router(state: AppState) -> Router {
     let rate_limited = Router::new()
-        .route("/api/auth/login", get(auth::oidc_login))
-        .route("/api/auth/callback", get(auth::oidc_callback))
         .route(
             "/api/auth/oidc/{provider_id}/login",
             get(auth::oidc_login_by_id),
@@ -41,7 +39,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/auth/oidc/{provider_id}/callback",
             get(auth::oidc_callback_by_id),
         )
-        .route("/api/auth/local/login", post(auth::local_login))
         .route("/api/auth/password/login", post(auth::password_login))
         .route(
             "/api/public/s/{token}/verify",

@@ -57,12 +57,6 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
         puid: None,
         pgid: None,
         user_isolation_mode: UserIsolationMode::PerUser,
-        oidc_enabled: false,
-        oidc_issuer_url: String::new(),
-        oidc_client_id: String::new(),
-        oidc_client_secret: String::new(),
-        oidc_redirect_url: String::new(),
-        oidc_scopes: "openid profile email".to_string(),
         admin_username: "admin".to_string(),
         session_ttl_hours: 24,
         rate_limit_max_requests: rate_limit_max,
@@ -2484,13 +2478,13 @@ async fn test_proxy_header_spoofing_and_real_client_ip() {
 
     // Login with spoofed proxy headers & internal verified IP header (TRUST_PROXY=false)
     let login_res = admin
-        .post(format!("{base}/api/auth/local/login"))
+        .post(format!("{base}/api/auth/password/login"))
         .header("X-Requested-With", "XMLHttpRequest")
         .header("X-Forwarded-For", "203.0.113.9")
         .header("X-Forwarded-Proto", "https")
         .header("X-Forwarded-Host", "evil.example.com")
         .header("X-Ferrodrive-Verified-Ip", "198.51.100.7")
-        .json(&json!({ "username": "admin", "password": admin_pass() }))
+        .json(&json!({ "providerId": "local", "username": "admin", "password": admin_pass() }))
         .send()
         .await
         .unwrap();

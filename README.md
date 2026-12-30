@@ -54,7 +54,7 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
 - **Security Hardened:**
   - Canonical path & symlink escape prevention (`403 Forbidden`), including per-item symlink guard roots in multi-item ZIP streams.
   - Stored XSS hardening: inline scriptable files (`.html`, `.htm`, `.xhtml`, `.xml`, `.js`, `.mjs`) downgraded to `text/plain; charset=utf-8` plus `Content-Security-Policy: sandbox` on previews/downloads (and strict CSP + `Permissions-Policy` on the SPA).
-  - Reverse-proxy-aware CSRF validation, opt-in proxy header trust (`TRUST_PROXY`), per-IP / per-account / per-share-token rate limiting, Argon2id/Bcrypt password verification, and RFC 4515 LDAP filter escaping.
+  - Reverse-proxy-aware CSRF validation, opt-in proxy header trust (`TRUST_PROXY`), per-IP / per-account / per-share-token rate limiting, Argon2id password hashing and verification, and RFC 4515 LDAP filter escaping.
 
 ---
 

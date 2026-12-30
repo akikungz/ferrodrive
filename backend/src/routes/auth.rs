@@ -296,30 +296,6 @@ pub async fn password_login(
 }
 
 #[derive(Deserialize)]
-pub struct LocalLoginPayload {
-    pub username: String,
-    pub password: String,
-}
-
-/// Backward-compatible alias for `/api/auth/local/login`.
-pub async fn local_login(
-    state: State<AppState>,
-    headers: HeaderMap,
-    Json(payload): Json<LocalLoginPayload>,
-) -> AppResult<Response> {
-    password_login(
-        state,
-        headers,
-        Json(PasswordLoginPayload {
-            provider_id: Some("local".to_string()),
-            username: payload.username,
-            password: payload.password,
-        }),
-    )
-    .await
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangePasswordPayload {
     pub current_password: String,
@@ -416,16 +392,6 @@ pub async fn oidc_login_by_id(
     AxumPath(provider_id): AxumPath<String>,
 ) -> AppResult<Response> {
     start_oidc_flow(&state, &headers, &provider_id).await
-}
-
-/// Legacy alias `/api/auth/login` -> picks first enabled OIDC provider if available.
-pub async fn oidc_login(State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
-    let providers = state.db.list_identity_providers(true).await?;
-    if let Some(first_oidc) = providers.into_iter().find(|p| p.kind == "oidc") {
-        start_oidc_flow(&state, &headers, &first_oidc.id).await
-    } else {
-        Ok(Redirect::to("/?login=local").into_response())
-    }
 }
 
 #[derive(Deserialize)]
@@ -554,14 +520,6 @@ pub async fn oidc_callback_by_id(
     Query(query): Query<OidcCallbackQuery>,
 ) -> AppResult<Response> {
     finish_oidc_flow(&state, &headers, Some(&provider_id), query).await
-}
-
-pub async fn oidc_callback(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<OidcCallbackQuery>,
-) -> AppResult<Response> {
-    finish_oidc_flow(&state, &headers, None, query).await
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
