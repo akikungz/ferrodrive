@@ -426,4 +426,90 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
       page.getByRole('main').getByText('guest-upload.txt', { exact: true })
     ).toBeVisible();
   });
+
+  test('v0.5.0 flows: full-text content search, WebDAV app passwords, and admin SQLite backup', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(readBootstrapPassword());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // 1. Create a file with unique body text and search via All + Text content search
+    await page.getByRole('button', { name: 'New File' }).first().click();
+    await page.getByPlaceholder('notes.md').fill('search-target.md');
+    await page.getByRole('button', { name: 'Create' }).click();
+    await expect(page.getByLabel('File editor')).toBeVisible();
+    await page
+      .getByLabel('File editor')
+      .fill('Intro line\nFound needle: quantum-ferro-needle-42\nEnd line');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await expect(page.getByLabel('File editor')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+
+    await page.getByRole('button', { name: 'Toggle recursive search' }).click();
+    await page.getByRole('button', { name: 'Toggle content search' }).click();
+    await page
+      .getByPlaceholder('Search all subfolders (Ctrl+K)...')
+      .fill('quantum-ferro-needle-42');
+    await expect(
+      page.getByRole('main').getByText('search-target.md', { exact: true })
+    ).toBeVisible();
+    await expect(
+      page.getByRole('main').getByText(/quantum-ferro-needle-42/)
+    ).toBeVisible();
+    await page.getByRole('button', { name: 'Clear search' }).click();
+
+    // 2. App Passwords & built-in RFC 4918 WebDAV server
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: 'App Passwords (WebDAV)' }).click();
+    await page.getByLabel('App password label').fill('Playwright DAV');
+    await page.getByRole('button', { name: 'Generate' }).click();
+    const tokenEl = page.getByTestId('new-app-password-token');
+    await expect(tokenEl).toBeVisible();
+    const apToken = (await tokenEl.innerText()).trim();
+    expect(apToken.startsWith('fdap_')).toBe(true);
+
+    const basicAuth = 'Basic ' + Buffer.from(`admin:${apToken}`).toString('base64');
+    const putRes = await page.request.fetch('/dav/from-webdav.txt', {
+      method: 'PUT',
+      headers: { Authorization: basicAuth },
+      data: 'uploaded via webdav e2e',
+    });
+    expect(putRes.status()).toBe(201);
+
+    const pfRes = await page.request.fetch('/dav/', {
+      method: 'PROPFIND',
+      headers: { Authorization: basicAuth, Depth: '1' },
+    });
+    expect(pfRes.status()).toBe(207);
+    expect(await pfRes.text()).toContain('from-webdav.txt');
+
+    await page.getByRole('button', { name: 'Revoke' }).click();
+    await expect(page.getByText('No app passwords created yet.')).toBeVisible();
+
+    const pfAfter = await page.request.fetch('/dav/', {
+      method: 'PROPFIND',
+      headers: { Authorization: basicAuth, Depth: '1' },
+    });
+    expect(pfAfter.status()).toBe(401);
+
+    await page.keyboard.press('Escape');
+    await page.reload();
+    await expect(
+      page.getByRole('main').getByText('from-webdav.txt', { exact: true })
+    ).toBeVisible();
+
+    // 3. Admin Settings -> System -> Online SQLite Backup
+    await page.getByRole('button', { name: 'User menu' }).click();
+    await page.getByRole('button', { name: /Admin Settings/i }).click();
+    await page.getByRole('button', { name: 'System' }).click();
+    await expect(page.getByText('Database Backup')).toBeVisible();
+
+    const backupRes = await page.request.get('/api/admin/backup');
+    expect(backupRes.status()).toBe(200);
+    const backupBuf = await backupRes.body();
+    expect(backupBuf.subarray(0, 15).toString('utf8')).toBe('SQLite format 3');
+  });
 });

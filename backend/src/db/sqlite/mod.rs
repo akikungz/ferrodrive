@@ -11,8 +11,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::SqlitePool;
 
 use super::{
-    AuditLogEntry, FileGrant, FileGrantWithUsers, IdentityProviderRecord, MetadataRepository,
-    OidcState, Session, SessionWithUser, Share, TrashItem, UploadSession, User,
+    AppPasswordRecord, AuditLogEntry, FileGrant, FileGrantWithUsers, IdentityProviderRecord,
+    MetadataRepository, OidcState, Session, SessionWithUser, Share, TrashItem, UploadSession, User,
 };
 use crate::error::AppResult;
 
@@ -143,6 +143,24 @@ impl MetadataRepository for SqliteRepository {
     async fn prune_old_audit_logs(&self, cutoff_iso: &str) -> AppResult<u64> {
         self.prune_old_audit_logs_impl(cutoff_iso).await
     }
+    async fn create_app_password(&self, rec: &AppPasswordRecord) -> AppResult<()> {
+        self.create_app_password_impl(rec).await
+    }
+    async fn list_app_passwords(&self, user_id: &str) -> AppResult<Vec<AppPasswordRecord>> {
+        self.list_app_passwords_impl(user_id).await
+    }
+    async fn find_app_password_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> AppResult<Option<(AppPasswordRecord, User)>> {
+        self.find_app_password_by_prefix_impl(prefix).await
+    }
+    async fn touch_app_password(&self, id: &str, last_used_at: &str) -> AppResult<()> {
+        self.touch_app_password_impl(id, last_used_at).await
+    }
+    async fn delete_app_password(&self, id: &str, user_id: &str) -> AppResult<bool> {
+        self.delete_app_password_impl(id, user_id).await
+    }
     async fn create_oidc_state(&self, oidc_state: &OidcState) -> AppResult<()> {
         self.create_oidc_state_impl(oidc_state).await
     }
@@ -268,5 +286,8 @@ impl MetadataRepository for SqliteRepository {
     }
     async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>> {
         self.list_expired_trash_items_impl(now_iso).await
+    }
+    async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()> {
+        self.backup_database_impl(dest_path).await
     }
 }

@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod app_passwords;
 pub mod auth;
 pub mod files;
 pub mod grants;
@@ -7,12 +8,13 @@ pub mod storage;
 pub mod thumbnails;
 pub mod trash;
 pub mod uploads;
+pub mod webdav;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::{header, StatusCode, Uri};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde_json::json;
@@ -94,7 +96,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/admin/sessions", get(admin::list_sessions))
         .route("/api/admin/sessions/{id}", delete(admin::revoke_session))
-        .route("/api/admin/audit-logs", get(admin::list_audit_logs));
+        .route("/api/admin/audit-logs", get(admin::list_audit_logs))
+        .route("/api/admin/backup", get(admin::download_backup));
 
     let api = Router::new()
         .route("/api/health", get(health))
@@ -106,6 +109,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/auth/local/password",
             post(auth::change_local_password),
+        )
+        .route(
+            "/api/auth/app-passwords",
+            get(app_passwords::list_app_passwords).post(app_passwords::create_app_password),
+        )
+        .route(
+            "/api/auth/app-passwords/{id}",
+            delete(app_passwords::delete_app_password),
         )
         .merge(admin_routes)
         .route(
@@ -184,8 +195,19 @@ pub fn build_router(state: AppState) -> Router {
         ))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
 
+    let webdav_routes = Router::new()
+        .route("/dav", any(webdav::handle_webdav))
+        .route("/dav/", any(webdav::handle_webdav))
+        .route("/dav/{*path}", any(webdav::handle_webdav))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            client_ip_middleware,
+        ))
+        .layer(DefaultBodyLimit::disable());
+
     Router::new()
         .merge(api)
+        .merge(webdav_routes)
         .fallback(static_handler)
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -214,7 +236,11 @@ async fn health() -> impl IntoResponse {
 async fn static_handler(uri: Uri) -> Response {
     let raw_path = uri.path().trim_start_matches('/');
 
-    if raw_path.starts_with("api/") || raw_path == "api" {
+    if raw_path.starts_with("api/")
+        || raw_path == "api"
+        || raw_path.starts_with("dav/")
+        || raw_path == "dav"
+    {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "API endpoint not found" })),

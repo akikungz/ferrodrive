@@ -13,6 +13,7 @@ use ferrodrive::config::{Config, RuntimeSettings, UserIsolationMode};
 use ferrodrive::db::sqlite::SqliteRepository;
 use ferrodrive::db::MetadataRepository;
 use ferrodrive::routes;
+use ferrodrive::routes::app_passwords::AppPasswordCache;
 use ferrodrive::security::crypto::load_or_init_master_key;
 use ferrodrive::security::rate_limit::RateLimiter;
 use ferrodrive::state::AppState;
@@ -91,6 +92,7 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
         runtime_settings: Arc::new(RwLock::new(RuntimeSettings::default())),
         http_client: Client::new(),
         oidc_cache: OidcCache::new(),
+        app_password_cache: AppPasswordCache::new(),
         db,
         rate_limiter: RateLimiter::new(rate_limit_max, 60),
     };
@@ -2552,4 +2554,431 @@ async fn test_proxy_header_spoofing_and_real_client_ip() {
         .unwrap();
     let login_ip = log_res["logs"][0]["ipAddress"].as_str().unwrap();
     assert_eq!(login_ip, "127.0.0.1");
+}
+
+#[tokio::test]
+async fn test_admin_sqlite_backup_download() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Non-admin receives 403
+    let bob_pw = random_test_secret();
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/admin/users"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "username": "bob", "password": &bob_pw, "role": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+    assert_eq!(
+        bob.get(format!("{base}/api/admin/backup"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin downloads valid SQLite database snapshot
+    let res = admin
+        .get(format!("{base}/api/admin/backup"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.sqlite3")
+    );
+    let bytes = res.bytes().await.unwrap();
+    assert!(bytes.len() > 4096);
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+
+    // Audit log records admin.db_backup
+    let log_res: Value = admin
+        .get(format!(
+            "{base}/api/admin/audit-logs?action=admin.db_backup"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!log_res["logs"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_full_text_content_search() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    admin
+        .post(format!("{base}/api/files/mkdir"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/", "name": "Notes" }))
+        .send()
+        .await
+        .unwrap();
+    admin
+        .post(format!("{base}/api/files/create"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/Notes",
+            "name": "architecture.md",
+            "content": "Line one\nSecret keyword: zephyrine-quantum-42\nLine three"
+        }))
+        .send()
+        .await
+        .unwrap();
+    admin
+        .post(format!("{base}/api/files/create"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "path": "/Notes",
+            "name": "binary.txt",
+            "content": "alpha\0zephyrine-quantum-42\0omega"
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    // Without content=true -> no match on filename
+    let no_content: Value = admin
+        .get(format!("{base}/api/files/search?q=zephyrine-quantum-42"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(no_content["items"].as_array().unwrap().len(), 0);
+
+    // With content=true -> finds architecture.md line 2 and ignores binary.txt with NUL byte
+    let with_content: Value = admin
+        .get(format!(
+            "{base}/api/files/search?q=zephyrine-quantum-42&content=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = with_content["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "architecture.md");
+    assert_eq!(items[0]["matchLine"], 2);
+    assert!(items[0]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("zephyrine-quantum-42"));
+}
+
+#[tokio::test]
+async fn test_app_passwords_and_webdav_lifecycle() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    let dav_client = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    let propfind = reqwest::Method::from_bytes(b"PROPFIND").unwrap();
+    let mkcol = reqwest::Method::from_bytes(b"MKCOL").unwrap();
+    let copy_m = reqwest::Method::from_bytes(b"COPY").unwrap();
+    let move_m = reqwest::Method::from_bytes(b"MOVE").unwrap();
+    let lock_m = reqwest::Method::from_bytes(b"LOCK").unwrap();
+    let unlock_m = reqwest::Method::from_bytes(b"UNLOCK").unwrap();
+
+    // 1. Unauthenticated PROPFIND -> 401 Basic realm challenge
+    let unauth = dav_client
+        .request(propfind.clone(), format!("{base}/dav/"))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Basic realm=\"Ferrodrive WebDAV\"")
+    );
+
+    // 2. Regular account password must be rejected on WebDAV
+    let bad_pw = dav_client
+        .request(propfind.clone(), format!("{base}/dav/"))
+        .basic_auth("admin", Some(admin_pass()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pw.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Log into Web UI & generate an App Password
+    login(&admin, &base, "admin", admin_pass()).await;
+    let me_res: Value = admin
+        .get(format!("{base}/api/auth/me"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let admin_id = me_res["user"]["id"].as_str().unwrap().to_string();
+
+    let create_res = admin
+        .post(format!("{base}/api/auth/app-passwords"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "label": "rclone-test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created: Value = create_res.json().await.unwrap();
+    let ap_id = created["id"].as_str().unwrap().to_string();
+    let ap_token = created["token"].as_str().unwrap().to_string();
+    assert!(ap_token.starts_with("fdap_"));
+
+    // 4. OPTIONS /dav/
+    let opts = dav_client
+        .request(reqwest::Method::OPTIONS, format!("{base}/dav/"))
+        .basic_auth("admin", Some(&ap_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(opts.status(), StatusCode::OK);
+    assert!(opts
+        .headers()
+        .get("dav")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .contains("1, 2"));
+
+    // 5. MKCOL lifecycle
+    assert_eq!(
+        dav_client
+            .request(mkcol.clone(), format!("{base}/dav/Notes"))
+            .basic_auth("admin", Some(&ap_token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        dav_client
+            .request(mkcol.clone(), format!("{base}/dav/Notes"))
+            .basic_auth("admin", Some(&ap_token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        dav_client
+            .request(mkcol.clone(), format!("{base}/dav/NoParent/Sub"))
+            .basic_auth("admin", Some(&ap_token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 6. PUT create (201) and overwrite (204)
+    let file_url = format!("{base}/dav/Notes/hello%20world.txt");
+    assert_eq!(
+        dav_client
+            .put(&file_url)
+            .basic_auth("admin", Some(&ap_token))
+            .body("hello world")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        dav_client
+            .put(&file_url)
+            .basic_auth("admin", Some(&ap_token))
+            .body("hello webdav!")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 7. PROPFIND Depth: 1
+    let pf_res = dav_client
+        .request(propfind.clone(), format!("{base}/dav/Notes"))
+        .basic_auth("admin", Some(&ap_token))
+        .header("Depth", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pf_res.status(), StatusCode::MULTI_STATUS);
+    let pf_xml = pf_res.text().await.unwrap();
+    assert!(pf_xml.contains("hello%20world.txt"));
+
+    // 8. GET with Range -> 206 Partial Content
+    let range_res = dav_client
+        .get(&file_url)
+        .basic_auth("admin", Some(&ap_token))
+        .header(header::RANGE, "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range_res.text().await.unwrap(), "hello");
+
+    // 9. COPY (201), COPY Overwrite: F (412), MOVE (201)
+    let copy_url = format!("{base}/dav/Notes/copy.txt");
+    let moved_url = format!("{base}/dav/Notes/moved.txt");
+    assert_eq!(
+        dav_client
+            .request(copy_m.clone(), &file_url)
+            .basic_auth("admin", Some(&ap_token))
+            .header("Destination", &copy_url)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        dav_client
+            .request(copy_m.clone(), &file_url)
+            .basic_auth("admin", Some(&ap_token))
+            .header("Destination", &copy_url)
+            .header("Overwrite", "F")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        dav_client
+            .request(move_m.clone(), &copy_url)
+            .basic_auth("admin", Some(&ap_token))
+            .header("Destination", &moved_url)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // 10. LOCK & UNLOCK
+    let lock_res = dav_client
+        .request(lock_m, &moved_url)
+        .basic_auth("admin", Some(&ap_token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lock_res.status(), StatusCode::OK);
+    let lock_hdr = lock_res
+        .headers()
+        .get("lock-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(lock_hdr.contains("opaquelocktoken:"));
+    let lock_xml = lock_res.text().await.unwrap();
+    assert!(lock_xml.contains("opaquelocktoken:"));
+    assert_eq!(
+        dav_client
+            .request(unlock_m, &moved_url)
+            .basic_auth("admin", Some(&ap_token))
+            .header("Lock-Token", &lock_hdr)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 11. Quota enforcement on streaming PUT -> 507 Insufficient Storage
+    assert_eq!(
+        admin
+            .put(format!("{base}/api/admin/users/{admin_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "quotaBytes": 1024 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dav_client
+            .put(format!("{base}/dav/Notes/too-big.bin"))
+            .basic_auth("admin", Some(&ap_token))
+            .body(vec![b'x'; 4096])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::INSUFFICIENT_STORAGE
+    );
+    assert_eq!(
+        admin
+            .put(format!("{base}/api/admin/users/{admin_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "quotaBytes": 0 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 12. DELETE
+    assert_eq!(
+        dav_client
+            .delete(&moved_url)
+            .basic_auth("admin", Some(&ap_token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // 13. Revoke invalidates HMAC cache immediately -> 401 right away
+    assert_eq!(
+        admin
+            .delete(format!("{base}/api/auth/app-passwords/{ap_id}"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dav_client
+            .request(propfind, format!("{base}/dav/"))
+            .basic_auth("admin", Some(&ap_token))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

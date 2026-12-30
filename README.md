@@ -43,7 +43,9 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
   - **Per-User & Default Storage Quotas + Shared Storage Display:** Admin Settings includes an inline quota editor (`Default` / `Unlimited` / custom `MB`/`GB`) with HTTP `507 Insufficient Storage` enforcement (counting both Home and Trash). The sidebar footer always shows **both** personal usage/quota **and** shared host volume free/total capacity.
   - **Drag-to-Move Inside Web UI:** Drag files/folders (or multi-selections) directly onto folders or ancestor breadcrumbs to move them through the conflict-checked pipeline, without conflicting with OS drag-and-drop uploads.
   - **Server-Side WebP Image Thumbnail Cache** (`/api/files/thumbnail`) with `ETag` / `304 Not Modified` caching for fast Grid view photo browsing (30-day automatic stale cache pruning).
-  - **Recursive search (`Ctrl+K` / `All` toggle)** across subfolders, **List / Grid view** toggle (with lazy WebP thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
+  - **Recursive search (`Ctrl+K` / `All` toggle) & Full-Text Content Search (`Text` toggle)** across subfolders (bounded streaming scan over text, markdown, and code files with matching line numbers and snippets), **List / Grid view** toggle (with lazy WebP thumbnails), Dark / Light / System theme, right-click context menu, keyboard shortcuts, and drag-and-drop for files & folders.
+  - **Built-In RFC 4918 WebDAV Server (`/dav/`) & Personal App Passwords (`fdap_...`):** Mount your isolated Home directory natively in macOS Finder, Windows Explorer, Linux GNOME, or `rclone` using revocable per-user App Passwords (works for OIDC, LDAP, and Local accounts; regular account passwords are rejected on `/dav/`). Enforces per-user storage quotas (`507 Insufficient Storage`) and constant-memory streaming uploads.
+  - **One-Click Online SQLite Metadata Backup:** Admins can download a consistent point-in-time `app.db` snapshot (`VACUUM INTO`) directly from **Admin Settings → System → Database Backup** without stopping the server.
   - **In-browser Text / Markdown / Code Editor** with raw/rendered Markdown toggle, `Tab` indentation, `Ctrl+S` / `Cmd+S` save shortcut, and atomic disk writes (respects Home ownership & shared `Editor` permissions).
   - **5 MB chunked / resumable uploads** (bypasses Cloudflare Tunnel / reverse proxy size limits; handles cross-dataset ZFS `EXDEV` moves atomically).
   - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 video/audio seeking, constant-memory streaming **`.zip`** archives, and inline previews (Images with zoom, Video, Audio, PDF, Text/Code/Markdown).
@@ -111,6 +113,25 @@ Set `PUID` / `PGID` in `.env` if you share `tank/data` with SMB or Syncthing ins
 2. Use the **OpenLDAP / Authentik** or **Active Directory** preset button for standard filters & attribute mappings.
 3. Configure **Server URL** (`ldaps://ldap.example.com:636` or `ldap://...:389` with StartTLS), **Service Bind DN / Password** (or Direct Bind DN Template), **User Base DN**, and optional **Allowed Group** / **Admin Group** (matches full DN or `CN=...`).
 4. Click **Test Connection** and **Save Provider**.
+
+---
+
+## Mounting via WebDAV
+
+Every authenticated user (OIDC, LDAP, or Local) can mount their isolated Home folder directly via Ferrodrive's built-in RFC 4918 WebDAV server at `/dav/`:
+
+1. Open **Avatar Menu → App Passwords (WebDAV)** and generate a revocable app password (`fdap_...`). Save it immediately—it is shown only once.
+2. Connect using:
+   - **URL:** `https://drive.example.com/dav/`
+   - **Username:** your Ferrodrive username
+   - **Password:** the generated `fdap_...` App Password *(regular login passwords are rejected on `/dav/`)*
+3. Client quick references:
+   - **macOS Finder:** `Go → Connect to Server` (`Cmd+K`) → `https://drive.example.com/dav/`
+   - **Windows Explorer:** *Map network drive* → `https://drive.example.com/dav/`
+   - **Linux / GNOME Files:** `davs://drive.example.com/dav/`
+   - **rclone:** configure a `webdav` remote with `url = https://drive.example.com/dav/`, `vendor = other`, `user = <username>`, and `pass = <obscured-fdap-token>`.
+
+> **Reverse proxy note:** WebDAV `PUT` streams directly to disk without hitting Ferrodrive's API body limit. If you upload large files through WebDAV behind Nginx, increase `client_max_body_size` (e.g. `client_max_body_size 0;`) on `location /dav/`.
 
 ---
 

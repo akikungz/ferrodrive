@@ -5,6 +5,10 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::content_search::{
+    find_text_match_in_file, is_searchable_text_file, MAX_CONTENT_FILES_SCANNED,
+    MAX_CONTENT_TOTAL_BYTES,
+};
 use super::{
     classify_file, default_root_path, format_system_time, sort_file_entries, FileEntryDto,
 };
@@ -29,6 +33,8 @@ pub struct SearchFilesQuery {
     pub path: String,
     #[serde(default = "default_search_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub content: bool,
 }
 
 fn default_search_limit() -> usize {
@@ -124,81 +130,114 @@ pub async fn search_files(
         std::collections::HashSet::new()
     };
 
-    let mut stack = vec![(start_dir, virtual_prefix)];
-    let mut items = Vec::new();
-    let mut visited = 0usize;
-    let mut truncated = false;
+    let search_content = query.content;
+    let (items, truncated) = tokio::task::spawn_blocking(move || {
+        let mut stack = vec![(start_dir, virtual_prefix)];
+        let mut items = Vec::new();
+        let mut visited = 0usize;
+        let mut content_files_scanned = 0usize;
+        let mut content_budget = MAX_CONTENT_TOTAL_BYTES;
+        let mut truncated = false;
 
-    'walk: while let Some((cur_dir, cur_virtual)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&cur_dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                truncated = true;
-                break 'walk;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".ferrodrive-tmp-") {
-                continue;
-            }
-            let entry_path = entry.path();
-            let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+        'walk: while let Some((cur_dir, cur_virtual)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur_dir) else {
                 continue;
             };
-            let is_symlink = sym_meta.file_type().is_symlink();
-            let meta = if is_symlink {
-                if !is_symlink_within_root(&guard_root, &entry_path) {
-                    continue;
-                }
-                match std::fs::metadata(&entry_path) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                }
-            } else {
-                sym_meta
-            };
-            let is_dir = meta.is_dir();
-            let vpath = if cur_virtual == "/" {
-                format!("/{name}")
-            } else {
-                format!("{cur_virtual}/{name}")
-            };
-
-            if name.to_lowercase().contains(&q_lower) {
-                let (mime_type, extension, category) = classify_file(&name, is_dir);
-                items.push(FileEntryDto {
-                    name,
-                    starred: if is_home {
-                        Some(stars.contains(&vpath))
-                    } else {
-                        None
-                    },
-                    path: vpath.clone(),
-                    is_dir,
-                    size: if is_dir { 0 } else { meta.len() },
-                    modified_at: format_system_time(meta.modified()),
-                    mime_type,
-                    extension,
-                    category,
-                    permission: perm_opt.clone(),
-                    shared_by: shared_by.clone(),
-                    grant_id: grant_id.clone(),
-                });
-                if items.len() >= limit {
+            for entry in rd.flatten() {
+                visited += 1;
+                if visited > MAX_WALK_ENTRIES {
                     truncated = true;
                     break 'walk;
                 }
-            }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(".ferrodrive-tmp-") {
+                    continue;
+                }
+                let entry_path = entry.path();
+                let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+                    continue;
+                };
+                let is_symlink = sym_meta.file_type().is_symlink();
+                let meta = if is_symlink {
+                    if !is_symlink_within_root(&guard_root, &entry_path) {
+                        continue;
+                    }
+                    match std::fs::metadata(&entry_path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    }
+                } else {
+                    sym_meta
+                };
+                let is_dir = meta.is_dir();
+                let vpath = if cur_virtual == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{cur_virtual}/{name}")
+                };
 
-            if is_dir && !is_symlink {
-                stack.push((entry_path, vpath));
+                let name_matches = name.to_lowercase().contains(&q_lower);
+                let mut content_match: Option<(usize, String)> = None;
+                if search_content
+                    && !is_dir
+                    && !name_matches
+                    && content_files_scanned < MAX_CONTENT_FILES_SCANNED
+                    && content_budget > 0
+                    && is_searchable_text_file(&name, meta.len())
+                {
+                    content_files_scanned += 1;
+                    content_match = find_text_match_in_file(
+                        &entry_path,
+                        meta.len(),
+                        &q_lower,
+                        &mut content_budget,
+                    );
+                }
+
+                if name_matches || content_match.is_some() {
+                    let (mime_type, extension, category) = classify_file(&name, is_dir);
+                    let (match_line, snippet) = match content_match {
+                        Some((ln, snip)) => (Some(ln), Some(snip)),
+                        None => (None, None),
+                    };
+                    items.push(FileEntryDto {
+                        name,
+                        starred: if is_home {
+                            Some(stars.contains(&vpath))
+                        } else {
+                            None
+                        },
+                        path: vpath.clone(),
+                        is_dir,
+                        size: if is_dir { 0 } else { meta.len() },
+                        modified_at: format_system_time(meta.modified()),
+                        mime_type,
+                        extension,
+                        category,
+                        permission: perm_opt.clone(),
+                        shared_by: shared_by.clone(),
+                        grant_id: grant_id.clone(),
+                        snippet,
+                        match_line,
+                    });
+                    if items.len() >= limit {
+                        truncated = true;
+                        break 'walk;
+                    }
+                }
+
+                if is_dir && !is_symlink {
+                    stack.push((entry_path, vpath));
+                }
             }
         }
-    }
 
-    sort_file_entries(&mut items, "name", "asc");
+        sort_file_entries(&mut items, "name", "asc");
+        (items, truncated)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Search task failed: {e}")))?;
+
     Ok(Json(json!({
         "query": q_trimmed,
         "basePath": base_path,
@@ -299,6 +338,8 @@ pub async fn list_recent_files(
                     permission: None,
                     shared_by: None,
                     grant_id: None,
+                    snippet: None,
+                    match_line: None,
                 });
             }
         }
@@ -358,6 +399,8 @@ pub async fn list_starred_files(
             shared_by: None,
             grant_id: None,
             starred: Some(true),
+            snippet: None,
+            match_line: None,
         });
     }
 

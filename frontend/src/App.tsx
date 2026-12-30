@@ -10,6 +10,7 @@ import { useUploadQueue } from './hooks/useUploadQueue';
 import { readDroppedEntries } from './utils/dropEntries';
 import { applyTheme, sanitizeTheme, sanitizeViewMode } from './utils/theme';
 import { AdminSettingsModal } from './components/AdminSettingsModal';
+import { AppPasswordsModal } from './components/AppPasswordsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ConflictModal, type ConflictChoice } from './components/ConflictModal';
@@ -102,6 +103,7 @@ function DriveApp() {
   const [order, setOrder] = useState<SortOrder>('asc');
   const [search, setSearch] = useState('');
   const [recursiveSearch, setRecursiveSearch] = useState(false);
+  const [contentSearch, setContentSearch] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('ferrodrive_sidebar_collapsed') === '1'
   );
@@ -125,6 +127,7 @@ function DriveApp() {
     item: null,
   });
   const [showAdminModal, setShowAdminModal] = useState(false);
+  const [showAppPasswords, setShowAppPasswords] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [conflictDialog, setConflictDialog] = useState<{
     operation: 'upload' | 'move' | 'copy';
@@ -215,7 +218,7 @@ function DriveApp() {
         ) {
           const searchBase =
             pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
-          const sres = await api.searchFiles(trimmedSearch, searchBase);
+          const sres = await api.searchFiles(trimmedSearch, searchBase, 100, contentSearch);
           setScope('search');
           setPermission('owner');
           setBreadcrumbs([
@@ -297,7 +300,7 @@ function DriveApp() {
         setLoadingFiles(false);
       }
     },
-    [user, currentPath, sort, order, search, recursiveSearch, notify]
+    [user, currentPath, sort, order, search, recursiveSearch, contentSearch, notify]
   );
 
   useEffect(() => {
@@ -307,7 +310,7 @@ function DriveApp() {
     }, search ? 180 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user, currentPath, sort, order, search, recursiveSearch]);
+  }, [user, currentPath, sort, order, search, recursiveSearch, contentSearch]);
 
   const handleToggleStar = useCallback(
     async (item: FileItem) => {
@@ -701,6 +704,8 @@ function DriveApp() {
         onSearchChange={setSearch}
         recursiveSearch={recursiveSearch}
         onToggleRecursiveSearch={() => setRecursiveSearch((r) => !r)}
+        contentSearch={contentSearch}
+        onToggleContentSearch={() => setContentSearch((c) => !c)}
         searchInputRef={searchInputRef}
         viewMode={viewMode}
         onViewModeChange={handleViewModeChange}
@@ -713,6 +718,7 @@ function DriveApp() {
         onNewFile={() => setShowNewFile(true)}
         onNewFolder={() => setShowNewFolder(true)}
         onOpenAdmin={() => setShowAdminModal(true)}
+        onOpenAppPasswords={() => setShowAppPasswords(true)}
         onOpenChangePassword={() => setShowChangePassword(true)}
         onLogout={async () => {
           await api.logout().catch(() => {});
@@ -1160,6 +1166,14 @@ function DriveApp() {
               allowPublicShares: settings.allowPublicShares,
             }));
           }}
+        />
+      )}
+
+      {showAppPasswords && (
+        <AppPasswordsModal
+          username={user.username}
+          onClose={() => setShowAppPasswords(false)}
+          onNotify={notify}
         />
       )}
 

@@ -222,6 +222,12 @@ export function FileListView({
                           {item.path.slice(0, item.path.lastIndexOf('/')) || '/'}
                         </span>
                       )}
+                      {item.snippet && (
+                        <span className="block truncate text-[11px] font-mono text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          {item.matchLine ? `L${item.matchLine}: ` : ''}
+                          {item.snippet}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </td>

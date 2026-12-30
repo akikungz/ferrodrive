@@ -94,6 +94,8 @@ export interface FileItem {
   sharedBy?: string;
   grantId?: string;
   starred?: boolean;
+  snippet?: string;
+  matchLine?: number;
 }
 
 export interface StorageInfo {
@@ -382,4 +384,20 @@ export interface ToastMessage {
   id: string;
   type: 'success' | 'error' | 'info';
   message: string;
+}
+
+export interface AppPasswordDto {
+  id: string;
+  label: string;
+  tokenPrefix: string;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreatedAppPasswordDto {
+  id: string;
+  label: string;
+  tokenPrefix: string;
+  token: string;
+  createdAt: string;
 }

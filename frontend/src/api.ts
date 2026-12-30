@@ -1,11 +1,13 @@
 import type {
   ActiveSessionDto,
   AdminUserDto,
+  AppPasswordDto,
   AuditLogEntryDto,
   AuthMeResponse,
   AuthProvidersResponse,
   ConflictEntry,
   ConflictStrategy,
+  CreatedAppPasswordDto,
   DirectoryUserDto,
   DuplicatesResponse,
   FileGrantDto,
@@ -105,6 +107,23 @@ export const api = {
     return request('/api/auth/local/password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
+    });
+  },
+
+  listAppPasswords(): Promise<{ appPasswords: AppPasswordDto[] }> {
+    return request('/api/auth/app-passwords');
+  },
+
+  createAppPassword(label: string): Promise<CreatedAppPasswordDto> {
+    return request('/api/auth/app-passwords', {
+      method: 'POST',
+      body: JSON.stringify({ label }),
+    });
+  },
+
+  deleteAppPassword(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/auth/app-passwords/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     });
   },
 
@@ -249,6 +268,35 @@ export const api = {
     return request(`/api/admin/audit-logs${q ? `?${q}` : ''}`);
   },
 
+  async downloadAdminBackup(): Promise<void> {
+    const res = await fetch('/api/admin/backup', {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) {
+      let msg = `Backup download failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, msg);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `ferrodrive-backup-${Date.now()}.db`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
   // --- Files ---
   listFiles(
     path: string,
@@ -261,8 +309,9 @@ export const api = {
     return request(`/api/files?${qs.toString()}`);
   },
 
-  searchFiles(q: string, path = '/', limit = 100): Promise<SearchFilesResponse> {
+  searchFiles(q: string, path = '/', limit = 100, content = false): Promise<SearchFilesResponse> {
     const qs = new URLSearchParams({ q: q.trim(), path, limit: String(limit) });
+    if (content) qs.set('content', 'true');
     return request(`/api/files/search?${qs.toString()}`);
   },
 

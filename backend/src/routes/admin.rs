@@ -798,6 +798,7 @@ pub async fn update_user(
         .find_user_by_id(&id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
+    state.app_password_cache.invalidate_user(&id);
     let used = compute_user_used_bytes_async(state.config.clone(), updated.clone()).await;
     let settings = state.runtime_settings.read().await.clone();
     let eff = effective_user_quota(&updated, &settings);
@@ -843,6 +844,7 @@ pub async fn delete_user(
         }
     }
     state.db.delete_user(&id).await?;
+    state.app_password_cache.invalidate_user(&id);
     let trash_dir = crate::routes::trash::user_trash_dir(&state.config, &target);
     if trash_dir.exists() {
         let _ = tokio::fs::remove_dir_all(&trash_dir).await;
@@ -989,4 +991,58 @@ pub async fn list_audit_logs(
         })
         .collect();
     Ok(Json(json!({ "logs": logs })))
+}
+
+pub async fn download_backup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<axum::response::Response> {
+    use axum::http::{header, HeaderValue, StatusCode};
+
+    let admin = require_admin_user(&state, &headers).await?;
+    let backups_root = state.config.temp_dir.join("backups");
+    std::fs::create_dir_all(&backups_root)?;
+    let backups_canon = std::fs::canonicalize(&backups_root)?;
+    let clean_uuid = Uuid::from_u128(Uuid::new_v4().as_u128())
+        .hyphenated()
+        .to_string();
+    let snapshot_path = backups_canon.join(format!("backup-{clean_uuid}.db"));
+    if !snapshot_path.starts_with(&backups_canon) {
+        return Err(AppError::forbidden("Invalid backup staging path"));
+    }
+
+    let backup_res = state.db.backup_database(&snapshot_path).await;
+    let bytes_res = match backup_res {
+        Ok(()) => tokio::fs::read(&snapshot_path)
+            .await
+            .map_err(AppError::from),
+        Err(e) => Err(e),
+    };
+    let _ = tokio::fs::remove_file(&snapshot_path).await;
+    let bytes = bytes_res?;
+
+    state
+        .record_audit(
+            Some(&admin),
+            &admin.username,
+            "admin.db_backup",
+            "app.db",
+            &format!("Downloaded SQLite metadata backup ({} bytes)", bytes.len()),
+            &headers,
+        )
+        .await;
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
+    let filename = format!("ferrodrive-backup-{stamp}.db");
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.sqlite3"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }

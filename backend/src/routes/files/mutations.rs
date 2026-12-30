@@ -156,6 +156,8 @@ pub async fn create_file(
         shared_by,
         grant_id,
         starred: if is_home { Some(false) } else { None },
+        snippet: None,
+        match_line: None,
     };
 
     Ok((StatusCode::CREATED, Json(entry)))
@@ -720,7 +722,7 @@ pub async fn copy_items(
     Ok(Json(json!({ "copied": copied, "skipped": skipped })))
 }
 
-async fn copy_recursive_safe(
+pub(crate) async fn copy_recursive_safe(
     src: &Path,
     dst: &Path,
     root_canon: &Path,
