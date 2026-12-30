@@ -19,7 +19,9 @@ export type FileScope =
   | 'recent'
   | 'search'
   | 'trash'
-  | 'storage';
+  | 'storage'
+  | 'admin'
+  | 'shares';
 
 export type FileCategory =
   | 'folder'

@@ -6,6 +6,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   PieChart,
+  ShieldCheck,
   Star,
   Trash2,
   Users,
@@ -18,6 +19,7 @@ interface SidebarProps {
   scope: FileScope;
   collapsed: boolean;
   mobileOpen: boolean;
+  isAdmin: boolean;
   storage: StorageInfo | null;
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
@@ -29,6 +31,7 @@ export function Sidebar({
   scope,
   collapsed,
   mobileOpen,
+  isAdmin,
   storage,
   onToggleCollapse,
   onCloseMobile,
@@ -201,6 +204,36 @@ export function Sidebar({
             {!isCollapsed && <span className="truncate">{label}</span>}
           </button>
         ))}
+
+        {isAdmin && (
+          <>
+            <div className="my-1.5 mx-1 border-t border-zinc-200/80 dark:border-zinc-800/80" />
+            <button
+              onClick={() => {
+                onNavigate('/@admin');
+                onCloseMobile();
+              }}
+              title={isCollapsed ? 'Admin' : undefined}
+              aria-label="Admin"
+              className={`h-9 rounded-lg flex items-center transition-colors text-[13px] font-medium ${
+                isCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+              } ${
+                scope === 'admin'
+                  ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                  : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/80'
+              }`}
+            >
+              <ShieldCheck
+                className={`w-4 h-4 shrink-0 ${
+                  scope === 'admin'
+                    ? 'text-blue-600 dark:text-blue-400'
+                    : 'text-zinc-500 dark:text-zinc-400'
+                }`}
+              />
+              {!isCollapsed && <span className="truncate">Admin</span>}
+            </button>
+          </>
+        )}
       </nav>
 
       {/* Dual storage footer: ALWAYS shows personal usage/quota AND shared storage */}

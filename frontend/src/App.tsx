@@ -9,7 +9,7 @@ import { ToastStack } from './components/ToastStack';
 import { useUploadQueue } from './hooks/useUploadQueue';
 import { readDroppedEntries } from './utils/dropEntries';
 import { applyTheme, sanitizeTheme, sanitizeViewMode } from './utils/theme';
-import { AdminSettingsModal } from './components/AdminSettingsModal';
+import { AdminView } from './components/AdminView';
 import { AppPasswordsModal } from './components/AppPasswordsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
@@ -131,7 +131,6 @@ function DriveApp() {
     open: false,
     item: null,
   });
-  const [showAdminModal, setShowAdminModal] = useState(false);
   const [showAppPasswords, setShowAppPasswords] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [conflictDialog, setConflictDialog] = useState<{
@@ -156,6 +155,8 @@ function DriveApp() {
     scope !== 'search' &&
     scope !== 'trash' &&
     scope !== 'storage' &&
+    scope !== 'admin' &&
+    scope !== 'shares' &&
     (permission === 'owner' || permission === 'editor');
   const canEditPreview =
     previewItem !== null &&
@@ -219,7 +220,9 @@ function DriveApp() {
           trimmedSearch &&
           pathToLoad !== '/@shared' &&
           pathToLoad !== '/@trash' &&
-          pathToLoad !== '/@storage'
+          pathToLoad !== '/@storage' &&
+          pathToLoad !== '/@admin' &&
+          pathToLoad !== '/@shares'
         ) {
           const searchBase =
             pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
@@ -232,6 +235,31 @@ function DriveApp() {
           ]);
           setItems(sres.items);
           setStorage(sres.storage);
+          return;
+        }
+        if (pathToLoad === '/@admin') {
+          if (user.role !== 'admin') {
+            notify('error', 'Administrator access required');
+            setCurrentPath('/');
+            return;
+          }
+          setCurrentPath('/@admin');
+          setScope('admin');
+          setPermission('owner');
+          setBreadcrumbs([
+            { name: 'My Home', path: '/' },
+            { name: 'Admin', path: '/@admin' },
+          ]);
+          setItems([]);
+          if (!storage) {
+            api
+              .getStorageMap('/', 1)
+              .then((sres) => setStorage(sres.quota))
+              .catch(() => {});
+          }
+          const url = new URL(window.location.href);
+          url.searchParams.set('path', '/@admin');
+          window.history.replaceState({}, '', url.toString());
           return;
         }
         if (pathToLoad === '/@storage') {
@@ -305,7 +333,7 @@ function DriveApp() {
         setLoadingFiles(false);
       }
     },
-    [user, currentPath, sort, order, search, recursiveSearch, contentSearch, notify]
+    [user, currentPath, sort, order, search, recursiveSearch, contentSearch, notify, storage]
   );
 
   useEffect(() => {
@@ -517,7 +545,6 @@ function DriveApp() {
         confirmEmptyTrash ||
         pickerState ||
         shareState.open ||
-        showAdminModal ||
         showChangePassword ||
         conflictDialog !== null
       ) {
@@ -567,7 +594,6 @@ function DriveApp() {
     confirmEmptyTrash,
     pickerState,
     shareState.open,
-    showAdminModal,
     showChangePassword,
     conflictDialog,
     handleOpenItem,
@@ -735,7 +761,7 @@ function DriveApp() {
         onUploadFolder={() => folderInputRef.current?.click()}
         onNewFile={() => setShowNewFile(true)}
         onNewFolder={() => setShowNewFolder(true)}
-        onOpenAdmin={() => setShowAdminModal(true)}
+        onOpenAdmin={() => navigate('/@admin')}
         onOpenAppPasswords={() => setShowAppPasswords(true)}
         onOpenChangePassword={() => setShowChangePassword(true)}
         onLogout={async () => {
@@ -751,6 +777,7 @@ function DriveApp() {
           scope={scope}
           collapsed={sidebarCollapsed}
           mobileOpen={mobileMenuOpen}
+          isAdmin={user.role === 'admin'}
           storage={storage}
           onToggleCollapse={handleToggleSidebarCollapse}
           onCloseMobile={() => setMobileMenuOpen(false)}
@@ -759,7 +786,7 @@ function DriveApp() {
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-          {scope !== 'storage' && (
+          {scope !== 'storage' && scope !== 'admin' && scope !== 'shares' && (
             <BreadcrumbBar
               scope={scope}
               permission={permission}
@@ -803,7 +830,20 @@ function DriveApp() {
               setContextMenu({ x: e.clientX, y: e.clientY, item: null });
             }}
           >
-            {scope === 'storage' ? (
+            {scope === 'admin' ? (
+              <AdminView
+                currentUserId={user.id}
+                onNotify={notify}
+                onSettingsChanged={(settings) => {
+                  setAuthMode((prev) => ({
+                    ...prev,
+                    appName: settings.appName,
+                    localEnabled: settings.localAuthEnabled,
+                    allowPublicShares: settings.allowPublicShares,
+                  }));
+                }}
+              />
+            ) : scope === 'storage' ? (
               <StorageView
                 storage={storage}
                 onNavigate={navigate}
@@ -931,7 +971,7 @@ function DriveApp() {
               />
             )}
           </main>
-          {scope !== 'trash' && scope !== 'storage' && (
+          {scope !== 'trash' && scope !== 'storage' && scope !== 'admin' && scope !== 'shares' && (
             <DetailsPanel
               open={detailsOpen}
               targetPath={
@@ -1209,22 +1249,6 @@ function DriveApp() {
           allowPublicShares={authMode.allowPublicShares !== false}
           onClose={() => setShareState({ open: false, item: null })}
           onNotify={notify}
-        />
-      )}
-
-      {showAdminModal && (
-        <AdminSettingsModal
-          currentUserId={user.id}
-          onClose={() => setShowAdminModal(false)}
-          onNotify={notify}
-          onSettingsChanged={(settings) => {
-            setAuthMode((prev) => ({
-              ...prev,
-              appName: settings.appName,
-              localEnabled: settings.localAuthEnabled,
-              allowPublicShares: settings.allowPublicShares,
-            }));
-          }}
         />
       )}
 
