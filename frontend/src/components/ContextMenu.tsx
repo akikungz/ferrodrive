@@ -7,6 +7,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  Info,
   Link2,
   Pencil,
   Star,
@@ -28,6 +29,7 @@ interface ContextMenuProps {
   onOpen: (item: FileItem) => void;
   onDownload: () => void;
   onShare: (item: FileItem) => void;
+  onDetails?: (item: FileItem) => void;
   onToggleStar?: (item: FileItem) => void;
   onRename: (item: FileItem) => void;
   onMove: () => void;
@@ -45,6 +47,7 @@ export function ContextMenu({
   onOpen,
   onDownload,
   onShare,
+  onDetails,
   onToggleStar,
   onRename,
   onMove,
@@ -119,6 +122,18 @@ export function ContextMenu({
             >
               <Link2 className="w-4 h-4 text-zinc-500" />
               <span>Share</span>
+            </button>
+          )}
+          {selectedCount <= 1 && onDetails && (
+            <button
+              onClick={() => {
+                onClose();
+                onDetails(menu.item!);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2.5 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <Info className="w-4 h-4 text-zinc-500" />
+              <span>Details</span>
             </button>
           )}
           {selectedCount <= 1 && onToggleStar && menu.item.starred !== undefined && (

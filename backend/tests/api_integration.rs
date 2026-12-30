@@ -2982,3 +2982,129 @@ async fn test_app_passwords_and_webdav_lifecycle() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn test_file_details_metadata_dimensions_and_checksum() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Create /Assets folder and upload a valid 1x1 PNG
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "Assets" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+        .unwrap();
+    let expected_sha: String = Sha256::digest(&png_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let init_res: Value = admin
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/Assets",
+            "filename": "pixel.png",
+            "totalSize": png_bytes.len(),
+            "totalChunks": 1
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let up_id = init_res["uploadId"].as_str().unwrap();
+    assert_eq!(
+        admin
+            .put(format!("{base}/api/uploads/{up_id}/chunk/0"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .body(png_bytes.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/uploads/{up_id}/complete"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 1. Metadata & image dimensions without checksum
+    let det_res = admin
+        .get(format!("{base}/api/files/details?path=/Assets/pixel.png"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(det_res.status(), StatusCode::OK);
+    let det: Value = det_res.json().await.unwrap();
+    assert_eq!(det["name"], "pixel.png");
+    assert_eq!(det["isDir"], false);
+    assert_eq!(det["typeLabel"], "PNG Image");
+    assert_eq!(det["imageWidth"], 1);
+    assert_eq!(det["imageHeight"], 1);
+    assert_eq!(det["locationLabel"], "Assets");
+    assert_eq!(det["parentPath"], "/Assets");
+    assert_eq!(det["owner"], "admin");
+    assert!(det["modifiedAt"].as_str().unwrap().len() > 10);
+    assert!(det["sha256"].is_null());
+
+    // 2. With checksum=true returns exact SHA-256
+    let det_hash: Value = admin
+        .get(format!(
+            "{base}/api/files/details?path=/Assets/pixel.png&checksum=true"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(det_hash["sha256"], expected_sha);
+
+    // 3. Folder stats
+    let folder_det: Value = admin
+        .get(format!("{base}/api/files/details?path=/Assets"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(folder_det["isDir"], true);
+    assert_eq!(folder_det["locationLabel"], "My Home");
+    assert_eq!(folder_det["folderStats"]["files"], 1);
+    assert_eq!(folder_det["folderStats"]["directItems"], 1);
+    assert_eq!(folder_det["size"], png_bytes.len() as u64);
+
+    // 4. Traversal rejected
+    assert_eq!(
+        admin
+            .get(format!("{base}/api/files/details?path=/../etc/passwd"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}

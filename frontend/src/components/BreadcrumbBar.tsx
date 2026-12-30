@@ -6,6 +6,7 @@ import {
   Eye,
   FolderInput,
   Link2,
+  PanelRight,
   Pencil,
   RefreshCw,
   Trash2,
@@ -35,6 +36,9 @@ interface BreadcrumbBarProps {
   onRenameSelected: () => void;
   onDeleteSelected: () => void;
   onDropMove?: (sources: string[], targetDir: string) => void;
+  showDetailsToggle?: boolean;
+  detailsOpen?: boolean;
+  onToggleDetails?: () => void;
 }
 
 export function BreadcrumbBar({
@@ -54,6 +58,9 @@ export function BreadcrumbBar({
   onRenameSelected,
   onDeleteSelected,
   onDropMove,
+  showDetailsToggle = false,
+  detailsOpen = false,
+  onToggleDetails,
 }: BreadcrumbBarProps) {
   const [dropCrumbPath, setDropCrumbPath] = useState<string | null>(null);
   const isOwner = scope === 'home';
@@ -129,6 +136,22 @@ export function BreadcrumbBar({
               </button>
             )}
           </div>
+          {showDetailsToggle && onToggleDetails && (
+            <button
+              onClick={onToggleDetails}
+              className={`ml-auto h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 ${
+                detailsOpen
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/80 dark:hover:bg-zinc-800'
+              }`}
+              title="Toggle details panel (Alt+I)"
+              aria-label="Toggle details panel"
+              aria-pressed={detailsOpen}
+            >
+              <PanelRight className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Details</span>
+            </button>
+          )}
         </div>
       ) : (
         <>
@@ -202,6 +225,22 @@ export function BreadcrumbBar({
             >
               <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             </button>
+            {showDetailsToggle && onToggleDetails && (
+              <button
+                onClick={onToggleDetails}
+                className={`h-8 px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors shrink-0 ${
+                  detailsOpen
+                    ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/80 dark:hover:bg-zinc-800'
+                }`}
+                title="Toggle details panel (Alt+I)"
+                aria-label="Toggle details panel"
+                aria-pressed={detailsOpen}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Details</span>
+              </button>
+            )}
           </div>
         </>
       )}

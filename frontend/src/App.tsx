@@ -16,6 +16,7 @@ import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { ConflictModal, type ConflictChoice } from './components/ConflictModal';
 import { ContextMenu, type ContextMenuState } from './components/ContextMenu';
 import { ConfirmDeleteModal, TextPromptModal } from './components/DialogModals';
+import { DetailsPanel } from './components/DetailsPanel';
 import { FileGridView } from './components/FileGridView';
 import { isInternalDrag, isInvalidDropTarget, parentOfPath } from './utils/dragMove';
 import { FileListView } from './components/FileListView';
@@ -107,6 +108,10 @@ function DriveApp() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(
     () => localStorage.getItem('ferrodrive_sidebar_collapsed') === '1'
   );
+  const [detailsOpen, setDetailsOpen] = useState(
+    () => localStorage.getItem('ferrodrive_details_open') === '1'
+  );
+  const [detailsRefreshKey, setDetailsRefreshKey] = useState(0);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
@@ -329,6 +334,7 @@ function DriveApp() {
           }
           return prev.map((i) => (i.path === item.path ? { ...i, starred: next } : i));
         });
+        setDetailsRefreshKey((k) => k + 1);
       } catch (err: any) {
         notify('error', err?.message || 'Failed to update star');
       }
@@ -340,6 +346,14 @@ function DriveApp() {
     setSidebarCollapsed((prev) => {
       const next = !prev;
       localStorage.setItem('ferrodrive_sidebar_collapsed', next ? '1' : '0');
+      return next;
+    });
+  }, []);
+
+  const handleToggleDetails = useCallback(() => {
+    setDetailsOpen((prev) => {
+      const next = !prev;
+      localStorage.setItem('ferrodrive_details_open', next ? '1' : '0');
       return next;
     });
   }, []);
@@ -531,6 +545,9 @@ function DriveApp() {
       } else if (e.key === 'Enter' && selectedItems.length === 1) {
         e.preventDefault();
         handleOpenItem(selectedItems[0]);
+      } else if (e.altKey && e.key.toLowerCase() === 'i') {
+        e.preventDefault();
+        handleToggleDetails();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -554,6 +571,7 @@ function DriveApp() {
     showChangePassword,
     conflictDialog,
     handleOpenItem,
+    handleToggleDetails,
   ]);
 
   const previewableItems = useMemo(() => items.filter((i) => !i.isDir), [items]);
@@ -767,9 +785,13 @@ function DriveApp() {
               }}
               onDeleteSelected={() => setDeleteTargets(selectedItems)}
               onDropMove={scope === 'home' ? handleDropMove : undefined}
+              showDetailsToggle={scope !== 'trash'}
+              detailsOpen={detailsOpen}
+              onToggleDetails={handleToggleDetails}
             />
           )}
 
+          <div className="flex-1 flex min-h-0 overflow-hidden">
           <main
             className="flex-1 flex flex-col min-h-0 overflow-y-auto"
             onClick={() => {
@@ -909,6 +931,36 @@ function DriveApp() {
               />
             )}
           </main>
+          {scope !== 'trash' && scope !== 'storage' && (
+            <DetailsPanel
+              open={detailsOpen}
+              targetPath={
+                selectedItems.length === 1
+                  ? selectedItems[0].path
+                  : selectedItems.length === 0 && (scope === 'home' || scope === 'shared_item')
+                  ? currentPath
+                  : null
+              }
+              selectedItems={selectedItems}
+              refreshKey={detailsRefreshKey}
+              canWrite={canWrite}
+              onClose={() => {
+                setDetailsOpen(false);
+                localStorage.setItem('ferrodrive_details_open', '0');
+              }}
+              onNavigate={navigate}
+              onOpenItem={handleOpenItem}
+              onDownload={handleDownloadPaths}
+              onShare={(item) => setShareState({ open: true, item })}
+              onMove={() =>
+                setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
+              }
+              onDelete={() => setDeleteTargets(selectedItems)}
+              onToggleStar={handleToggleStar}
+              onNotify={notify}
+            />
+          )}
+          </div>
         </div>
       </div>
 
@@ -919,6 +971,11 @@ function DriveApp() {
         onOpen={handleOpenItem}
         onDownload={() => handleDownloadPaths(selectedItems)}
         onShare={(item) => setShareState({ open: true, item })}
+        onDetails={(item) => {
+          setSelectedPaths(new Set([item.path]));
+          setDetailsOpen(true);
+          localStorage.setItem('ferrodrive_details_open', '1');
+        }}
         onToggleStar={handleToggleStar}
         onRename={(item) => setRenameTarget(item)}
         onMove={() =>
@@ -957,6 +1014,7 @@ function DriveApp() {
                 : prev
             );
             notify('success', `Saved "${previewItem.name}"`);
+            setDetailsRefreshKey((k) => k + 1);
           }}
           onClose={() => {
             setPreviewInitialEdit(false);
@@ -1028,6 +1086,7 @@ function DriveApp() {
             await api.rename(renameTarget.path, newName);
             setSelectedPaths(new Set());
             notify('success', `Renamed to "${newName}"`);
+            setDetailsRefreshKey((k) => k + 1);
             await loadFiles(currentPath);
           }}
           onClose={() => setRenameTarget(null)}

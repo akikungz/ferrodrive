@@ -401,3 +401,39 @@ export interface CreatedAppPasswordDto {
   token: string;
   createdAt: string;
 }
+
+export interface FileDetailsDto {
+  name: string;
+  path: string;
+  parentPath: string | null;
+  locationLabel: string;
+  isDir: boolean;
+  size: number;
+  mimeType: string;
+  extension: string;
+  category: FileCategory;
+  typeLabel: string;
+  owner: string;
+  permission: AccessPermission;
+  modifiedAt: string;
+  createdAt: string | null;
+  accessedAt: string | null;
+  permissionsMode: string | null;
+  imageWidth: number | null;
+  imageHeight: number | null;
+  folderStats: {
+    files: number;
+    folders: number;
+    directItems: number;
+    truncated: boolean;
+  } | null;
+  starred: boolean | null;
+  publicLinkCount: number | null;
+  sharedWith: Array<{
+    displayName: string;
+    username: string;
+    permission: 'viewer' | 'editor';
+  }>;
+  sha256: string | null;
+  checksumTooLarge: boolean;
+}

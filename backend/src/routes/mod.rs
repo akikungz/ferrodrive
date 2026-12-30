@@ -124,6 +124,7 @@ pub fn build_router(state: AppState) -> Router {
             get(files::list_files).delete(files::delete_files),
         )
         .route("/api/files/search", get(files::search_files))
+        .route("/api/files/details", get(files::get_file_details))
         .route("/api/files/recent", get(files::list_recent_files))
         .route("/api/files/starred", get(files::list_starred_files))
         .route(
