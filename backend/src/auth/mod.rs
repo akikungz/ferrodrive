@@ -147,20 +147,17 @@ pub fn hash_password(password: &str) -> AppResult<String> {
     Ok(hash)
 }
 
-/// Verifies a password against either an Argon2 PHC hash (`$argon2...`) or a Bcrypt hash (`$2...`).
+/// Verifies a password against an Argon2id PHC hash (`$argon2...`).
 pub fn verify_password(password: &str, stored_hash: &str) -> bool {
-    if stored_hash.starts_with("$argon2") {
-        let Ok(parsed) = PasswordHash::new(stored_hash) else {
-            return false;
-        };
-        Argon2::default()
-            .verify_password(password.as_bytes(), &parsed)
-            .is_ok()
-    } else if stored_hash.starts_with("$2") {
-        bcrypt::verify(password, stored_hash).unwrap_or(false)
-    } else {
-        false
+    if !stored_hash.starts_with("$argon2") {
+        return false;
     }
+    let Ok(parsed) = PasswordHash::new(stored_hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 /// Extracts a specific cookie value from the `Cookie` request header.
@@ -295,19 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn test_argon2_and_bcrypt_verification() {
+    fn test_argon2_verification() {
         let pw1 = random_secret();
         let wrong1 = random_secret();
         let argon_hash = hash_password(&pw1).unwrap();
         assert!(argon_hash.starts_with("$argon2"));
         assert!(verify_password(&pw1, &argon_hash));
         assert!(!verify_password(&wrong1, &argon_hash));
-
-        let pw2 = random_secret();
-        let wrong2 = random_secret();
-        let bcrypt_hash = bcrypt::hash(&pw2, 4).unwrap();
-        assert!(verify_password(&pw2, &bcrypt_hash));
-        assert!(!verify_password(&wrong2, &bcrypt_hash));
     }
 
     #[test]

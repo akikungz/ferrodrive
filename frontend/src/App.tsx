@@ -91,7 +91,7 @@ function DriveApp() {
   );
 
   const initialRoute = useMemo(
-    () => parseBrowserLocation(window.location.pathname, window.location.search),
+    () => parseBrowserLocation(window.location.pathname),
     []
   );
   const [currentPath, setCurrentPath] = useState(initialRoute.virtualPath);
@@ -453,7 +453,7 @@ function DriveApp() {
 
   useEffect(() => {
     const onPopState = () => {
-      const parsed = parseBrowserLocation(window.location.pathname, window.location.search);
+      const parsed = parseBrowserLocation(window.location.pathname);
       setSelectedPaths(new Set());
       setSelectedTrashIds(new Set());
       lastSelectedRef.current = null;

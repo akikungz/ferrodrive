@@ -226,8 +226,8 @@ mod tests {
             "/api/auth/oidc/*/callback"
         );
         assert_eq!(
-            normalize_rate_limit_path("/api/auth/local/login"),
-            "/api/auth/local/login"
+            normalize_rate_limit_path("/api/auth/password/login"),
+            "/api/auth/password/login"
         );
     }
 

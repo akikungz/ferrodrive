@@ -29,7 +29,6 @@ describe('routes helper', () => {
 
     expect(parseBrowserLocation('/@home').virtualPath).toBe('/');
     expect(parseBrowserLocation('/@home/').virtualPath).toBe('/');
-    expect(parseBrowserLocation('/files/Docs').virtualPath).toBe('/Docs');
   });
 
   it('round-trips /@* special views and shared grant paths', () => {
@@ -54,20 +53,6 @@ describe('routes helper', () => {
 
     expect(buildBrowserPath('/@storage')).toBe('/@storage');
     expect(parseBrowserLocation('/@storage').virtualPath).toBe('/@storage');
-
-    // Backwards-compatible non-@ aliases
-    expect(parseBrowserLocation('/storage').virtualPath).toBe('/@storage');
-    expect(parseBrowserLocation('/shared/g1/sub').virtualPath).toBe('/@shared/g1/sub');
-    expect(parseBrowserLocation('/admin/users')).toEqual({
-      virtualPath: '/@admin',
-      adminTab: 'users',
-      sharesTab: 'public',
-    });
-    expect(parseBrowserLocation('/shares/users')).toEqual({
-      virtualPath: '/@shares',
-      adminTab: 'idp',
-      sharesTab: 'users',
-    });
   });
 
   it('supports deep-linked /@shares and /@admin sub-tabs', () => {
@@ -96,10 +81,10 @@ describe('routes helper', () => {
     expect(parseBrowserLocation('/@admin/unknown').adminTab).toBe('idp');
   });
 
-  it('parses legacy /?path= query bookmarks and falls back on unknown routes', () => {
-    expect(parseBrowserLocation('/', '?path=%2F%40storage').virtualPath).toBe('/@storage');
-    expect(parseBrowserLocation('/', '?path=%2FDocs%2FSub').virtualPath).toBe('/Docs/Sub');
-    expect(parseBrowserLocation('/', '?path=relative').virtualPath).toBe('/');
+  it('falls back to / for unknown or legacy non-@ routes', () => {
+    expect(parseBrowserLocation('/files/Docs').virtualPath).toBe('/');
+    expect(parseBrowserLocation('/storage').virtualPath).toBe('/');
+    expect(parseBrowserLocation('/admin/users').virtualPath).toBe('/');
     expect(parseBrowserLocation('/nonexistent/route').virtualPath).toBe('/');
   });
 });

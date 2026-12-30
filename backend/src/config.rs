@@ -73,13 +73,6 @@ pub struct Config {
     pub puid: Option<u32>,
     pub pgid: Option<u32>,
     pub user_isolation_mode: UserIsolationMode,
-    // Optional legacy/seed env vars for initial SQLite bootstrap
-    pub oidc_enabled: bool,
-    pub oidc_issuer_url: String,
-    pub oidc_client_id: String,
-    pub oidc_client_secret: String,
-    pub oidc_redirect_url: String,
-    pub oidc_scopes: String,
     pub admin_username: String,
     pub session_ttl_hours: i64,
     pub rate_limit_max_requests: usize,
@@ -145,23 +138,6 @@ impl Config {
 
         let user_isolation_mode = UserIsolationMode::PerUser;
 
-        let oidc_enabled = parse_bool(&env::var("OIDC_ENABLED").unwrap_or_default());
-        let oidc_issuer_url = env::var("OIDC_ISSUER_URL")
-            .unwrap_or_default()
-            .trim_end_matches('/')
-            .to_string();
-        let oidc_client_id = env::var("OIDC_CLIENT_ID").unwrap_or_default();
-        let oidc_client_secret = env::var("OIDC_CLIENT_SECRET").unwrap_or_default();
-        let oidc_redirect_url = env::var("OIDC_REDIRECT_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default();
-        let oidc_scopes = env::var("OIDC_SCOPES")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "openid profile email".to_string());
-
         let admin_username = env::var("ADMIN_USERNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -200,12 +176,6 @@ impl Config {
             puid,
             pgid,
             user_isolation_mode,
-            oidc_enabled,
-            oidc_issuer_url,
-            oidc_client_id,
-            oidc_client_secret,
-            oidc_redirect_url,
-            oidc_scopes,
             admin_username,
             session_ttl_hours,
             rate_limit_max_requests,
