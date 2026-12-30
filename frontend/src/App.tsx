@@ -9,6 +9,13 @@ import { ToastStack } from './components/ToastStack';
 import { useUploadQueue } from './hooks/useUploadQueue';
 import { readDroppedEntries } from './utils/dropEntries';
 import { applyTheme, sanitizeTheme, sanitizeViewMode } from './utils/theme';
+import {
+  buildBrowserPath,
+  parseBrowserLocation,
+  syncBrowserUrl,
+  type AdminTab,
+  type SharesTab,
+} from './utils/routes';
 import { AdminView } from './components/AdminView';
 import { AppPasswordsModal } from './components/AppPasswordsModal';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
@@ -83,10 +90,21 @@ function DriveApp() {
     sanitizeViewMode(localStorage.getItem('ferrodrive_view'))
   );
 
-  const [currentPath, setCurrentPath] = useState(() => {
-    const p = new URLSearchParams(window.location.search).get('path');
-    return p && p.startsWith('/') ? p : '/';
-  });
+  const initialRoute = useMemo(
+    () => parseBrowserLocation(window.location.pathname, window.location.search),
+    []
+  );
+  const [currentPath, setCurrentPath] = useState(initialRoute.virtualPath);
+  const [adminTab, setAdminTab] = useState<AdminTab>(initialRoute.adminTab);
+  const [sharesTab, setSharesTab] = useState<SharesTab>(initialRoute.sharesTab);
+  const adminTabRef = useRef<AdminTab>(initialRoute.adminTab);
+  const sharesTabRef = useRef<SharesTab>(initialRoute.sharesTab);
+  useEffect(() => {
+    adminTabRef.current = adminTab;
+  }, [adminTab]);
+  useEffect(() => {
+    sharesTabRef.current = sharesTab;
+  }, [sharesTab]);
   const [scope, setScope] = useState<FileScope>('home');
   const [permission, setPermission] = useState<AccessPermission>('owner');
   const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([
@@ -242,6 +260,7 @@ function DriveApp() {
           if (user.role !== 'admin') {
             notify('error', 'Administrator access required');
             setCurrentPath('/');
+            syncBrowserUrl('/', 'replace');
             return;
           }
           setCurrentPath('/@admin');
@@ -258,9 +277,10 @@ function DriveApp() {
               .then((sres) => setStorage(sres.quota))
               .catch(() => {});
           }
-          const url = new URL(window.location.href);
-          url.searchParams.set('path', '/@admin');
-          window.history.replaceState({}, '', url.toString());
+          syncBrowserUrl(
+            buildBrowserPath('/@admin', { adminTab: adminTabRef.current }),
+            'replace'
+          );
           return;
         }
         if (pathToLoad === '/@shares') {
@@ -278,9 +298,10 @@ function DriveApp() {
               .then((sres) => setStorage(sres.quota))
               .catch(() => {});
           }
-          const url = new URL(window.location.href);
-          url.searchParams.set('path', '/@shares');
-          window.history.replaceState({}, '', url.toString());
+          syncBrowserUrl(
+            buildBrowserPath('/@shares', { sharesTab: sharesTabRef.current }),
+            'replace'
+          );
           return;
         }
         if (pathToLoad === '/@storage') {
@@ -294,9 +315,7 @@ function DriveApp() {
           ]);
           setItems([]);
           setStorage(sres.quota);
-          const url = new URL(window.location.href);
-          url.searchParams.set('path', '/@storage');
-          window.history.replaceState({}, '', url.toString());
+          syncBrowserUrl(buildBrowserPath('/@storage'), 'replace');
           return;
         }
         if (pathToLoad === '/@trash') {
@@ -313,9 +332,7 @@ function DriveApp() {
           setTrashItems(filteredTrash);
           setTrashRetentionDays(tres.retentionDays);
           setStorage(tres.storage);
-          const url = new URL(window.location.href);
-          url.searchParams.set('path', tres.path);
-          window.history.replaceState({}, '', url.toString());
+          syncBrowserUrl(buildBrowserPath(tres.path), 'replace');
           return;
         }
         if (pathToLoad === '/@starred') {
@@ -337,13 +354,7 @@ function DriveApp() {
         setBreadcrumbs(res.breadcrumbs);
         setItems(filteredItems);
         setStorage(res.storage);
-        const url = new URL(window.location.href);
-        if (res.path === '/') {
-          url.searchParams.delete('path');
-        } else {
-          url.searchParams.set('path', res.path);
-        }
-        window.history.replaceState({}, '', url.toString());
+        syncBrowserUrl(buildBrowserPath(res.path), 'replace');
       } catch (err: any) {
         if (err?.status === 401) {
           setUser(null);
@@ -412,7 +423,49 @@ function DriveApp() {
     setSelectedTrashIds(new Set());
     lastSelectedRef.current = null;
     setSearch('');
+    const nextAdminTab: AdminTab = 'idp';
+    const nextSharesTab: SharesTab = 'public';
+    if (path === '/@admin') {
+      setAdminTab(nextAdminTab);
+      adminTabRef.current = nextAdminTab;
+    } else if (path === '/@shares') {
+      setSharesTab(nextSharesTab);
+      sharesTabRef.current = nextSharesTab;
+    }
+    syncBrowserUrl(
+      buildBrowserPath(path, { adminTab: nextAdminTab, sharesTab: nextSharesTab }),
+      'push'
+    );
     setCurrentPath(path);
+  }, []);
+
+  const handleAdminTabChange = useCallback((next: AdminTab) => {
+    setAdminTab(next);
+    adminTabRef.current = next;
+    syncBrowserUrl(buildBrowserPath('/@admin', { adminTab: next }), 'push');
+  }, []);
+
+  const handleSharesTabChange = useCallback((next: SharesTab) => {
+    setSharesTab(next);
+    sharesTabRef.current = next;
+    syncBrowserUrl(buildBrowserPath('/@shares', { sharesTab: next }), 'push');
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseBrowserLocation(window.location.pathname, window.location.search);
+      setSelectedPaths(new Set());
+      setSelectedTrashIds(new Set());
+      lastSelectedRef.current = null;
+      setSearch('');
+      setAdminTab(parsed.adminTab);
+      adminTabRef.current = parsed.adminTab;
+      setSharesTab(parsed.sharesTab);
+      sharesTabRef.current = parsed.sharesTab;
+      setCurrentPath(parsed.virtualPath);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   const handleThemeChange = (next: ThemeMode) => {
@@ -790,6 +843,10 @@ function DriveApp() {
           setUser(null);
           setItems([]);
           setSelectedPaths(new Set());
+          setCurrentPath('/');
+          setAdminTab('idp');
+          setSharesTab('public');
+          syncBrowserUrl('/', 'replace');
         }}
       />
 
@@ -853,6 +910,8 @@ function DriveApp() {
             {scope === 'admin' ? (
               <AdminView
                 currentUserId={user.id}
+                activeTab={adminTab}
+                onTabChange={handleAdminTabChange}
                 onNotify={notify}
                 onSettingsChanged={(settings) => {
                   setAuthMode((prev) => ({
@@ -866,6 +925,8 @@ function DriveApp() {
             ) : scope === 'shares' ? (
               <SharesView
                 allowPublicShares={authMode.allowPublicShares !== false}
+                activeTab={sharesTab}
+                onTabChange={handleSharesTabChange}
                 onNavigate={navigate}
                 onNotify={notify}
               />

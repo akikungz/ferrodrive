@@ -22,21 +22,30 @@ import { DEFAULT_LDAP, DEFAULT_OIDC, type EditingIdpState } from './admin/idpDef
 import { AdminSessionsTab } from './admin/AdminSessionsTab';
 import { AdminSystemTab } from './admin/AdminSystemTab';
 import { AdminUsersTab } from './admin/AdminUsersTab';
+import type { AdminTab } from '../utils/routes';
 
 interface AdminViewProps {
   currentUserId: string;
+  activeTab?: AdminTab;
+  onTabChange?: (tab: AdminTab) => void;
   onNotify: (type: 'success' | 'error', msg: string) => void;
   onSettingsChanged: (settings: RuntimeSettingsDto) => void;
 }
 
-type Tab = 'idp' | 'users' | 'sessions' | 'audit' | 'system';
-
 export function AdminView({
   currentUserId,
+  activeTab,
+  onTabChange,
   onNotify,
   onSettingsChanged,
 }: AdminViewProps) {
-  const [tab, setTab] = useState<Tab>('idp');
+  const [internalTab, setInternalTab] = useState<AdminTab>(activeTab ?? 'idp');
+  const tab: AdminTab = activeTab ?? internalTab;
+
+  const setTab = (next: AdminTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -145,6 +154,15 @@ export function AdminView({
     void loadAll(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (tab === 'sessions') {
+      void loadSessions();
+    } else if (tab === 'audit') {
+      void loadAuditLogs();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -369,7 +387,7 @@ export function AdminView({
   const effectiveOrigin = (settings.appBaseUrl || window.location.origin).replace(/\/+$/, '');
 
   const tabs: Array<{
-    id: Tab;
+    id: AdminTab;
     label: string;
     icon: typeof ShieldCheck;
     count?: number;
@@ -419,8 +437,6 @@ export function AdminView({
                 onClick={() => {
                   setTab(id);
                   setEditingIdp(null);
-                  if (id === 'sessions') void loadSessions();
-                  if (id === 'audit') void loadAuditLogs();
                 }}
                 className={`px-3 py-3 text-xs sm:text-sm font-medium flex items-center gap-1.5 border-b-2 transition-colors shrink-0 ${
                   tab === id

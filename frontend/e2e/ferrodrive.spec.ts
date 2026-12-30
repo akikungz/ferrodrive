@@ -561,23 +561,24 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(inspector.getByText(/\d+ file/).first()).toBeVisible();
     await inspector.getByRole('button', { name: 'Close details panel' }).click();
 
-    // 2. Full-page Share Links & Access Manager (/@shares)
+    // 2. Full-page Share Links & Access Manager (/shares & /shares/users)
     const aside = page.locator('aside').first();
     await aside.getByRole('button', { name: 'Share Links' }).click();
-    await expect(page).toHaveURL(/path=%2F%40shares/);
+    await expect(page).toHaveURL(/\/shares$/);
     await expect(page.getByRole('heading', { name: 'Share Links & Access' })).toBeVisible();
     await expect(page.getByRole('button', { name: /Public Links/i })).toBeVisible();
     await expect(page.getByText('File Drop', { exact: true }).first()).toBeVisible();
 
     await page.getByRole('button', { name: /Shared with Users/i }).click();
+    await expect(page).toHaveURL(/\/shares\/users$/);
     await expect(page.getByText('Bob Collaborator')).toBeVisible();
     await expect(
       page.getByLabel('Permission for Bob Collaborator on Docs')
     ).toBeVisible();
 
-    // 3. Full-page Admin Console (/@admin)
+    // 3. Full-page Admin Console (/admin & /admin/users)
     await aside.getByRole('button', { name: 'Admin', exact: true }).click();
-    await expect(page).toHaveURL(/path=%2F%40admin/);
+    await expect(page).toHaveURL(/\/admin$/);
     await expect(page.getByRole('heading', { name: 'Admin Settings' })).toBeVisible();
     for (const tabLabel of [
       /Identity Providers/i,
@@ -588,5 +589,20 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     ]) {
       await expect(page.getByRole('button', { name: tabLabel }).first()).toBeVisible();
     }
+    await page.getByRole('button', { name: /Users & Roles/i }).click();
+    await expect(page).toHaveURL(/\/admin\/users$/);
+
+    // 4. Nested Home path (/files/Docs) + browser Back returns to /
+    await aside.getByRole('button', { name: 'My Home' }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await page.getByRole('main').getByText('Docs', { exact: true }).dblclick();
+    await expect(page).toHaveURL(/\/files\/Docs$/);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/$/);
+
+    // 5. Legacy /?path=%2F%40storage bookmark canonicalizes to /storage
+    await page.goto('/?path=%2F%40storage');
+    await expect(page).toHaveURL(/\/storage$/);
+    await expect(page.getByRole('heading', { name: 'Storage Analyzer' })).toBeVisible();
   });
 });
