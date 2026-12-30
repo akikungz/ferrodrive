@@ -63,7 +63,7 @@ export function FileGridView({
   const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
 
   return (
-    <div className="p-3 sm:p-5 pb-20 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
+    <div className="p-3 sm:p-5 pb-20 shrink-0 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-3">
       {items.map((item) => {
         const isSelected = selectedPaths.has(item.path);
         const isDropTarget = dropTargetPath === item.path;

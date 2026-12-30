@@ -217,7 +217,7 @@ export function StorageView({
   }, [mapData]);
 
   return (
-    <div className="h-full overflow-y-auto bg-zinc-50/40 dark:bg-zinc-950/30">
+    <div className="flex-1 shrink-0 bg-zinc-50/40 dark:bg-zinc-950/30">
       <div className="max-w-6xl mx-auto p-4 sm:p-6 pb-20 space-y-5">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 flex-wrap">

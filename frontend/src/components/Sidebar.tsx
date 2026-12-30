@@ -178,7 +178,7 @@ export function Sidebar({
       </div>
 
       {/* Navigation */}
-      <nav aria-label="Sidebar navigation" className="flex flex-col gap-0.5 flex-1">
+      <nav aria-label="Sidebar navigation" className="flex flex-col gap-0.5 flex-1 min-h-0 overflow-y-auto">
         {navItems.map(({ id, label, icon: Icon, active, onClick }) => (
           <button
             key={id}
@@ -205,7 +205,7 @@ export function Sidebar({
 
       {/* Dual storage footer: ALWAYS shows personal usage/quota AND shared storage */}
       {storage && (hasQuota || diskTotal > 0 || storage.usedBytes != null) && (
-        <div className="pt-2 mt-2 border-t border-zinc-200/80 dark:border-zinc-800/80 px-1.5">
+        <div className="shrink-0 pt-2 mt-2 border-t border-zinc-200/80 dark:border-zinc-800/80 px-1.5">
           <button
             type="button"
             onClick={() => {
@@ -273,7 +273,7 @@ export function Sidebar({
     <>
       {/* Desktop slim collapsible rail */}
       <aside
-        className={`hidden md:block shrink-0 border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/70 transition-[width] duration-150 ${
+        className={`hidden md:block shrink-0 h-full overflow-hidden border-r border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/70 transition-[width] duration-150 ${
           collapsed ? 'w-[56px]' : 'w-[204px]'
         }`}
       >
