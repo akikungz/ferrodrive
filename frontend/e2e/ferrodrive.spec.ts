@@ -529,4 +529,64 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     const backupBuf = await backupRes.body();
     expect(backupBuf.subarray(0, 15).toString('utf8')).toBe('SQLite format 3');
   });
+
+  test('details inspector pane, full-page /@admin console, and full-page /@shares tabs', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await page.getByLabel('Username').fill('admin');
+    await page.getByLabel('Password').fill(readBootstrapPassword());
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await expect(page.getByText('Docs', { exact: true })).toBeVisible();
+
+    // 1. Open File Details Inspector on pixel.png (1x1 PNG from earlier test)
+    await page.locator('tr', { hasText: 'pixel.png' }).click();
+    await page.getByRole('button', { name: 'Toggle details panel' }).click();
+    const inspector = page.getByRole('complementary', { name: 'File details' }).first();
+    await expect(inspector).toBeVisible();
+    await expect(inspector.getByText('PNG Image').first()).toBeVisible();
+    await expect(inspector.getByText(/1 × 1 px/).first()).toBeVisible();
+    await expect(inspector.getByRole('button', { name: 'My Home' })).toBeVisible();
+
+    // Compute on-demand SHA-256 checksum
+    await inspector.getByRole('button', { name: 'Calculate SHA-256' }).click();
+    const shaEl = inspector.getByTestId('details-sha256');
+    await expect(shaEl).toBeVisible();
+    const sha = (await shaEl.innerText()).trim();
+    expect(sha).toMatch(/^[0-9a-f]{64}$/);
+
+    // Switch selection to Docs folder and check folder stats
+    await page.locator('tr', { hasText: 'Docs' }).click();
+    await expect(inspector.getByText('Folder', { exact: true }).first()).toBeVisible();
+    await expect(inspector.getByText(/\d+ file/).first()).toBeVisible();
+    await inspector.getByRole('button', { name: 'Close details panel' }).click();
+
+    // 2. Full-page Share Links & Access Manager (/@shares)
+    const aside = page.locator('aside').first();
+    await aside.getByRole('button', { name: 'Share Links' }).click();
+    await expect(page).toHaveURL(/path=%2F%40shares/);
+    await expect(page.getByRole('heading', { name: 'Share Links & Access' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /Public Links/i })).toBeVisible();
+    await expect(page.getByText('File Drop', { exact: true }).first()).toBeVisible();
+
+    await page.getByRole('button', { name: /Shared with Users/i }).click();
+    await expect(page.getByText('Bob Collaborator')).toBeVisible();
+    await expect(
+      page.getByLabel('Permission for Bob Collaborator on Docs')
+    ).toBeVisible();
+
+    // 3. Full-page Admin Console (/@admin)
+    await aside.getByRole('button', { name: 'Admin', exact: true }).click();
+    await expect(page).toHaveURL(/path=%2F%40admin/);
+    await expect(page.getByRole('heading', { name: 'Admin Settings' })).toBeVisible();
+    for (const tabLabel of [
+      /Identity Providers/i,
+      /Users & Roles/i,
+      /Sessions/i,
+      /Audit Log/i,
+      /^System$/i,
+    ]) {
+      await expect(page.getByRole('button', { name: tabLabel }).first()).toBeVisible();
+    }
+  });
 });

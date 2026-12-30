@@ -2,11 +2,11 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   Loader2,
+  RefreshCw,
   ScrollText,
   Settings,
   ShieldCheck,
   Users,
-  X,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
@@ -23,23 +23,22 @@ import { AdminSessionsTab } from './admin/AdminSessionsTab';
 import { AdminSystemTab } from './admin/AdminSystemTab';
 import { AdminUsersTab } from './admin/AdminUsersTab';
 
-interface AdminSettingsModalProps {
+interface AdminViewProps {
   currentUserId: string;
-  onClose: () => void;
   onNotify: (type: 'success' | 'error', msg: string) => void;
   onSettingsChanged: (settings: RuntimeSettingsDto) => void;
 }
 
 type Tab = 'idp' | 'users' | 'sessions' | 'audit' | 'system';
 
-export function AdminSettingsModal({
+export function AdminView({
   currentUserId,
-  onClose,
   onNotify,
   onSettingsChanged,
-}: AdminSettingsModalProps) {
+}: AdminViewProps) {
   const [tab, setTab] = useState<Tab>('idp');
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
 
   const [settings, setSettings] = useState<RuntimeSettingsDto>({
     appName: 'Ferrodrive',
@@ -63,6 +62,7 @@ export function AdminSettingsModal({
   const [creatingUser, setCreatingUser] = useState(false);
 
   const [sessions, setSessions] = useState<ActiveSessionDto[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState(false);
   const [loadingSessions, setLoadingSessions] = useState(false);
 
   const [auditLogs, setAuditLogs] = useState<AuditLogEntryDto[]>([]);
@@ -75,8 +75,9 @@ export function AdminSettingsModal({
     try {
       const res = await api.listAdminSessions();
       setSessions(res.sessions);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to load sessions');
+      setSessionsLoaded(true);
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to load sessions');
     } finally {
       setLoadingSessions(false);
     }
@@ -87,8 +88,8 @@ export function AdminSettingsModal({
     try {
       const res = await api.listAdminAuditLogs({ limit: 150, action, q });
       setAuditLogs(res.logs);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to load audit logs');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to load audit logs');
     } finally {
       setLoadingAudit(false);
     }
@@ -99,13 +100,14 @@ export function AdminSettingsModal({
       await api.revokeAdminSession(id);
       setSessions((prev) => prev.filter((s) => s.id !== id));
       onNotify('success', 'Session revoked');
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to revoke session');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to revoke session');
     }
   };
 
-  const loadAll = async () => {
-    setLoading(true);
+  const loadAll = async (isRefresh = false) => {
+    if (isRefresh) setRefreshing(true);
+    else setLoading(true);
     try {
       const [sRes, iRes, uRes] = await Promise.all([
         api.getAdminSettings(),
@@ -129,28 +131,30 @@ export function AdminSettingsModal({
       }
       setIdps(iRes.providers);
       setUsers(uRes.users);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to load admin settings');
+      if (isRefresh && tab === 'sessions') await loadSessions();
+      if (isRefresh && tab === 'audit') await loadAuditLogs();
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to load admin settings');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
   useEffect(() => {
-    loadAll();
+    void loadAll(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (editingIdp) setEditingIdp(null);
-        else onClose();
+      if (e.key === 'Escape' && editingIdp) {
+        setEditingIdp(null);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editingIdp, onClose]);
+  }, [editingIdp]);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -169,8 +173,8 @@ export function AdminSettingsModal({
       setSettings(saved);
       onSettingsChanged(saved);
       onNotify('success', 'System settings saved (no restart required)');
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to save settings');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to save settings');
     } finally {
       setSavingSettings(false);
     }
@@ -221,8 +225,11 @@ export function AdminSettingsModal({
         secret: editingIdp.secret || undefined,
       });
       setTestResult({ ok: true, msg: res.message });
-    } catch (err: any) {
-      setTestResult({ ok: false, msg: err?.message || 'Connection test failed' });
+    } catch (err: unknown) {
+      setTestResult({
+        ok: false,
+        msg: err instanceof Error ? err.message : 'Connection test failed',
+      });
     } finally {
       setTestingIdp(false);
     }
@@ -257,8 +264,8 @@ export function AdminSettingsModal({
       }
       setEditingIdp(null);
       onNotify('success', 'Identity provider saved and active immediately');
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to save identity provider');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to save identity provider');
     } finally {
       setSavingIdp(false);
     }
@@ -269,8 +276,8 @@ export function AdminSettingsModal({
       await api.deleteAdminIdp(id);
       setIdps((prev) => prev.filter((p) => p.id !== id));
       onNotify('success', 'Identity provider deleted');
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to delete provider');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to delete provider');
     }
   };
 
@@ -284,8 +291,8 @@ export function AdminSettingsModal({
         config: p.config,
       });
       setIdps((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to toggle provider');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to toggle provider');
     }
   };
 
@@ -315,8 +322,8 @@ export function AdminSettingsModal({
       setUsers((prev) => [...prev, created]);
       onNotify('success', `Created user "${created.username}" with home folder`);
       return true;
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to create user');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to create user');
       return false;
     } finally {
       setCreatingUser(false);
@@ -337,8 +344,8 @@ export function AdminSettingsModal({
       const updated = await api.updateAdminUser(id, patch);
       setUsers((prev) => prev.map((u) => (u.id === id ? updated : u)));
       onNotify('success', 'User updated');
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to update user');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to update user');
     }
   };
 
@@ -354,134 +361,154 @@ export function AdminSettingsModal({
       await api.deleteAdminUser(u.id);
       setUsers((prev) => prev.filter((x) => x.id !== u.id));
       onNotify('success', `Deleted user "${u.username}"`);
-    } catch (err: any) {
-      onNotify('error', err?.message || 'Failed to delete user');
+    } catch (err: unknown) {
+      onNotify('error', err instanceof Error ? err.message : 'Failed to delete user');
     }
   };
 
   const effectiveOrigin = (settings.appBaseUrl || window.location.origin).replace(/\/+$/, '');
 
+  const tabs: Array<{
+    id: Tab;
+    label: string;
+    icon: typeof ShieldCheck;
+    count?: number;
+  }> = [
+    { id: 'idp', label: 'Identity Providers', icon: ShieldCheck, count: idps.length },
+    { id: 'users', label: 'Users & Roles', icon: Users, count: users.length },
+    {
+      id: 'sessions',
+      label: 'Sessions',
+      icon: Activity,
+      count: sessionsLoaded ? sessions.length : undefined,
+    },
+    { id: 'audit', label: 'Audit Log', icon: ScrollText },
+    { id: 'system', label: 'System', icon: Settings },
+  ];
+
   return (
-    <div
-      className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-4xl rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <Settings className="w-5 h-5 text-blue-500" />
-            <div>
-              <h2 className="font-semibold text-sm">Admin Settings</h2>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                Changes are persisted to SQLite and applied live without restarting the server
-              </p>
-            </div>
+    <div className="flex-1 shrink-0 bg-zinc-50/40 dark:bg-zinc-950/30">
+      <div className="max-w-7xl mx-auto p-4 sm:p-6 pb-20 space-y-5">
+        {/* Header */}
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
+              <ShieldCheck className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+              Admin Settings
+            </h1>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+              Manage identity providers, users, quotas, active sessions, audit logs, and backups — applied live without restarting.
+            </p>
           </div>
           <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            aria-label="Close admin settings"
+            onClick={() => void loadAll(true)}
+            disabled={loading || refreshing}
+            className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
           >
-            <X className="w-4 h-4" />
+            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+            Refresh
           </button>
         </div>
 
-        <div className="px-5 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-1 bg-zinc-50/70 dark:bg-zinc-950/40 overflow-x-auto no-scrollbar">
-          {(
-            [
-              { id: 'idp', label: 'Identity Providers', icon: ShieldCheck },
-              { id: 'users', label: 'Users & Roles', icon: Users },
-              { id: 'sessions', label: 'Sessions', icon: Activity },
-              { id: 'audit', label: 'Audit Log', icon: ScrollText },
-              { id: 'system', label: 'System', icon: Settings },
-            ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => {
-                setTab(id);
-                setEditingIdp(null);
-                if (id === 'sessions') void loadSessions();
-                if (id === 'audit') void loadAuditLogs();
-              }}
-              className={`px-3 py-2.5 text-xs sm:text-sm font-medium flex items-center gap-1.5 border-b-2 transition-colors shrink-0 ${
-                tab === id
-                  ? 'border-blue-600 text-blue-600 dark:text-blue-400'
-                  : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
-              }`}
-            >
-              <Icon className="w-4 h-4" />
-              <span>{label}</span>
-            </button>
-          ))}
-        </div>
+        {/* Full-page tabbed workspace */}
+        <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden shadow-xs">
+          <div className="px-4 sm:px-5 border-b border-zinc-200 dark:border-zinc-800 flex items-center gap-1 bg-zinc-50/70 dark:bg-zinc-950/40 overflow-x-auto no-scrollbar">
+            {tabs.map(({ id, label, icon: Icon, count }) => (
+              <button
+                key={id}
+                onClick={() => {
+                  setTab(id);
+                  setEditingIdp(null);
+                  if (id === 'sessions') void loadSessions();
+                  if (id === 'audit') void loadAuditLogs();
+                }}
+                className={`px-3 py-3 text-xs sm:text-sm font-medium flex items-center gap-1.5 border-b-2 transition-colors shrink-0 ${
+                  tab === id
+                    ? 'border-blue-600 text-blue-600 dark:text-blue-400'
+                    : 'border-transparent text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                <span>{label}</span>
+                {count !== undefined && (
+                  <span
+                    className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-semibold tabular-nums ${
+                      tab === id
+                        ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                        : 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
+                    }`}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
 
-        <div className="flex-1 overflow-y-auto p-5">
-          {loading ? (
-            <div className="flex items-center justify-center py-16 text-zinc-500 gap-2 text-sm">
-              <Loader2 className="w-5 h-5 animate-spin" />
-              Loading settings...
-            </div>
-          ) : tab === 'idp' ? (
-            <AdminIdpTab
-              idps={idps}
-              editingIdp={editingIdp}
-              setEditingIdp={setEditingIdp}
-              savingIdp={savingIdp}
-              testingIdp={testingIdp}
-              testResult={testResult}
-              effectiveOrigin={effectiveOrigin}
-              openNewIdp={openNewIdp}
-              openEditIdp={openEditIdp}
-              handleSaveIdp={handleSaveIdp}
-              handleTestIdp={handleTestIdp}
-              handleToggleIdp={handleToggleIdp}
-              handleDeleteIdp={handleDeleteIdp}
-              onNotify={onNotify}
-            />
-          ) : tab === 'users' ? (
-            <AdminUsersTab
-              users={users}
-              currentUserId={currentUserId}
-              onCreateUser={handleCreateUser}
-              creatingUser={creatingUser}
-              handleUpdateUser={handleUpdateUser}
-              handleDeleteUser={handleDeleteUser}
-              onNotify={onNotify}
-            />
-          ) : tab === 'sessions' ? (
-            <AdminSessionsTab
-              sessions={sessions}
-              loadingSessions={loadingSessions}
-              loadSessions={loadSessions}
-              handleRevokeSession={handleRevokeSession}
-            />
-          ) : tab === 'audit' ? (
-            <AdminAuditTab
-              auditLogs={auditLogs}
-              loadingAudit={loadingAudit}
-              auditAction={auditAction}
-              setAuditAction={setAuditAction}
-              auditQuery={auditQuery}
-              setAuditQuery={setAuditQuery}
-              loadAuditLogs={loadAuditLogs}
-            />
-          ) : (
-            <AdminSystemTab
-              settings={settings}
-              setSettings={setSettings}
-              defaultQuotaValue={defaultQuotaValue}
-              setDefaultQuotaValue={setDefaultQuotaValue}
-              defaultQuotaUnit={defaultQuotaUnit}
-              setDefaultQuotaUnit={setDefaultQuotaUnit}
-              savingSettings={savingSettings}
-              handleSaveSettings={handleSaveSettings}
-              onNotify={onNotify}
-            />
-          )}
+          <div className="p-4 sm:p-6">
+            {loading ? (
+              <div className="flex items-center justify-center py-20 text-zinc-500 gap-2 text-sm">
+                <Loader2 className="w-5 h-5 animate-spin" />
+                Loading settings...
+              </div>
+            ) : tab === 'idp' ? (
+              <AdminIdpTab
+                idps={idps}
+                editingIdp={editingIdp}
+                setEditingIdp={setEditingIdp}
+                savingIdp={savingIdp}
+                testingIdp={testingIdp}
+                testResult={testResult}
+                effectiveOrigin={effectiveOrigin}
+                openNewIdp={openNewIdp}
+                openEditIdp={openEditIdp}
+                handleSaveIdp={handleSaveIdp}
+                handleTestIdp={handleTestIdp}
+                handleToggleIdp={handleToggleIdp}
+                handleDeleteIdp={handleDeleteIdp}
+                onNotify={onNotify}
+              />
+            ) : tab === 'users' ? (
+              <AdminUsersTab
+                users={users}
+                currentUserId={currentUserId}
+                onCreateUser={handleCreateUser}
+                creatingUser={creatingUser}
+                handleUpdateUser={handleUpdateUser}
+                handleDeleteUser={handleDeleteUser}
+                onNotify={onNotify}
+              />
+            ) : tab === 'sessions' ? (
+              <AdminSessionsTab
+                sessions={sessions}
+                loadingSessions={loadingSessions}
+                loadSessions={loadSessions}
+                handleRevokeSession={handleRevokeSession}
+              />
+            ) : tab === 'audit' ? (
+              <AdminAuditTab
+                auditLogs={auditLogs}
+                loadingAudit={loadingAudit}
+                auditAction={auditAction}
+                setAuditAction={setAuditAction}
+                auditQuery={auditQuery}
+                setAuditQuery={setAuditQuery}
+                loadAuditLogs={loadAuditLogs}
+              />
+            ) : (
+              <AdminSystemTab
+                settings={settings}
+                setSettings={setSettings}
+                defaultQuotaValue={defaultQuotaValue}
+                setDefaultQuotaValue={setDefaultQuotaValue}
+                defaultQuotaUnit={defaultQuotaUnit}
+                setDefaultQuotaUnit={setDefaultQuotaUnit}
+                savingSettings={savingSettings}
+                handleSaveSettings={handleSaveSettings}
+                onNotify={onNotify}
+              />
+            )}
+          </div>
         </div>
       </div>
     </div>

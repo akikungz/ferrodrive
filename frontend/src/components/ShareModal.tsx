@@ -20,6 +20,7 @@ interface ShareModalProps {
   allowPublicShares: boolean;
   onClose: () => void;
   onNotify: (type: 'success' | 'error', msg: string) => void;
+  onChanged?: () => void;
 }
 
 const EXPIRY_OPTIONS = [
@@ -36,6 +37,7 @@ export function ShareModal({
   allowPublicShares,
   onClose,
   onNotify,
+  onChanged,
 }: ShareModalProps) {
   const [tab, setTab] = useState<'users' | 'public'>(targetItem ? 'users' : 'public');
 
@@ -149,6 +151,7 @@ export function ShareModal({
         'success',
         `Granted ${created.permission} access to ${created.granteeDisplayName}`
       );
+      onChanged?.();
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to grant access');
     } finally {
@@ -161,6 +164,7 @@ export function ShareModal({
       await api.deleteGrant(id);
       setGrants((prev) => prev.filter((g) => g.id !== id));
       onNotify('success', 'User access revoked');
+      onChanged?.();
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to revoke access');
     }
@@ -184,6 +188,7 @@ export function ShareModal({
       setMaxDownloads('');
       await copyUrl(created.id, created.url);
       onNotify('success', 'Share link created and copied to clipboard');
+      onChanged?.();
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to create share link');
     } finally {
@@ -196,6 +201,7 @@ export function ShareModal({
       await api.deleteShare(id);
       setShares((prev) => prev.filter((s) => s.id !== id));
       onNotify('success', 'Share link revoked');
+      onChanged?.();
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to revoke share link');
     }

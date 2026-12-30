@@ -1,8 +1,10 @@
 mod content_search;
+mod details;
 mod discovery;
 mod mutations;
 mod transfer;
 
+pub use details::*;
 pub use discovery::*;
 pub use mutations::*;
 pub use transfer::*;

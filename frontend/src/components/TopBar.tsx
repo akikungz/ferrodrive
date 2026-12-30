@@ -108,9 +108,10 @@ export function TopBar({
       ? 'LDAP'
       : 'Local';
 
-  const showSearch = scope !== 'storage';
+  const showSearch = scope !== 'storage' && scope !== 'admin' && scope !== 'shares';
   const showRecursiveToggle = scope === 'home' || scope === 'search';
-  const showViewToggle = scope !== 'storage' && scope !== 'trash';
+  const showViewToggle =
+    scope !== 'storage' && scope !== 'trash' && scope !== 'admin' && scope !== 'shares';
 
   return (
     <header className="shrink-0 sticky top-0 z-30 h-14 border-b border-zinc-200 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 backdrop-blur-md">

@@ -10,6 +10,7 @@ import type {
   CreatedAppPasswordDto,
   DirectoryUserDto,
   DuplicatesResponse,
+  FileDetailsDto,
   FileGrantDto,
   IdentityProviderDto,
   ListFilesResponse,
@@ -454,6 +455,12 @@ export const api = {
 
   getDuplicates(): Promise<DuplicatesResponse> {
     return request('/api/files/duplicates');
+  },
+
+  getFileDetails(path: string, checksum = false): Promise<FileDetailsDto> {
+    const qs = new URLSearchParams({ path });
+    if (checksum) qs.set('checksum', 'true');
+    return request(`/api/files/details?${qs.toString()}`);
   },
 
   async fetchPreviewText(path: string): Promise<string> {
