@@ -1,4 +1,6 @@
-import { CheckCircle2, Loader2 } from 'lucide-react';
+import { useState } from 'react';
+import { CheckCircle2, DatabaseBackup, Loader2 } from 'lucide-react';
+import { api } from '../../api';
 import type { RuntimeSettingsDto } from '../../types';
 
 interface AdminSystemTabProps {
@@ -10,6 +12,7 @@ interface AdminSystemTabProps {
   setDefaultQuotaUnit: (v: 'MB' | 'GB') => void;
   savingSettings: boolean;
   handleSaveSettings: (e: React.FormEvent) => Promise<void>;
+  onNotify: (type: 'success' | 'error', msg: string) => void;
 }
 
 export function AdminSystemTab({
@@ -21,9 +24,26 @@ export function AdminSystemTab({
   setDefaultQuotaUnit,
   savingSettings,
   handleSaveSettings,
+  onNotify,
 }: AdminSystemTabProps) {
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+
+  const handleDownloadBackup = async () => {
+    setDownloadingBackup(true);
+    try {
+      await api.downloadAdminBackup();
+      onNotify('success', 'SQLite metadata backup downloaded');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Backup download failed';
+      onNotify('error', msg);
+    } finally {
+      setDownloadingBackup(false);
+    }
+  };
+
   return (
-            <form onSubmit={handleSaveSettings} className="max-w-lg space-y-4">
+            <div className="max-w-lg space-y-6">
+            <form onSubmit={handleSaveSettings} className="space-y-4">
               <label className="block">
                 <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">
                   Application Name
@@ -146,6 +166,33 @@ export function AdminSystemTab({
                 Save System Settings
               </button>
             </form>
+
+            <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 space-y-2.5">
+              <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Database Backup
+              </div>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Download a consistent online snapshot of <code className="font-mono">app.db</code>{' '}
+                using SQLite <code className="font-mono">VACUUM INTO</code> (includes settings, IdPs,
+                users, quotas, shares, grants, app passwords, and audit logs). Keep the matching{' '}
+                <code className="font-mono">.master.key</code> or{' '}
+                <code className="font-mono">SESSION_SECRET</code> to decrypt stored IdP secrets.
+              </p>
+              <button
+                type="button"
+                disabled={downloadingBackup}
+                onClick={handleDownloadBackup}
+                className="h-9 px-4 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-60 text-sm font-medium inline-flex items-center gap-2"
+              >
+                {downloadingBackup ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <DatabaseBackup className="w-4 h-4 text-blue-500" />
+                )}
+                Download SQLite Backup
+              </button>
+            </div>
+            </div>
 
   );
 }

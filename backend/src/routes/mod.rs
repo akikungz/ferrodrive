@@ -94,7 +94,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/admin/sessions", get(admin::list_sessions))
         .route("/api/admin/sessions/{id}", delete(admin::revoke_session))
-        .route("/api/admin/audit-logs", get(admin::list_audit_logs));
+        .route("/api/admin/audit-logs", get(admin::list_audit_logs))
+        .route("/api/admin/backup", get(admin::download_backup));
 
     let api = Router::new()
         .route("/api/health", get(health))

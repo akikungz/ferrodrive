@@ -479,6 +479,7 @@ export function AdminSettingsModal({
               setDefaultQuotaUnit={setDefaultQuotaUnit}
               savingSettings={savingSettings}
               handleSaveSettings={handleSaveSettings}
+              onNotify={onNotify}
             />
           )}
         </div>

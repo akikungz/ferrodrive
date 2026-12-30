@@ -269,4 +269,7 @@ impl MetadataRepository for SqliteRepository {
     async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>> {
         self.list_expired_trash_items_impl(now_iso).await
     }
+    async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()> {
+        self.backup_database_impl(dest_path).await
+    }
 }

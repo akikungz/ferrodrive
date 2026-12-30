@@ -249,6 +249,35 @@ export const api = {
     return request(`/api/admin/audit-logs${q ? `?${q}` : ''}`);
   },
 
+  async downloadAdminBackup(): Promise<void> {
+    const res = await fetch('/api/admin/backup', {
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+    });
+    if (!res.ok) {
+      let msg = `Backup download failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.error) msg = data.error;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, msg);
+    }
+    const cd = res.headers.get('content-disposition') || '';
+    const match = cd.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `ferrodrive-backup-${Date.now()}.db`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
   // --- Files ---
   listFiles(
     path: string,

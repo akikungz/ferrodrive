@@ -312,4 +312,7 @@ pub trait MetadataRepository: Send + Sync {
     async fn get_trash_item(&self, id: &str) -> AppResult<Option<TrashItem>>;
     async fn delete_trash_item(&self, id: &str, user_id: &str) -> AppResult<bool>;
     async fn list_expired_trash_items(&self, now_iso: &str) -> AppResult<Vec<TrashItem>>;
+
+    // Maintenance / Backups
+    async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()>;
 }

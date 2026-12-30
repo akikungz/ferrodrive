@@ -2553,3 +2553,64 @@ async fn test_proxy_header_spoofing_and_real_client_ip() {
     let login_ip = log_res["logs"][0]["ipAddress"].as_str().unwrap();
     assert_eq!(login_ip, "127.0.0.1");
 }
+
+#[tokio::test]
+async fn test_admin_sqlite_backup_download() {
+    let (base, _tmp) = spawn_test_server(50).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // Non-admin receives 403
+    let bob_pw = random_test_secret();
+    assert_eq!(
+        admin
+            .post(format!("{base}/api/admin/users"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "username": "bob", "password": &bob_pw, "role": "user" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let bob = new_client();
+    login(&bob, &base, "bob", &bob_pw).await;
+    assert_eq!(
+        bob.get(format!("{base}/api/admin/backup"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Admin downloads valid SQLite database snapshot
+    let res = admin
+        .get(format!("{base}/api/admin/backup"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.sqlite3")
+    );
+    let bytes = res.bytes().await.unwrap();
+    assert!(bytes.len() > 4096);
+    assert_eq!(&bytes[..16], b"SQLite format 3\0");
+
+    // Audit log records admin.db_backup
+    let log_res: Value = admin
+        .get(format!(
+            "{base}/api/admin/audit-logs?action=admin.db_backup"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!log_res["logs"].as_array().unwrap().is_empty());
+}

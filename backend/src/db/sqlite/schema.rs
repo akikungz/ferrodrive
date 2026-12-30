@@ -337,4 +337,13 @@ impl SqliteRepository {
             expires_at: row.get("expires_at"),
         }
     }
+
+    pub(super) async fn backup_database_impl(&self, dest_path: &std::path::Path) -> AppResult<()> {
+        let dest_str = dest_path.to_string_lossy().to_string();
+        sqlx::query("VACUUM INTO ?")
+            .bind(dest_str)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
