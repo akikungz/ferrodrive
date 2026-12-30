@@ -25,6 +25,7 @@ import { LoginView } from './components/LoginView';
 import { PreviewModal } from './components/PreviewModal';
 import { PublicShareView } from './components/PublicShareView';
 import { ShareModal } from './components/ShareModal';
+import { SharesView } from './components/SharesView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { StorageView } from './components/StorageView';
@@ -259,6 +260,26 @@ function DriveApp() {
           }
           const url = new URL(window.location.href);
           url.searchParams.set('path', '/@admin');
+          window.history.replaceState({}, '', url.toString());
+          return;
+        }
+        if (pathToLoad === '/@shares') {
+          setCurrentPath('/@shares');
+          setScope('shares');
+          setPermission('owner');
+          setBreadcrumbs([
+            { name: 'My Home', path: '/' },
+            { name: 'Share Links', path: '/@shares' },
+          ]);
+          setItems([]);
+          if (!storage) {
+            api
+              .getStorageMap('/', 1)
+              .then((sres) => setStorage(sres.quota))
+              .catch(() => {});
+          }
+          const url = new URL(window.location.href);
+          url.searchParams.set('path', '/@shares');
           window.history.replaceState({}, '', url.toString());
           return;
         }
@@ -782,7 +803,6 @@ function DriveApp() {
           onToggleCollapse={handleToggleSidebarCollapse}
           onCloseMobile={() => setMobileMenuOpen(false)}
           onNavigate={navigate}
-          onOpenShares={() => setShareState({ open: true, item: null })}
         />
 
         <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
@@ -842,6 +862,12 @@ function DriveApp() {
                     allowPublicShares: settings.allowPublicShares,
                   }));
                 }}
+              />
+            ) : scope === 'shares' ? (
+              <SharesView
+                allowPublicShares={authMode.allowPublicShares !== false}
+                onNavigate={navigate}
+                onNotify={notify}
               />
             ) : scope === 'storage' ? (
               <StorageView
@@ -1249,6 +1275,7 @@ function DriveApp() {
           allowPublicShares={authMode.allowPublicShares !== false}
           onClose={() => setShareState({ open: false, item: null })}
           onNotify={notify}
+          onChanged={() => setDetailsRefreshKey((k) => k + 1)}
         />
       )}
 

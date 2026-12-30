@@ -24,7 +24,6 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   onCloseMobile: () => void;
   onNavigate: (path: string) => void;
-  onOpenShares: () => void;
 }
 
 export function Sidebar({
@@ -36,7 +35,6 @@ export function Sidebar({
   onToggleCollapse,
   onCloseMobile,
   onNavigate,
-  onOpenShares,
 }: SidebarProps) {
   const navItems: Array<{
     id: string;
@@ -109,9 +107,9 @@ export function Sidebar({
       id: 'shares',
       label: 'Share Links',
       icon: Link2,
-      active: false,
+      active: scope === 'shares',
       onClick: () => {
-        onOpenShares();
+        onNavigate('/@shares');
         onCloseMobile();
       },
     },
