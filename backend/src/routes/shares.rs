@@ -2,7 +2,7 @@ use std::path::Path;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -14,18 +14,18 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::{
-    build_cookie, extract_cookie, get_authenticated_user, hash_password, sign_share_access,
-    user_root_dir, verify_password, verify_share_access,
+    build_cookie, extract_cookie, get_authenticated_user, hash_password_async, sign_share_access,
+    user_root_dir, verify_password_async, verify_share_access,
 };
 use crate::db::{Share, UploadSession};
 use crate::error::{AppError, AppResult};
 use crate::routes::files::{
-    build_breadcrumbs, classify_file, format_system_time, read_directory_items,
-    stream_file_with_range, stream_zip_response, unique_numbered_name, ConflictStrategy,
+    build_breadcrumbs, classify_file, format_system_time, parse_byte_range, read_directory_items,
+    stream_file_with_range, stream_zip_response, ConflictStrategy,
 };
 use crate::routes::uploads::{
-    assemble_verified_chunks, commit_assembled_file, parse_upload_uuid, safe_upload_temp_dir,
-    write_verified_chunk,
+    assemble_verified_chunks, commit_assembled_file_keep_both, is_upload_session_expired,
+    parse_upload_uuid, safe_upload_temp_dir, validate_upload_dimensions, write_verified_chunk,
 };
 use crate::security::path::{ensure_root_canon, resolve_existing, validate_entry_name};
 use crate::security::quota::enforce_user_quota;
@@ -90,7 +90,7 @@ fn share_has_valid_access_cookie(state: &AppState, headers: &HeaderMap, share: &
     let Some(val) = extract_cookie(headers, &cname) else {
         return false;
     };
-    verify_share_access(&state.config.session_secret, &share.token, &val)
+    verify_share_access(&state.master_key, &share.token, &val)
 }
 
 #[derive(Deserialize)]
@@ -163,7 +163,7 @@ pub async fn create_share(
 
     let password_hash = if let Some(ref pw) = payload.password {
         if !pw.is_empty() {
-            Some(hash_password(pw)?)
+            Some(hash_password_async(pw.clone()).await?)
         } else {
             None
         }
@@ -219,7 +219,7 @@ pub async fn create_share(
             &headers,
         )
         .await;
-    Ok(Json(share_to_json(&share, &base_url)))
+    Ok((StatusCode::CREATED, Json(share_to_json(&share, &base_url))))
 }
 
 pub async fn delete_share(
@@ -256,12 +256,22 @@ fn default_subpath() -> String {
     "/".to_string()
 }
 
+async fn ensure_public_shares_enabled(state: &AppState) -> AppResult<()> {
+    if !state.runtime_settings.read().await.allow_public_shares {
+        return Err(AppError::forbidden(
+            "Public share links are currently disabled by the administrator",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn get_public_share(
     State(state): State<AppState>,
     headers: HeaderMap,
     AxumPath(token): AxumPath<String>,
     Query(query): Query<PublicSubpathQuery>,
 ) -> AppResult<impl IntoResponse> {
+    ensure_public_shares_enabled(&state).await?;
     let share = state
         .db
         .get_share_by_token(&token)
@@ -275,6 +285,15 @@ pub async fn get_public_share(
         return Err(AppError::gone(
             "This share link has reached its download limit",
         ));
+    }
+
+    let owner = state
+        .db
+        .find_user_by_id(&share.owner_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Share owner no longer exists"))?;
+    if owner.disabled {
+        return Err(AppError::not_found("Share owner account is disabled"));
     }
 
     let name = Path::new(&share.file_path)
@@ -308,11 +327,6 @@ pub async fn get_public_share(
         })));
     }
 
-    let owner = state
-        .db
-        .find_user_by_id(&share.owner_id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Share owner no longer exists"))?;
     let owner_root = ensure_root_canon(
         &user_root_dir(&state.config, &owner),
         state.config.puid,
@@ -380,6 +394,7 @@ pub async fn verify_public_share(
     AxumPath(token): AxumPath<String>,
     Json(payload): Json<VerifyPasswordPayload>,
 ) -> AppResult<Response> {
+    ensure_public_shares_enabled(&state).await?;
     let token_key = format!("share_verify:{token}");
     if let Err(retry_after) = state.rate_limiter.check(&token_key) {
         return Err(AppError::TooManyRequests(retry_after));
@@ -401,20 +416,14 @@ pub async fn verify_public_share(
     }
 
     if let Some(ref hash) = share.password_hash {
-        if !verify_password(&payload.password, hash) {
+        if !verify_password_async(payload.password.clone(), hash.clone()).await {
             return Err(AppError::unauthorized("Incorrect password"));
         }
     }
 
-    let sig = sign_share_access(&state.config.session_secret, &share.token);
-    let cookie = build_cookie(
-        &share_cookie_name(&share.token),
-        &sig,
-        3600 * 12,
-        &headers,
-        state.config.trust_proxy,
-        state.config.app_base_is_https,
-    );
+    let sig = sign_share_access(&state.master_key, &share.token);
+    let is_https = state.is_https_request(&headers).await;
+    let cookie = build_cookie(&share_cookie_name(&share.token), &sig, 3600 * 12, is_https);
 
     let mut resp = Json(json!({ "ok": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -429,6 +438,7 @@ pub async fn download_public_share(
     AxumPath(token): AxumPath<String>,
     Query(query): Query<PublicSubpathQuery>,
 ) -> AppResult<Response> {
+    ensure_public_shares_enabled(&state).await?;
     let share = state
         .db
         .get_share_by_token(&token)
@@ -448,16 +458,28 @@ pub async fn download_public_share(
         return Err(AppError::unauthorized("Password verification required"));
     }
 
+    let owner = state
+        .db
+        .find_user_by_id(&share.owner_id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Share owner no longer exists"))?;
+    if owner.disabled {
+        return Err(AppError::not_found("Share owner account is disabled"));
+    }
+
     let inline = query.inline.as_deref() == Some("1") || query.inline.as_deref() == Some("true");
 
-    // Count download only on non-inline requests (or initial range `bytes=0-` / no Range header)
+    // Count download on initial byte-0 / full requests. Never allow ?inline=1 or spaced Range headers
+    // (e.g. `bytes= 0-`) to bypass `max_downloads`.
     let is_subsequent_range = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
-        .map(|r| !r.starts_with("bytes=0-"))
+        .and_then(|r| parse_byte_range(r, u64::MAX))
+        .map(|(start, _)| start > 0)
         .unwrap_or(false);
 
-    if !inline && !is_subsequent_range {
+    let should_count = !is_subsequent_range && (!inline || share.max_downloads.is_some());
+    if should_count {
         let allowed = state
             .db
             .increment_share_downloads(&share.id, share.max_downloads)
@@ -473,11 +495,6 @@ pub async fn download_public_share(
         ));
     }
 
-    let owner = state
-        .db
-        .find_user_by_id(&share.owner_id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Share owner no longer exists"))?;
     let owner_root = ensure_root_canon(
         &user_root_dir(&state.config, &owner),
         state.config.puid,
@@ -521,6 +538,7 @@ async fn resolve_valid_file_drop_share(
     headers: &HeaderMap,
     token: &str,
 ) -> AppResult<(Share, crate::db::User, std::path::PathBuf)> {
+    ensure_public_shares_enabled(state).await?;
     let share = state
         .db
         .get_share_by_token(token)
@@ -576,12 +594,7 @@ pub async fn init_public_upload(
 ) -> AppResult<impl IntoResponse> {
     let (share, owner, _) = resolve_valid_file_drop_share(&state, &headers, &token).await?;
 
-    if payload.total_size < 0 {
-        return Err(AppError::bad_request("totalSize must be non-negative"));
-    }
-    if payload.total_chunks <= 0 || payload.total_chunks > 100_000 {
-        return Err(AppError::bad_request("totalChunks out of allowed range"));
-    }
+    validate_upload_dimensions(payload.total_size, payload.total_chunks)?;
 
     let valid_name = validate_entry_name(&payload.filename)?.to_string();
     enforce_user_quota(&state, &owner, payload.total_size.max(0) as u64).await?;
@@ -608,10 +621,13 @@ pub async fn init_public_upload(
         })
         .await?;
 
-    Ok(Json(json!({
-        "uploadId": upload_id,
-        "receivedChunks": Vec::<usize>::new(),
-    })))
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "uploadId": upload_id,
+            "receivedChunks": Vec::<usize>::new(),
+        })),
+    ))
 }
 
 pub async fn upload_public_chunk(
@@ -635,17 +651,22 @@ pub async fn upload_public_chunk(
             "Not authorized for this upload session",
         ));
     }
-    let received_vec = write_verified_chunk(
+    if is_upload_session_expired(&session) {
+        let _ = state.db.delete_upload_session(&clean_id).await;
+        if let Ok(dir) = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid) {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+        return Err(AppError::gone("Upload session expired"));
+    }
+    write_verified_chunk(
         &state.config.temp_dir,
         upload_uuid,
         session.total_chunks,
+        session.total_size,
         index,
         &body,
     )
     .await?;
-    let json_str = serde_json::to_string(&received_vec)
-        .map_err(|e| AppError::internal(format!("Chunk tracking error: {e}")))?;
-    state.db.update_upload_chunks(&clean_id, &json_str).await?;
 
     Ok(Json(json!({
         "chunk": index,
@@ -662,63 +683,79 @@ pub async fn complete_public_upload(
         resolve_valid_file_drop_share(&state, &headers, &token).await?;
     let upload_uuid = parse_upload_uuid(&upload_id)?;
     let clean_id = upload_uuid.to_string();
-    let session = state
-        .db
-        .get_upload_session(&clean_id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Upload session not found"))?;
-
     let expected_tag = format!("@filedrop:{}", share.id);
-    if session.target_dir != expected_tag {
-        return Err(AppError::forbidden(
-            "Not authorized for this upload session",
-        ));
+
+    let Some(session) = state
+        .db
+        .claim_upload_session(&clean_id, None, Some(&expected_tag), false)
+        .await?
+    else {
+        if let Some(existing) = state.db.get_upload_session(&clean_id).await? {
+            if existing.target_dir != expected_tag {
+                return Err(AppError::forbidden(
+                    "Not authorized for this upload session",
+                ));
+            }
+        }
+        return Err(AppError::not_found("Upload session not found"));
+    };
+
+    let temp_dir = safe_upload_temp_dir(&state.config.temp_dir, upload_uuid)?;
+    if is_upload_session_expired(&session) {
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        return Err(AppError::gone("Upload session expired"));
     }
 
     let valid_name = validate_entry_name(&session.filename)?.to_string();
-    let (temp_dir, assembled_path, written_total) = assemble_verified_chunks(
+    let (temp_dir, assembled_path, written_total) = match assemble_verified_chunks(
         &state.config.temp_dir,
         upload_uuid,
         session.total_chunks,
         session.total_size,
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            return Err(e);
+        }
+    };
 
+    // Enforce max_downloads atomically BEFORE committing the uploaded file
+    let allowed = state
+        .db
+        .increment_share_downloads(&share.id, share.max_downloads)
+        .await?;
+    if !allowed {
+        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        return Err(AppError::gone("This file drop link has reached its limit"));
+    }
+
+    let _quota_guard = state.quota_cache.lock_user(&owner.id).await;
     if let Err(quota_err) = enforce_user_quota(&state, &owner, written_total.max(0) as u64).await {
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-        let _ = state.db.delete_upload_session(&clean_id).await;
         return Err(quota_err);
     }
 
-    // Always KeepBoth so anonymous uploaders can never overwrite or probe existing files
-    let final_name = if std::fs::symlink_metadata(target_dir_canon.join(&valid_name)).is_ok() {
-        unique_numbered_name(&target_dir_canon, &valid_name)
-    } else {
-        valid_name
-    };
-    let final_target = target_dir_canon.join(&final_name);
-    if !final_target.starts_with(&target_dir_canon) {
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-        let _ = state.db.delete_upload_session(&clean_id).await;
-        return Err(AppError::forbidden("Invalid destination path"));
-    }
-
-    commit_assembled_file(
+    // Always KeepBoth atomically so anonymous uploaders can never overwrite or probe existing files
+    let (_, final_name) = match commit_assembled_file_keep_both(
         &assembled_path,
         &target_dir_canon,
-        &final_target,
+        &valid_name,
         state.config.puid,
         state.config.pgid,
     )
-    .await?;
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+            return Err(e);
+        }
+    };
     state.quota_cache.invalidate_user(&owner.id);
-
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-    let _ = state.db.delete_upload_session(&clean_id).await;
-    let _ = state
-        .db
-        .increment_share_downloads(&share.id, share.max_downloads)
-        .await;
 
     let audit_target = if share.file_path == "/" {
         format!("/{final_name}")

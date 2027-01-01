@@ -15,11 +15,10 @@ import { api, formatDate } from '../api';
 import type { DirectoryUserDto, FileGrantDto, FileItem, ShareItem } from '../types';
 
 interface ShareModalProps {
-  /** If provided, show create form for this item + shares/grants for it. Otherwise manage all. */
-  targetItem: FileItem | null;
+  targetItem: FileItem;
   allowPublicShares: boolean;
   onClose: () => void;
-  onNotify: (type: 'success' | 'error', msg: string) => void;
+  onNotify: (type: 'success' | 'error' | 'info', msg: string) => void;
   onChanged?: () => void;
 }
 
@@ -39,7 +38,7 @@ export function ShareModal({
   onNotify,
   onChanged,
 }: ShareModalProps) {
-  const [tab, setTab] = useState<'users' | 'public'>(targetItem ? 'users' : 'public');
+  const [tab, setTab] = useState<'users' | 'public'>('users');
 
   // Public share links state
   const [shares, setShares] = useState<ShareItem[]>([]);
@@ -85,21 +84,26 @@ export function ShareModal({
   }, [targetItem?.path]);
 
   useEffect(() => {
-    if (!targetItem) return;
+    let cancelled = false;
     const t = setTimeout(() => {
       api
         .searchDirectoryUsers(userQuery)
         .then((res) => {
+          if (cancelled) return;
           setDirectoryUsers(res.users);
-          if (res.users.length > 0 && !selectedUserId) {
-            setSelectedUserId(res.users[0].id);
-          }
+          setSelectedUserId((prev) => {
+            if (res.users.length === 0) return '';
+            if (res.users.some((u) => u.id === prev)) return prev;
+            return res.users[0].id;
+          });
         })
         .catch(() => {});
     }, 150);
-    return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [targetItem, userQuery]);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [targetItem.path, userQuery]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -186,8 +190,12 @@ export function ShareModal({
       setShares((prev) => [created, ...prev]);
       setPassword('');
       setMaxDownloads('');
-      await copyUrl(created.id, created.url);
-      onNotify('success', 'Share link created and copied to clipboard');
+      const copied = await copyUrl(created.id, created.url);
+      if (copied) {
+        onNotify('success', 'Share link created and copied to clipboard');
+      } else {
+        onNotify('info', 'Share link created (copy manually — clipboard unavailable)');
+      }
       onChanged?.();
     } catch (err: any) {
       onNotify('error', err?.message || 'Failed to create share link');
@@ -207,14 +215,15 @@ export function ShareModal({
     }
   };
 
-  const copyUrl = async (id: string, url: string) => {
+  const copyUrl = async (id: string, url: string): Promise<boolean> => {
     const absoluteUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
     try {
       await navigator.clipboard.writeText(absoluteUrl);
       setCopiedId(id);
       setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2000);
+      return true;
     } catch {
-      // ignore
+      return false;
     }
   };
 
@@ -224,6 +233,8 @@ export function ShareModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]"
         onClick={(e) => e.stopPropagation()}
       >
@@ -231,7 +242,7 @@ export function ShareModal({
           <div className="flex items-center gap-2 min-w-0">
             <Link2 className="w-4 h-4 text-blue-500 shrink-0" />
             <h2 className="font-semibold text-sm truncate">
-              {targetItem ? `Share "${targetItem.name}"` : 'Manage Shares & Access'}
+              {`Share "${targetItem.name}"`}
             </h2>
           </div>
           <button

@@ -30,7 +30,6 @@ export function LoginView({ onSuccess }: LoginViewProps) {
           passwordProviders: [{ id: 'local', kind: 'local', label: 'Local Account' }],
           ssoProviders: [],
           allowPublicShares: true,
-          userIsolationMode: 'per_user',
         });
       });
   }, []);

@@ -137,12 +137,6 @@ pub struct UploadSession {
     pub expires_at: String,
 }
 
-impl UploadSession {
-    pub fn received_chunks(&self) -> Vec<usize> {
-        serde_json::from_str(&self.received_chunks_json).unwrap_or_default()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Share {
     pub id: String,
@@ -285,7 +279,13 @@ pub trait MetadataRepository: Send + Sync {
     // Uploads
     async fn create_upload_session(&self, upload: &UploadSession) -> AppResult<()>;
     async fn get_upload_session(&self, id: &str) -> AppResult<Option<UploadSession>>;
-    async fn update_upload_chunks(&self, id: &str, received_chunks_json: &str) -> AppResult<()>;
+    async fn claim_upload_session(
+        &self,
+        id: &str,
+        expected_user_id: Option<&str>,
+        expected_target_dir: Option<&str>,
+        exclude_filedrop: bool,
+    ) -> AppResult<Option<UploadSession>>;
     async fn delete_upload_session(&self, id: &str) -> AppResult<()>;
     async fn list_expired_uploads(&self, now_iso: &str) -> AppResult<Vec<String>>;
 
@@ -354,4 +354,5 @@ pub trait MetadataRepository: Send + Sync {
     // Maintenance / Backups
     async fn current_schema_version(&self) -> AppResult<i64>;
     async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()>;
+    async fn close(&self);
 }

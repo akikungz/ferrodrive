@@ -25,6 +25,8 @@ export function UploadTray({ tasks, onCancel, onDismiss }: UploadTrayProps) {
   ).length;
   const doneCount = tasks.filter((t) => t.status === 'done').length;
   const errorCount = tasks.filter((t) => t.status === 'error').length;
+  const skippedCount = tasks.filter((t) => t.status === 'skipped').length;
+  const cancelledCount = tasks.filter((t) => t.status === 'cancelled').length;
 
   useEffect(() => {
     if (tasks.length === 0) return;
@@ -45,7 +47,13 @@ export function UploadTray({ tasks, onCancel, onDismiss }: UploadTrayProps) {
       ? `Uploading ${activeCount} ${activeCount === 1 ? 'file' : 'files'}...`
       : errorCount > 0
       ? `${doneCount} uploaded, ${errorCount} failed`
-      : `${doneCount} ${doneCount === 1 ? 'upload' : 'uploads'} complete`;
+      : doneCount > 0
+      ? `${doneCount} ${doneCount === 1 ? 'upload' : 'uploads'} complete`
+      : cancelledCount > 0 && skippedCount === 0
+      ? 'Uploads cancelled'
+      : skippedCount > 0 && cancelledCount === 0
+      ? `${skippedCount} ${skippedCount === 1 ? 'upload' : 'uploads'} skipped`
+      : 'No files uploaded';
 
   return (
     <div className="fixed bottom-4 right-4 z-40 w-[340px] max-w-[calc(100vw-2rem)] rounded-xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden">

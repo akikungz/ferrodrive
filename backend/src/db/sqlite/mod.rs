@@ -31,6 +31,7 @@ impl SqliteRepository {
         let db_url = format!("sqlite://{}", db_path.to_string_lossy());
         let opts = SqliteConnectOptions::from_str(&db_url)?
             .create_if_missing(true)
+            .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(std::time::Duration::from_secs(5));
@@ -194,8 +195,14 @@ impl MetadataRepository for SqliteRepository {
     async fn get_upload_session(&self, id: &str) -> AppResult<Option<UploadSession>> {
         self.get_upload_session_impl(id).await
     }
-    async fn update_upload_chunks(&self, id: &str, received_chunks_json: &str) -> AppResult<()> {
-        self.update_upload_chunks_impl(id, received_chunks_json)
+    async fn claim_upload_session(
+        &self,
+        id: &str,
+        expected_user_id: Option<&str>,
+        expected_target_dir: Option<&str>,
+        exclude_filedrop: bool,
+    ) -> AppResult<Option<UploadSession>> {
+        self.claim_upload_session_impl(id, expected_user_id, expected_target_dir, exclude_filedrop)
             .await
     }
     async fn delete_upload_session(&self, id: &str) -> AppResult<()> {
@@ -319,5 +326,8 @@ impl MetadataRepository for SqliteRepository {
     }
     async fn backup_database(&self, dest_path: &std::path::Path) -> AppResult<()> {
         self.backup_database_impl(dest_path).await
+    }
+    async fn close(&self) {
+        self.pool.close().await;
     }
 }

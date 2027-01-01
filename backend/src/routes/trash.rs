@@ -78,6 +78,11 @@ pub fn entry_disk_size(path: &Path) -> u64 {
             if visited > 200_000 {
                 return total;
             }
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with(".ferrodrive-tmp-") || name_s.starts_with(".ferrodrive-dav-") {
+                continue;
+            }
             let p = entry.path();
             let Ok(m) = std::fs::symlink_metadata(&p) else {
                 continue;
@@ -106,7 +111,10 @@ pub async fn move_to_user_trash(
 ) -> AppResult<TrashItem> {
     let sym_meta = tokio::fs::symlink_metadata(source_path).await?;
     let is_dir = sym_meta.is_dir() && !sym_meta.file_type().is_symlink();
-    let size = entry_disk_size(source_path) as i64;
+    let src_for_size = source_path.to_path_buf();
+    let size = tokio::task::spawn_blocking(move || entry_disk_size(&src_for_size))
+        .await
+        .unwrap_or(0) as i64;
     let name = source_path
         .file_name()
         .and_then(|n| n.to_str())

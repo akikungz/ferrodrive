@@ -37,9 +37,15 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 pub fn load_or_init_master_key(env_secret: Option<&str>, db_path: &Path) -> AppResult<[u8; 32]> {
     if let Some(secret) = env_secret {
         let trimmed = secret.trim();
-        if trimmed.len() >= 16 {
-            let digest = Sha256::digest(trimmed.as_bytes());
-            return Ok(digest.into());
+        if !trimmed.is_empty() {
+            if trimmed.len() >= 16 {
+                let digest = Sha256::digest(trimmed.as_bytes());
+                return Ok(digest.into());
+            }
+            tracing::warn!(
+                length = trimmed.len(),
+                "SESSION_SECRET is shorter than 16 characters; ignoring it and falling back to .master.key"
+            );
         }
     }
 

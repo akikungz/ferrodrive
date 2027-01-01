@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CheckCircle2, DatabaseBackup, Loader2 } from 'lucide-react';
 import { api } from '../../api';
 import type { RuntimeSettingsDto } from '../../types';
@@ -27,6 +27,11 @@ export function AdminSystemTab({
   onNotify,
 }: AdminSystemTabProps) {
   const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [retentionDraft, setRetentionDraft] = useState(String(settings.trashRetentionDays ?? 30));
+
+  useEffect(() => {
+    setRetentionDraft(String(settings.trashRetentionDays ?? 30));
+  }, [settings.trashRetentionDays]);
 
   const handleDownloadBackup = async () => {
     setDownloadingBackup(true);
@@ -131,13 +136,27 @@ export function AdminSystemTab({
                   type="number"
                   min={1}
                   max={365}
-                  value={settings.trashRetentionDays ?? 30}
-                  onChange={(e) =>
-                    setSettings({
-                      ...settings,
-                      trashRetentionDays: Math.max(1, Math.min(365, Number(e.target.value) || 30)),
-                    })
-                  }
+                  value={retentionDraft}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setRetentionDraft(raw);
+                    const parsed = Number(raw);
+                    if (raw.trim() !== '' && Number.isFinite(parsed)) {
+                      setSettings({
+                        ...settings,
+                        trashRetentionDays: Math.max(1, Math.min(365, Math.round(parsed))),
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = Number(retentionDraft);
+                    const clamped =
+                      retentionDraft.trim() !== '' && Number.isFinite(parsed)
+                        ? Math.max(1, Math.min(365, Math.round(parsed)))
+                        : 30;
+                    setRetentionDraft(String(clamped));
+                    setSettings({ ...settings, trashRetentionDays: clamped });
+                  }}
                   className="mt-1 w-32 h-9 px-3 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
                 />
                 <p className="text-[11px] text-zinc-500 mt-1">
@@ -152,7 +171,8 @@ export function AdminSystemTab({
                 <div className="mt-1 flex items-center gap-2">
                   <input
                     type="number"
-                    min={1}
+                    min={0.1}
+                    step="any"
                     placeholder="Unlimited"
                     value={defaultQuotaValue}
                     onChange={(e) => setDefaultQuotaValue(e.target.value)}
@@ -211,6 +231,35 @@ export function AdminSystemTab({
                 Download SQLite Backup
               </button>
             </div>
+
+            {(settings.version || settings.schemaVersion !== undefined) && (
+              <div className="pt-5 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
+                <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  System Information
+                </div>
+                <div
+                  data-testid="system-version-info"
+                  className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/50 px-4 py-3 text-xs flex flex-wrap items-center gap-x-6 gap-y-1.5 text-zinc-600 dark:text-zinc-400"
+                >
+                  {settings.version && (
+                    <div>
+                      Version:{' '}
+                      <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                        v{settings.version}
+                      </span>
+                    </div>
+                  )}
+                  {settings.schemaVersion !== undefined && (
+                    <div>
+                      SQLite Schema:{' '}
+                      <span className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                        v{settings.schemaVersion}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
             </div>
 
   );

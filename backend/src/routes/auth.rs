@@ -5,7 +5,6 @@ use axum::Json;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::auth::ldap::{authenticate_ldap, LdapProviderConfig};
 use crate::auth::oidc::{
@@ -13,9 +12,9 @@ use crate::auth::oidc::{
     OidcExchangeParams, OidcProviderConfig,
 };
 use crate::auth::{
-    build_cookie, extract_cookie, get_authenticated_user, hash_password,
-    provision_authenticated_user, user_root_dir, verify_password, ExternalIdentity,
-    SESSION_COOKIE_NAME,
+    build_cookie, dummy_verify_async, extract_cookie, generate_session_token,
+    get_authenticated_user, hash_password_async, hash_session_token, provision_authenticated_user,
+    user_root_dir, verify_password_async, ExternalIdentity, SESSION_COOKIE_NAME,
 };
 use crate::db::{OidcState, Session, User};
 use crate::error::{AppError, AppResult};
@@ -45,7 +44,6 @@ async fn mode_json(state: &AppState) -> serde_json::Value {
         "oidcEnabled": oidc_count > 0,
         "localEnabled": settings.local_auth_enabled,
         "allowPublicShares": settings.allow_public_shares,
-        "userIsolationMode": state.config.user_isolation_mode.as_str(),
     })
 }
 
@@ -69,14 +67,15 @@ async fn create_session_response(
     user: &User,
     body: serde_json::Value,
 ) -> AppResult<Response> {
-    let session_id = Uuid::new_v4().to_string();
+    let raw_token = generate_session_token();
+    let session_hash = hash_session_token(&raw_token);
     let ttl_secs = state.config.session_ttl_hours * 3600;
     let now_iso = Utc::now().to_rfc3339();
     let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
     state
         .db
         .create_session(&Session {
-            id: session_id.clone(),
+            id: session_hash,
             user_id: user.id.clone(),
             expires_at,
             user_agent: truncate_user_agent(req_headers),
@@ -96,14 +95,8 @@ async fn create_session_response(
         )
         .await;
 
-    let cookie = build_cookie(
-        SESSION_COOKIE_NAME,
-        &session_id,
-        ttl_secs,
-        req_headers,
-        state.config.trust_proxy,
-        state.config.app_base_is_https,
-    );
+    let is_https = state.is_https_request(req_headers).await;
+    let cookie = build_cookie(SESSION_COOKIE_NAME, &raw_token, ttl_secs, is_https);
 
     let mut resp = Json(body).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -149,7 +142,6 @@ pub async fn list_providers(State(state): State<AppState>) -> AppResult<impl Int
         "passwordProviders": password_providers,
         "ssoProviders": sso_providers,
         "allowPublicShares": settings.allow_public_shares,
-        "userIsolationMode": state.config.user_isolation_mode.as_str(),
     })))
 }
 
@@ -208,22 +200,27 @@ pub async fn password_login(
         }
 
         let subject = format!("local:{}", payload.username.trim());
-        let user = state
-            .db
-            .find_user_by_subject(&subject)
-            .await?
-            .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
+        let Some(user) = state.db.find_user_by_subject(&subject).await? else {
+            dummy_verify_async(payload.password.clone()).await;
+            state
+                .record_audit(
+                    None,
+                    payload.username.trim(),
+                    "auth.login_failed",
+                    "local",
+                    "Invalid credentials",
+                    &headers,
+                )
+                .await;
+            return Err(AppError::unauthorized("Invalid username or password"));
+        };
 
-        if user.disabled {
-            return Err(AppError::forbidden("This account has been disabled"));
-        }
+        let Some(stored_hash) = user.password_hash.clone() else {
+            dummy_verify_async(payload.password.clone()).await;
+            return Err(AppError::unauthorized("Invalid username or password"));
+        };
 
-        let stored_hash = user
-            .password_hash
-            .as_deref()
-            .ok_or_else(|| AppError::unauthorized("Invalid username or password"))?;
-
-        if !verify_password(&payload.password, stored_hash) {
+        if !verify_password_async(payload.password.clone(), stored_hash).await {
             state
                 .record_audit(
                     None,
@@ -235,6 +232,10 @@ pub async fn password_login(
                 )
                 .await;
             return Err(AppError::unauthorized("Invalid username or password"));
+        }
+
+        if user.disabled {
+            return Err(AppError::forbidden("This account has been disabled"));
         }
 
         let root = user_root_dir(&state.config, &user);
@@ -320,17 +321,19 @@ pub async fn change_local_password(
     }
     let stored = user
         .password_hash
-        .as_deref()
+        .clone()
         .ok_or_else(|| AppError::bad_request("No local password configured"))?;
-    if !verify_password(&payload.current_password, stored) {
+    if !verify_password_async(payload.current_password.clone(), stored).await {
         return Err(AppError::unauthorized("Current password is incorrect"));
     }
-    let new_hash = hash_password(&payload.new_password)?;
+    let new_hash = hash_password_async(payload.new_password.clone()).await?;
     state.db.update_user_password(&user.id, &new_hash).await?;
-    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let current_sid_hash = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .map(|raw| hash_session_token(&raw))
+        .unwrap_or_default();
     state
         .db
-        .delete_other_user_sessions(&user.id, &current_sid)
+        .delete_other_user_sessions(&user.id, &current_sid_hash)
         .await?;
     state
         .record_audit(
@@ -410,7 +413,7 @@ pub struct OidcCallbackQuery {
 async fn finish_oidc_flow(
     state: &AppState,
     headers: &HeaderMap,
-    path_provider_id: Option<&str>,
+    expected_pid: &str,
     query: OidcCallbackQuery,
 ) -> AppResult<Response> {
     if let Some(err) = query.error {
@@ -433,10 +436,8 @@ async fn finish_oidc_flow(
         .await?
         .ok_or_else(|| AppError::unauthorized("Invalid or expired OIDC state"))?;
 
-    if let Some(expected_pid) = path_provider_id {
-        if saved.provider_id != expected_pid {
-            return Err(AppError::unauthorized("OIDC provider state mismatch"));
-        }
+    if saved.provider_id != expected_pid {
+        return Err(AppError::unauthorized("OIDC provider state mismatch"));
     }
 
     let rec = state
@@ -475,14 +476,15 @@ async fn finish_oidc_flow(
 
     let user = provision_authenticated_user(state, identity).await?;
 
-    let session_id = Uuid::new_v4().to_string();
+    let raw_token = generate_session_token();
+    let session_hash = hash_session_token(&raw_token);
     let ttl_secs = state.config.session_ttl_hours * 3600;
     let now_iso = Utc::now().to_rfc3339();
     let expires_at = (Utc::now() + Duration::seconds(ttl_secs)).to_rfc3339();
     state
         .db
         .create_session(&Session {
-            id: session_id.clone(),
+            id: session_hash,
             user_id: user.id.clone(),
             expires_at,
             user_agent: truncate_user_agent(headers),
@@ -502,14 +504,8 @@ async fn finish_oidc_flow(
         )
         .await;
 
-    let cookie = build_cookie(
-        SESSION_COOKIE_NAME,
-        &session_id,
-        ttl_secs,
-        headers,
-        state.config.trust_proxy,
-        state.config.app_base_is_https,
-    );
+    let is_https = state.is_https_request(headers).await;
+    let cookie = build_cookie(SESSION_COOKIE_NAME, &raw_token, ttl_secs, is_https);
 
     let mut resp = Redirect::temporary("/").into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
@@ -524,12 +520,13 @@ pub async fn oidc_callback_by_id(
     AxumPath(provider_id): AxumPath<String>,
     Query(query): Query<OidcCallbackQuery>,
 ) -> AppResult<Response> {
-    finish_oidc_flow(&state, &headers, Some(&provider_id), query).await
+    finish_oidc_flow(&state, &headers, &provider_id, query).await
 }
 
 pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Some(session_id) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
-        if let Ok(Some(sess)) = state.db.get_session(&session_id).await {
+    if let Some(raw_token) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let session_hash = hash_session_token(&raw_token);
+        if let Ok(Some(sess)) = state.db.get_session(&session_hash).await {
             if let Ok(Some(u)) = state.db.find_user_by_id(&sess.user_id).await {
                 state
                     .record_audit(
@@ -543,16 +540,10 @@ pub async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Respon
                     .await;
             }
         }
-        let _ = state.db.delete_session(&session_id).await;
+        let _ = state.db.delete_session(&session_hash).await;
     }
-    let cookie = build_cookie(
-        SESSION_COOKIE_NAME,
-        "",
-        0,
-        &headers,
-        state.config.trust_proxy,
-        state.config.app_base_is_https,
-    );
+    let is_https = state.is_https_request(&headers).await;
+    let cookie = build_cookie(SESSION_COOKIE_NAME, "", 0, is_https);
     let mut resp = Json(json!({ "ok": true })).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, val);
@@ -598,7 +589,9 @@ pub async fn list_my_sessions(
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let current_sid_hash = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .map(|raw| hash_session_token(&raw))
+        .unwrap_or_default();
     let now_iso = Utc::now().to_rfc3339();
     let rows = state
         .db
@@ -614,7 +607,7 @@ pub async fn list_my_sessions(
                 "createdAt": s.created_at,
                 "lastSeenAt": s.last_seen_at,
                 "expiresAt": s.expires_at,
-                "isCurrent": !current_sid.is_empty() && s.id == current_sid,
+                "isCurrent": !current_sid_hash.is_empty() && s.id == current_sid_hash,
             })
         })
         .collect();
@@ -627,7 +620,9 @@ pub async fn revoke_my_session(
     AxumPath(session_id): AxumPath<String>,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let current_sid_hash = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .map(|raw| hash_session_token(&raw))
+        .unwrap_or_default();
     let session = state
         .db
         .get_session(&session_id)
@@ -636,7 +631,7 @@ pub async fn revoke_my_session(
     if session.user_id != user.id {
         return Err(AppError::forbidden("Cannot revoke another user's session"));
     }
-    if !current_sid.is_empty() && session.id == current_sid {
+    if !current_sid_hash.is_empty() && session.id == current_sid_hash {
         return Err(AppError::bad_request(
             "Cannot revoke your current session; use Logout instead",
         ));
@@ -660,10 +655,12 @@ pub async fn revoke_other_my_sessions(
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
     let user = get_authenticated_user(&state, &headers).await?;
-    let current_sid = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let current_sid_hash = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .map(|raw| hash_session_token(&raw))
+        .unwrap_or_default();
     let revoked = state
         .db
-        .delete_other_user_sessions(&user.id, &current_sid)
+        .delete_other_user_sessions(&user.id, &current_sid_hash)
         .await?;
     state
         .record_audit(

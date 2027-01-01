@@ -497,27 +497,33 @@ impl SqliteRepository {
         &self,
         state: &str,
     ) -> AppResult<Option<OidcState>> {
+        let now_iso = chrono::Utc::now().to_rfc3339();
         let row = sqlx::query(
-            "SELECT state, provider_id, code_verifier, nonce, expires_at FROM oidc_states WHERE state = ?",
+            "DELETE FROM oidc_states
+             WHERE state = ? AND expires_at > ?
+             RETURNING state, provider_id, code_verifier, nonce, expires_at",
         )
         .bind(state)
+        .bind(&now_iso)
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(r) = row {
-            sqlx::query("DELETE FROM oidc_states WHERE state = ?")
+
+        if row.is_none() {
+            // Opportunistically clean up an expired entry if present
+            let _ = sqlx::query("DELETE FROM oidc_states WHERE state = ? AND expires_at <= ?")
                 .bind(state)
+                .bind(&now_iso)
                 .execute(&self.pool)
-                .await?;
-            Ok(Some(OidcState {
-                state: r.get("state"),
-                provider_id: r.get("provider_id"),
-                code_verifier: r.get("code_verifier"),
-                nonce: r.get("nonce"),
-                expires_at: r.get("expires_at"),
-            }))
-        } else {
-            Ok(None)
+                .await;
         }
+
+        Ok(row.map(|r| OidcState {
+            state: r.get("state"),
+            provider_id: r.get("provider_id"),
+            code_verifier: r.get("code_verifier"),
+            nonce: r.get("nonce"),
+            expires_at: r.get("expires_at"),
+        }))
     }
 
     pub(super) async fn delete_expired_oidc_states_impl(&self, now_iso: &str) -> AppResult<u64> {

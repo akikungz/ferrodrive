@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  api,
+  ApiError,
   CHUNK_SIZE,
   formatBytes,
   formatDate,
-  joinPath,
   parentPath,
   runChunkedUpload,
 } from '../src/api';
@@ -23,12 +24,24 @@ describe('path and formatting helpers', () => {
     expect(formatDate('2026-06-15T10:30:00Z')).not.toBe('—');
   });
 
-  it('computes parent and joined paths safely', () => {
+  it('computes parent paths safely', () => {
     expect(parentPath('/')).toBe('/');
     expect(parentPath('/Projects')).toBe('/');
     expect(parentPath('/Projects/2026/')).toBe('/Projects');
-    expect(joinPath('/', 'hello.txt')).toBe('/hello.txt');
-    expect(joinPath('/Projects/', 'a.txt')).toBe('/Projects/a.txt');
+  });
+
+  it('rejects non-200/401 or malformed responses from api.me()', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ error: 'Too many requests' }), { status: 429 }))
+    );
+    await expect(api.me()).rejects.toBeInstanceOf(ApiError);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ authenticated: false }), { status: 401 }))
+    );
+    await expect(api.me()).rejects.toThrow(/Malformed/);
   });
 });
 
@@ -148,5 +161,39 @@ describe('runChunkedUpload', () => {
     ).rejects.toThrow();
 
     expect(calls).toContain('DELETE /api/uploads/up-cancel');
+  });
+
+  it('does not retry non-retryable 507 quota errors', async () => {
+    let chunkCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/api/uploads/init') {
+          return new Response(JSON.stringify({ uploadId: 'up-507', receivedChunks: [] }), {
+            status: 201,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url === '/api/uploads/up-507/chunk/0') {
+          chunkCalls++;
+          return new Response(JSON.stringify({ error: 'Storage quota exceeded' }), {
+            status: 507,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+
+    const file = new File(['hello'], 'quota.txt');
+    await expect(
+      runChunkedUpload({
+        file,
+        targetDir: '/',
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      })
+    ).rejects.toThrow(/quota/i);
+    expect(chunkCalls).toBe(1);
   });
 });

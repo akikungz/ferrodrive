@@ -4,7 +4,9 @@ use sqlx::Row;
 
 use super::SqliteRepository;
 use crate::db::{FileGrant, FileGrantWithUsers, IdentityProviderRecord, Share, TrashItem, User};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 impl SqliteRepository {
     pub(super) async fn table_columns_tx(
@@ -48,6 +50,14 @@ impl SqliteRepository {
             .into_iter()
             .map(|r| r.get::<i64, _>("version"))
             .collect();
+
+        if let Some(&max_applied) = applied.iter().max() {
+            if max_applied > CURRENT_SCHEMA_VERSION {
+                return Err(AppError::internal(format!(
+                    "Database schema version {max_applied} is newer than supported version {CURRENT_SCHEMA_VERSION}. Upgrade Ferrodrive or restore a compatible backup."
+                )));
+            }
+        }
 
         if !applied.contains(&1) {
             let mut tx = self.pool.begin().await?;

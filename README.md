@@ -28,7 +28,7 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
 ## Highlights
 
 - **Single Binary & Multi-Arch Docker:** Frontend assets are embedded directly into the Rust binary via `rust-embed` (~41 MB Docker image, ~7–30 MiB idle RAM) with multi-arch GHCR images for both **`linux/amd64`** and **`linux/arm64`**.
-- **Zero-Restart Admin UI & Minimal `.env`:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers (with live **Test Connection**), manage users, roles, **active sessions (with one-click revoke)**, **audit logs** (auth, admin, share, file/trash events with 90-day retention), and update system settings directly in the Web UI. Secrets are encrypted at rest in SQLite with **AES-256-GCM** (auto-persisting `.master.key` next to `app.db` if `SESSION_SECRET` is omitted).
+- **Zero-Restart Admin UI & Minimal `.env`:** Configure multiple **OpenID Connect (OIDC)** and **LDAP / Active Directory** identity providers (with live **Test Connection**), manage users, roles, **active sessions (both admin console and self-service `Avatar Menu → Active Sessions`)**, **audit logs** (auth, admin, share, file/trash events with 90-day retention), and update system settings directly in `/@admin`. Secrets are encrypted at rest in SQLite with **AES-256-GCM** (auto-persisting `.master.key` next to `app.db` if `SESSION_SECRET` is omitted). Session tokens are SHA-256 hashed in SQLite so database backups cannot hijack active logins.
 - **Multi-IdP Login:** Use multiple OIDC SSO providers (Authentik, Keycloak, Pocket ID, etc.), LDAP/AD (LDAPS & StartTLS), and local accounts side-by-side on the same login screen.
 - **Linux-Style Home Isolation + User-to-User Sharing:**
   - Every user owns an isolated Home directory (`/data/users/<folder>/`) and cannot traverse into another user's Home.
@@ -50,11 +50,11 @@ All files are stored as **raw, normal files and directories on disk** (`/data/us
   - **One-Click Online SQLite Metadata Backup:** Admins can download a consistent point-in-time `app.db` snapshot (`VACUUM INTO`) directly from **Admin Settings → System → Database Backup** without stopping the server.
   - **In-browser Text / Markdown / Code Editor** with raw/rendered Markdown toggle, `Tab` indentation, `Ctrl+S` / `Cmd+S` save shortcut, and atomic disk writes (respects Home ownership & shared `Editor` permissions).
   - **5 MB chunked / resumable uploads** (bypasses Cloudflare Tunnel / reverse proxy size limits; handles cross-dataset ZFS `EXDEV` moves atomically).
-  - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 video/audio seeking, constant-memory streaming **`.zip`** archives, and inline previews (Images with zoom, Video, Audio, PDF, Text/Code/Markdown).
+  - HTTP **`206 Partial Content`** (`Content-Range`) downloads & HTML5 video/audio seeking, constant-memory streaming **ZIP64** archives, Gzip API/SPA compression, and inline previews (Images with zoom, Video, Audio, PDF, Text/Code/Markdown).
 - **Security Hardened:**
-  - Canonical path & symlink escape prevention (`403 Forbidden`), including per-item symlink guard roots in multi-item ZIP streams.
+  - Canonical path & symlink escape prevention (`403 Forbidden`), including per-item symlink guard roots in multi-item ZIP streams and symlink-skipping safe copies.
   - Stored XSS hardening: inline scriptable files (`.html`, `.htm`, `.xhtml`, `.xml`, `.js`, `.mjs`) downgraded to `text/plain; charset=utf-8` plus `Content-Security-Policy: sandbox` on previews/downloads (and strict CSP + `Permissions-Policy` on the SPA).
-  - Reverse-proxy-aware CSRF validation, opt-in proxy header trust (`TRUST_PROXY`), per-IP / per-account / per-share-token rate limiting, Argon2id password hashing and verification, and RFC 4515 LDAP filter escaping.
+  - Strict `(scheme, host, port)` CSRF validation, opt-in proxy header trust (`TRUST_PROXY=false|true|cloudflare`), per-IP / per-account / per-share-token rate limiting, async Argon2id password hashing and verification, SHA-256 hashed session tokens in SQLite, global public-share kill-switch, and RFC 4515 LDAP filter escaping.
 
 ---
 
@@ -82,7 +82,7 @@ docker compose logs ferrodrive | grep -i password
 
 After signing in at `http://<host>:8080`:
 1. Open **Avatar Menu → Change Password** to set your preferred local admin password.
-2. Open **Avatar Menu → Admin Settings (IdP / Users)** to add OIDC / LDAP providers, manage users, and configure your public URL—**no server restart required**.
+2. Open **Admin** in the sidebar (or **Avatar Menu → Admin Settings**) to add OIDC / LDAP providers, manage users, and configure your public URL—**no server restart required**. When deleting a user, Ferrodrive archives their Home directory to `/data/.archived-users/<folder>-<timestamp>` by default (or permanently removes it with confirmation).
 
 ### Proxmox VE Unprivileged LXC Storage Layout
 
@@ -165,6 +165,18 @@ server {
     server_name drive.example.com;
     client_max_body_size 20M;
 
+    location /dav/ {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        client_max_body_size 0;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_request_buffering off;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
@@ -188,7 +200,7 @@ drive.example.com {
 ### Cloudflare Tunnel
 Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **5 MB** to bypass Cloudflare request size limits automatically.
 
-> **Important:** Set `TRUST_PROXY=true` in `.env` **only** when Ferrodrive sits behind a trusted reverse proxy (Nginx, Caddy, Traefik, or Cloudflare Tunnel) so `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` are honored for rate limiting and CSRF checks.
+> **Important:** Set `TRUST_PROXY=true` in `.env` **only** behind a trusted reverse proxy (Nginx, Caddy, Traefik) so the rightmost `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto` headers are honored. Use `TRUST_PROXY=cloudflare` when running behind **Cloudflare Tunnel** to also trust `CF-Connecting-IP`.
 
 ---
 
@@ -197,13 +209,19 @@ Point your tunnel hostname to `http://127.0.0.1:8080`. Uploads are chunked at **
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `APP_PORT` | `8080` | HTTP port exposed inside the container |
+| `APP_BASE_URL` | *(auto)* | Optional static public URL (e.g. `https://drive.example.com`; editable live in `/@admin/system`) |
 | `DATA_DIR` | `/data` | Root directory for per-user Home folders (`users/<user>/`) |
 | `DB_PATH` | `/opt/ferrodrive/db/app.db` | SQLite database file path (WAL mode) |
-| `TEMP_DIR` | `/opt/ferrodrive/temp` | Staging directory for chunked uploads (auto-cleaned after 24h) |
-| `TRUST_PROXY` | `false` | Trust `CF-Connecting-IP`, `X-Forwarded-For`, and `X-Forwarded-Host` headers |
-| `PUID` / `PGID` | `0` / `0` | Optional file ownership UID/GID for SMB/Syncthing compatibility |
-| `SESSION_SECRET` | *(auto)* | Optional hex key for sessions & encrypted IdP secrets (`.master.key` auto-generated if empty) |
-| `ADMIN_USERNAME` | `admin` | Initial bootstrap admin username (random password is printed in logs on first startup) |
+| `TEMP_DIR` | `/opt/ferrodrive/temp` | Staging directory for chunked uploads, thumbnails, and backups (auto-cleaned) |
+| `TRUST_PROXY` | `false` | `false` (direct), `true` (Nginx/Caddy/Traefik), or `cloudflare` (Cloudflare Tunnel + `CF-Connecting-IP`) |
+| `PUID` / `PGID` | *(unset)* / `0` in Compose | Optional numeric UID/GID ownership (`chown`) for SMB/Syncthing compatibility |
+| `SESSION_SECRET` | *(auto)* | Optional secret (≥ 16 chars) for master encryption key (`.master.key` auto-generated if empty) |
+| `SESSION_TTL_HOURS` | `168` | Session lifetime in hours (default: 7 days) |
+| `RATE_LIMIT_MAX_REQUESTS` | `15` | Maximum requests per rate-limit bucket window |
+| `RATE_LIMIT_WINDOW_SECS` | `60` | Rate-limit sliding window duration in seconds |
+| `ADMIN_USERNAME` | `admin` | Bootstrap local admin username (random password printed on first startup) |
+| `RUST_LOG` | `ferrodrive=info,tower_http=info` | Tracing log filter |
+| `TZ` | `UTC` | Container timezone |
 
 ---
 
@@ -235,8 +253,10 @@ npm run test:e2e
 ## Versioning & Releases
 
 Ferrodrive follows [Semantic Versioning 2.0.0](https://semver.org/):
-- Pre-releases: `v0.1.0-alpha.1` → `v0.1.0-beta.1` → `v0.1.0-rc.1`
-- Stable releases: `v0.1.0` → `v1.0.0`
+- Pre-releases: `v0.1.0-alpha.1` → `v0.1.0-beta.1` → `v1.0.0-rc.1`
+- Stable releases: `v0.1.0` → `v0.5.0` → `v1.0.0`
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes and upgrade guides, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ## Contributing
 

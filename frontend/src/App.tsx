@@ -60,7 +60,13 @@ import type {
 export default function App() {
   const shareMatch = window.location.pathname.match(/^\/s\/([^/]+)/);
   if (shareMatch) {
-    return <PublicShareRoute token={decodeURIComponent(shareMatch[1])} />;
+    let token = shareMatch[1];
+    try {
+      token = decodeURIComponent(shareMatch[1]);
+    } catch {
+      // Keep raw segment if malformed percent-encoding is visited
+    }
+    return <PublicShareRoute token={token} />;
   }
   return <DriveApp />;
 }
@@ -81,7 +87,6 @@ function DriveApp() {
     oidcEnabled: false,
     localEnabled: true,
     allowPublicShares: true,
-    userIsolationMode: 'per_user',
   });
 
   const [theme, setTheme] = useState<ThemeMode>(() =>
@@ -96,10 +101,18 @@ function DriveApp() {
     []
   );
   const [currentPath, setCurrentPath] = useState(initialRoute.virtualPath);
+  const currentPathRef = useRef(initialRoute.virtualPath);
+  const lastGoodPathRef = useRef(initialRoute.virtualPath);
   const [adminTab, setAdminTab] = useState<AdminTab>(initialRoute.adminTab);
   const [sharesTab, setSharesTab] = useState<SharesTab>(initialRoute.sharesTab);
   const adminTabRef = useRef<AdminTab>(initialRoute.adminTab);
   const sharesTabRef = useRef<SharesTab>(initialRoute.sharesTab);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const storageRef = useRef<StorageInfo | null>(null);
+  useEffect(() => {
+    currentPathRef.current = currentPath;
+  }, [currentPath]);
   useEffect(() => {
     adminTabRef.current = adminTab;
   }, [adminTab]);
@@ -118,6 +131,9 @@ function DriveApp() {
   const [permanentDeleteTrash, setPermanentDeleteTrash] = useState<TrashItemDto[] | null>(null);
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
+  useEffect(() => {
+    storageRef.current = storage;
+  }, [storage]);
   const [loadingFiles, setLoadingFiles] = useState(false);
 
   const [sort, setSort] = useState<SortField>('name');
@@ -147,10 +163,7 @@ function DriveApp() {
   const [pickerState, setPickerState] = useState<{ mode: 'move' | 'copy'; paths: string[] } | null>(
     null
   );
-  const [shareState, setShareState] = useState<{ open: boolean; item: FileItem | null }>({
-    open: false,
-    item: null,
-  });
+  const [shareTarget, setShareTarget] = useState<FileItem | null>(null);
   const [showAppPasswords, setShowAppPasswords] = useState(false);
   const [showSessions, setShowSessions] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
@@ -214,7 +227,7 @@ function DriveApp() {
     api
       .me()
       .then((res) => {
-        setAuthMode(res.mode);
+        if (res.mode) setAuthMode(res.mode);
         if (res.authenticated && res.user) {
           setUser(res.user);
           if (res.user.preferences?.theme) {
@@ -229,30 +242,43 @@ function DriveApp() {
       .finally(() => setAuthLoading(false));
   }, []);
 
+  const refreshStorageQuota = useCallback(() => {
+    api
+      .getStorageMap('/', 1)
+      .then((sres) => setStorage(sres.quota))
+      .catch(() => {});
+  }, []);
+
   const loadFiles = useCallback(
     async (pathToLoad = currentPath) => {
       if (!user) return;
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+      const seq = ++loadSeqRef.current;
+
       setLoadingFiles(true);
       try {
         const trimmedSearch = search.trim();
         let res;
-        if (
-          recursiveSearch &&
-          trimmedSearch &&
-          pathToLoad !== '/@shared' &&
-          pathToLoad !== '/@trash' &&
-          pathToLoad !== '/@storage' &&
-          pathToLoad !== '/@admin' &&
-          pathToLoad !== '/@shares'
-        ) {
-          const searchBase =
-            pathToLoad === '/@starred' || pathToLoad === '/@recent' ? '/' : pathToLoad;
-          const sres = await api.searchFiles(trimmedSearch, searchBase, 100, contentSearch);
+        const canRecursiveSearch =
+          pathToLoad === '/' ||
+          !pathToLoad.startsWith('/@') ||
+          pathToLoad.startsWith('/@shared/');
+        if (recursiveSearch && trimmedSearch && canRecursiveSearch) {
+          const sres = await api.searchFiles(
+            trimmedSearch,
+            pathToLoad,
+            100,
+            contentSearch,
+            controller.signal
+          );
+          if (seq !== loadSeqRef.current) return;
           setScope('search');
           setPermission('owner');
           setBreadcrumbs([
             { name: 'My Home', path: '/' },
-            { name: `Search: "${sres.query}"`, path: searchBase },
+            { name: `Search: "${sres.query}"`, path: pathToLoad },
           ]);
           setItems(sres.items);
           setStorage(sres.storage);
@@ -262,10 +288,12 @@ function DriveApp() {
           if (user.role !== 'admin') {
             notify('error', 'Administrator access required');
             setCurrentPath('/');
+            lastGoodPathRef.current = '/';
             syncBrowserUrl('/', 'replace');
             return;
           }
           setCurrentPath('/@admin');
+          lastGoodPathRef.current = '/@admin';
           setScope('admin');
           setPermission('owner');
           setBreadcrumbs([
@@ -273,11 +301,8 @@ function DriveApp() {
             { name: 'Admin', path: '/@admin' },
           ]);
           setItems([]);
-          if (!storage) {
-            api
-              .getStorageMap('/', 1)
-              .then((sres) => setStorage(sres.quota))
-              .catch(() => {});
+          if (!storageRef.current) {
+            refreshStorageQuota();
           }
           syncBrowserUrl(
             buildBrowserPath('/@admin', { adminTab: adminTabRef.current }),
@@ -287,6 +312,7 @@ function DriveApp() {
         }
         if (pathToLoad === '/@shares') {
           setCurrentPath('/@shares');
+          lastGoodPathRef.current = '/@shares';
           setScope('shares');
           setPermission('owner');
           setBreadcrumbs([
@@ -294,11 +320,8 @@ function DriveApp() {
             { name: 'Share Links', path: '/@shares' },
           ]);
           setItems([]);
-          if (!storage) {
-            api
-              .getStorageMap('/', 1)
-              .then((sres) => setStorage(sres.quota))
-              .catch(() => {});
+          if (!storageRef.current) {
+            refreshStorageQuota();
           }
           syncBrowserUrl(
             buildBrowserPath('/@shares', { sharesTab: sharesTabRef.current }),
@@ -307,8 +330,10 @@ function DriveApp() {
           return;
         }
         if (pathToLoad === '/@storage') {
-          const sres = await api.getStorageMap('/', 1);
+          const sres = await api.getStorageMap('/', 1, controller.signal);
+          if (seq !== loadSeqRef.current) return;
           setCurrentPath('/@storage');
+          lastGoodPathRef.current = '/@storage';
           setScope('storage');
           setPermission('owner');
           setBreadcrumbs([
@@ -321,16 +346,19 @@ function DriveApp() {
           return;
         }
         if (pathToLoad === '/@trash') {
-          const tres = await api.listTrash();
+          const tres = await api.listTrash(controller.signal);
+          if (seq !== loadSeqRef.current) return;
           const filteredTrash = trimmedSearch
             ? tres.items.filter((i) =>
                 i.name.toLowerCase().includes(trimmedSearch.toLowerCase())
               )
             : tres.items;
           setCurrentPath(tres.path);
+          lastGoodPathRef.current = tres.path;
           setScope('trash');
           setPermission('owner');
           setBreadcrumbs(tres.breadcrumbs);
+          setItems([]);
           setTrashItems(filteredTrash);
           setTrashRetentionDays(tres.retentionDays);
           setStorage(tres.storage);
@@ -338,12 +366,13 @@ function DriveApp() {
           return;
         }
         if (pathToLoad === '/@starred') {
-          res = await api.listStarredFiles();
+          res = await api.listStarredFiles(controller.signal);
         } else if (pathToLoad === '/@recent') {
-          res = await api.listRecentFiles();
+          res = await api.listRecentFiles(50, controller.signal);
         } else {
-          res = await api.listFiles(pathToLoad, sort, order, trimmedSearch);
+          res = await api.listFiles(pathToLoad, sort, order, trimmedSearch, controller.signal);
         }
+        if (seq !== loadSeqRef.current) return;
         const filteredItems =
           trimmedSearch && (pathToLoad === '/@starred' || pathToLoad === '/@recent')
             ? res.items.filter((i) =>
@@ -351,23 +380,46 @@ function DriveApp() {
               )
             : res.items;
         setCurrentPath(res.path);
+        lastGoodPathRef.current = res.path;
         setScope(res.scope || 'home');
         setPermission(res.permission || 'owner');
         setBreadcrumbs(res.breadcrumbs);
         setItems(filteredItems);
         setStorage(res.storage);
         syncBrowserUrl(buildBrowserPath(res.path), 'replace');
-      } catch (err: any) {
-        if (err?.status === 401) {
+      } catch (err: unknown) {
+        if (controller.signal.aborted || seq !== loadSeqRef.current) return;
+        const status =
+          err && typeof err === 'object' && 'status' in err
+            ? (err as { status?: number }).status
+            : undefined;
+        if (status === 401) {
           setUser(null);
+          setItems([]);
+          setSelectedPaths(new Set());
+          setCurrentPath('/');
+          lastGoodPathRef.current = '/';
+          syncBrowserUrl('/', 'replace');
         } else {
-          notify('error', err?.message || 'Failed to load directory');
+          const msg = err instanceof Error ? err.message : 'Failed to load directory';
+          notify('error', msg);
+          if (pathToLoad !== lastGoodPathRef.current) {
+            const fallback = lastGoodPathRef.current || '/';
+            setCurrentPath(fallback);
+            syncBrowserUrl(
+              buildBrowserPath(fallback, {
+                adminTab: adminTabRef.current,
+                sharesTab: sharesTabRef.current,
+              }),
+              'replace'
+            );
+          }
         }
       } finally {
-        setLoadingFiles(false);
+        if (seq === loadSeqRef.current) setLoadingFiles(false);
       }
     },
-    [user, currentPath, sort, order, search, recursiveSearch, contentSearch, notify, storage]
+    [user, currentPath, sort, order, search, recursiveSearch, contentSearch, notify, refreshStorageQuota]
   );
 
   useEffect(() => {
@@ -590,8 +642,10 @@ function DriveApp() {
   const { uploads, enqueueUploads, handleCancelUpload, clearUploads } = useUploadQueue({
     canWrite,
     currentPath,
+    currentPathRef,
     askConflictChoice,
     loadFiles,
+    onRefreshStorage: refreshStorageQuota,
     notify,
   });
 
@@ -620,7 +674,7 @@ function DriveApp() {
         permanentDeleteTrash ||
         confirmEmptyTrash ||
         pickerState ||
-        shareState.open ||
+        shareTarget !== null ||
         showAppPasswords ||
         showSessions ||
         showChangePassword ||
@@ -629,17 +683,25 @@ function DriveApp() {
         return;
       }
 
+      const isNonFilePage = scope === 'admin' || scope === 'shares' || scope === 'storage';
       if (e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) {
+        if (isNonFilePage) return;
         e.preventDefault();
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k' && scope === 'home') {
           setRecursiveSearch(true);
         }
         searchInputRef.current?.focus();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+        if (isNonFilePage) return;
         e.preventDefault();
-        setSelectedPaths(new Set(items.map((i) => i.path)));
+        if (scope === 'trash') {
+          setSelectedTrashIds(new Set(trashItems.map((i) => i.id)));
+        } else {
+          setSelectedPaths(new Set(items.map((i) => i.path)));
+        }
       } else if (e.key === 'Escape') {
         setSelectedPaths(new Set());
+        setSelectedTrashIds(new Set());
         setContextMenu(null);
       } else if (e.key === 'Delete' && selectedItems.length > 0 && (canWrite || scope === 'shared_root')) {
         e.preventDefault();
@@ -647,10 +709,10 @@ function DriveApp() {
       } else if (e.key === 'F2' && selectedItems.length === 1 && canWrite) {
         e.preventDefault();
         setRenameTarget(selectedItems[0]);
-      } else if (e.key === 'Enter' && selectedItems.length === 1) {
+      } else if (e.key === 'Enter' && selectedItems.length === 1 && scope !== 'trash' && !isNonFilePage) {
         e.preventDefault();
         handleOpenItem(selectedItems[0]);
-      } else if (e.altKey && e.key.toLowerCase() === 'i') {
+      } else if (e.altKey && e.key.toLowerCase() === 'i' && scope !== 'trash' && !isNonFilePage) {
         e.preventDefault();
         handleToggleDetails();
       }
@@ -660,6 +722,7 @@ function DriveApp() {
   }, [
     user,
     items,
+    trashItems,
     selectedItems,
     canWrite,
     scope,
@@ -671,7 +734,7 @@ function DriveApp() {
     permanentDeleteTrash,
     confirmEmptyTrash,
     pickerState,
-    shareState.open,
+    shareTarget,
     showAppPasswords,
     showSessions,
     showChangePassword,
@@ -883,7 +946,7 @@ function DriveApp() {
               onClearSelection={() => setSelectedPaths(new Set())}
               onDownloadSelected={() => handleDownloadPaths(selectedItems)}
               onShareSelected={() => {
-                if (selectedItems[0]) setShareState({ open: true, item: selectedItems[0] });
+                if (selectedItems[0]) setShareTarget(selectedItems[0]);
               }}
               onMoveSelected={() =>
                 setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
@@ -1029,7 +1092,7 @@ function DriveApp() {
                 onToggleSelectAll={handleToggleSelectAll}
                 onOpenItem={handleOpenItem}
                 onDownloadItem={(item) => handleDownloadPaths([item])}
-                onShareItem={(item) => setShareState({ open: true, item })}
+                onShareItem={(item) => setShareTarget(item)}
                 onToggleStar={handleToggleStar}
                 showParentPath={scope === 'search' || scope === 'recent' || scope === 'starred'}
                 onContextMenu={(e, item) => {
@@ -1041,6 +1104,7 @@ function DriveApp() {
                   setContextMenu({ x: e.clientX, y: e.clientY, item });
                 }}
                 readOnly={false}
+                canShare={scope === 'home'}
                 canMove={scope === 'home'}
                 onDropMove={handleDropMove}
               />
@@ -1085,7 +1149,7 @@ function DriveApp() {
               onNavigate={navigate}
               onOpenItem={handleOpenItem}
               onDownload={handleDownloadPaths}
-              onShare={(item) => setShareState({ open: true, item })}
+              onShare={(item) => setShareTarget(item)}
               onMove={() =>
                 setPickerState({ mode: 'move', paths: selectedItems.map((i) => i.path) })
               }
@@ -1101,10 +1165,12 @@ function DriveApp() {
       <ContextMenu
         menu={contextMenu}
         selectedCount={selectedItems.length}
+        scope={scope}
+        canWrite={canWrite}
         onClose={() => setContextMenu(null)}
         onOpen={handleOpenItem}
         onDownload={() => handleDownloadPaths(selectedItems)}
-        onShare={(item) => setShareState({ open: true, item })}
+        onShare={(item) => setShareTarget(item)}
         onDetails={(item) => {
           setSelectedPaths(new Set([item.path]));
           setDetailsOpen(true);
@@ -1337,11 +1403,11 @@ function DriveApp() {
         />
       )}
 
-      {shareState.open && (
+      {shareTarget && (
         <ShareModal
-          targetItem={shareState.item}
+          targetItem={shareTarget}
           allowPublicShares={authMode.allowPublicShares !== false}
-          onClose={() => setShareState({ open: false, item: null })}
+          onClose={() => setShareTarget(null)}
           onNotify={notify}
           onChanged={() => setDetailsRefreshKey((k) => k + 1)}
         />

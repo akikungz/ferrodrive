@@ -84,7 +84,22 @@ export const api = {
       credentials: 'include',
       headers: { 'X-Requested-With': 'XMLHttpRequest' },
     });
-    return (await res.json()) as AuthMeResponse;
+    if (res.status !== 200 && res.status !== 401) {
+      let msg = `Authentication check failed (${res.status})`;
+      try {
+        const errData = (await res.json()) as { error?: string; message?: string };
+        if (errData?.error) msg = errData.error;
+        else if (errData?.message) msg = errData.message;
+      } catch {
+        // ignore json parse error
+      }
+      throw new ApiError(res.status, msg);
+    }
+    const data = (await res.json()) as AuthMeResponse;
+    if (!data || typeof data !== 'object' || !data.mode || typeof data.mode !== 'object') {
+      throw new ApiError(res.status, 'Malformed authentication response');
+    }
+    return data;
   },
 
   getAuthProviders(): Promise<AuthProvidersResponse> {
@@ -260,12 +275,6 @@ export const api = {
     return request(`/api/admin/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
-  revokeUserSessions(userId: string): Promise<{ ok: boolean; revoked: number }> {
-    return request(`/api/admin/users/${encodeURIComponent(userId)}/sessions`, {
-      method: 'DELETE',
-    });
-  },
-
   listAdminAuditLogs(params: {
     limit?: number;
     action?: string;
@@ -305,7 +314,7 @@ export const api = {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
 
   // --- Files ---
@@ -313,26 +322,33 @@ export const api = {
     path: string,
     sort: SortField = 'name',
     order: SortOrder = 'asc',
-    search = ''
+    search = '',
+    signal?: AbortSignal
   ): Promise<ListFilesResponse> {
     const qs = new URLSearchParams({ path, sort, order });
     if (search.trim()) qs.set('search', search.trim());
-    return request(`/api/files?${qs.toString()}`);
+    return request(`/api/files?${qs.toString()}`, { signal });
   },
 
-  searchFiles(q: string, path = '/', limit = 100, content = false): Promise<SearchFilesResponse> {
+  searchFiles(
+    q: string,
+    path = '/',
+    limit = 100,
+    content = false,
+    signal?: AbortSignal
+  ): Promise<SearchFilesResponse> {
     const qs = new URLSearchParams({ q: q.trim(), path, limit: String(limit) });
     if (content) qs.set('content', 'true');
-    return request(`/api/files/search?${qs.toString()}`);
+    return request(`/api/files/search?${qs.toString()}`, { signal });
   },
 
-  listRecentFiles(limit = 50): Promise<ListFilesResponse> {
+  listRecentFiles(limit = 50, signal?: AbortSignal): Promise<ListFilesResponse> {
     const qs = new URLSearchParams({ limit: String(limit) });
-    return request(`/api/files/recent?${qs.toString()}`);
+    return request(`/api/files/recent?${qs.toString()}`, { signal });
   },
 
-  listStarredFiles(): Promise<ListFilesResponse> {
-    return request('/api/files/starred');
+  listStarredFiles(signal?: AbortSignal): Promise<ListFilesResponse> {
+    return request('/api/files/starred', { signal });
   },
 
   starFile(path: string): Promise<{ ok: boolean; path: string; starred: boolean }> {
@@ -422,8 +438,8 @@ export const api = {
   },
 
   // --- Trash / Recycle Bin ---
-  listTrash(): Promise<ListTrashResponse> {
-    return request('/api/trash');
+  listTrash(signal?: AbortSignal): Promise<ListTrashResponse> {
+    return request('/api/trash', { signal });
   },
 
   restoreTrash(ids: string[]): Promise<{ restored: number; items: Array<{ id: string; restoredPath: string }> }> {
@@ -458,9 +474,9 @@ export const api = {
     return `/api/files/thumbnail?path=${encodeURIComponent(path)}&size=${size}`;
   },
 
-  getStorageMap(path = '/', depth = 3): Promise<StorageMapResponse> {
+  getStorageMap(path = '/', depth = 3, signal?: AbortSignal): Promise<StorageMapResponse> {
     const qs = new URLSearchParams({ path, depth: String(depth) });
-    return request(`/api/files/storage-map?${qs.toString()}`);
+    return request(`/api/files/storage-map?${qs.toString()}`, { signal });
   },
 
   getDuplicates(): Promise<DuplicatesResponse> {
@@ -517,17 +533,21 @@ export const api = {
   },
 
   // --- Chunked Uploads ---
-  initUpload(payload: {
-    targetDir: string;
-    filename: string;
-    relativePath?: string;
-    totalSize: number;
-    totalChunks: number;
-    conflict?: ConflictStrategy;
-  }): Promise<{ uploadId: string; receivedChunks: number[] }> {
+  initUpload(
+    payload: {
+      targetDir: string;
+      filename: string;
+      relativePath?: string;
+      totalSize: number;
+      totalChunks: number;
+      conflict?: ConflictStrategy;
+    },
+    signal?: AbortSignal
+  ): Promise<{ uploadId: string; receivedChunks: number[] }> {
     return request('/api/uploads/init', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     });
   },
 
@@ -746,7 +766,7 @@ export async function runChunkedUpload(params: {
     totalSize,
     totalChunks,
     conflict,
-  });
+  }, signal);
 
   onInit?.(uploadId);
 
@@ -776,6 +796,11 @@ export async function runChunkedUpload(params: {
         break;
       } catch (err) {
         if (signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          await api.cancelUpload(uploadId).catch(() => {});
+          throw err;
+        }
+        // Do not retry non-retryable client or quota errors (4xx, 507)
+        if (err instanceof ApiError && ((err.status >= 400 && err.status < 500) || err.status === 507)) {
           await api.cancelUpload(uploadId).catch(() => {});
           throw err;
         }
@@ -825,9 +850,4 @@ export function parentPath(path: string): string {
   const idx = clean.lastIndexOf('/');
   if (idx <= 0) return '/';
   return clean.slice(0, idx);
-}
-
-export function joinPath(base: string, name: string): string {
-  if (!base || base === '/') return `/${name}`;
-  return `${base.replace(/\/+$/, '')}/${name}`;
 }

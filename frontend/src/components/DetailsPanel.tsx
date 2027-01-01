@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -60,15 +60,31 @@ export function DetailsPanel({
   const [thumbFailed, setThumbFailed] = useState(false);
   const [hashing, setHashing] = useState(false);
   const [copiedHash, setCopiedHash] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1024px)').matches : true
+  );
+  const hashReqRef = useRef(0);
+  const effectivePathRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (e: MediaQueryListEvent) => setIsDesktop(e.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const isMulti = selectedItems.length > 1;
   const singleSelected = selectedItems.length === 1 ? selectedItems[0] : null;
   const effectivePath = isMulti ? null : targetPath;
 
   useEffect(() => {
+    effectivePathRef.current = effectivePath;
     setThumbFailed(false);
     setCopiedHash(false);
     setError(null);
+    setHashing(false);
+    hashReqRef.current++;
     if (!open || !effectivePath) {
       setDetails(null);
       return;
@@ -103,14 +119,22 @@ export function DetailsPanel({
 
   const handleCalculateChecksum = async () => {
     if (!effectivePath) return;
+    const reqPath = effectivePath;
+    const reqId = ++hashReqRef.current;
     setHashing(true);
     try {
-      const res = await api.getFileDetails(effectivePath, true);
-      setDetails(res);
+      const res = await api.getFileDetails(reqPath, true);
+      if (reqId === hashReqRef.current && effectivePathRef.current === reqPath) {
+        setDetails(res);
+      }
     } catch (err: unknown) {
-      onNotify('error', err instanceof Error ? err.message : 'Checksum calculation failed');
+      if (reqId === hashReqRef.current && effectivePathRef.current === reqPath) {
+        onNotify('error', err instanceof Error ? err.message : 'Checksum calculation failed');
+      }
     } finally {
-      setHashing(false);
+      if (reqId === hashReqRef.current) {
+        setHashing(false);
+      }
     }
   };
 
@@ -573,29 +597,29 @@ export function DetailsPanel({
     </div>
   );
 
-  return (
-    <>
-      {/* Desktop right-side inspector rail */}
+  if (isDesktop) {
+    return (
       <aside
         aria-label="File details"
-        className="hidden lg:block w-[308px] xl:w-[324px] shrink-0 h-full overflow-hidden border-l border-zinc-200 dark:border-zinc-800"
+        className="w-[308px] xl:w-[324px] shrink-0 h-full overflow-hidden border-l border-zinc-200 dark:border-zinc-800"
       >
         {content}
       </aside>
+    );
+  }
 
-      {/* Mobile / tablet slide-over drawer */}
-      <div className="fixed inset-0 z-40 lg:hidden flex justify-end">
-        <div
-          className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
-          onClick={onClose}
-        />
-        <aside
-          aria-label="File details"
-          className="relative z-50 w-[320px] max-w-[90vw] h-full border-l border-zinc-200 dark:border-zinc-800 shadow-2xl"
-        >
-          {content}
-        </aside>
-      </div>
-    </>
+  return (
+    <div className="fixed inset-0 z-40 flex justify-end">
+      <div
+        className="fixed inset-0 bg-black/40 backdrop-blur-[1px]"
+        onClick={onClose}
+      />
+      <aside
+        aria-label="File details"
+        className="relative z-50 w-[320px] max-w-[90vw] h-full border-l border-zinc-200 dark:border-zinc-800 shadow-2xl"
+      >
+        {content}
+      </aside>
+    </div>
   );
 }

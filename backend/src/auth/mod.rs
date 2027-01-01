@@ -1,7 +1,7 @@
 pub mod ldap;
 pub mod oidc;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use argon2::password_hash::{
     rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
@@ -12,13 +12,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::config::Config;
 use crate::db::{MetadataRepository, User};
 use crate::error::{AppError, AppResult};
-use crate::security::csrf::is_https_request;
 use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
 use crate::state::AppState;
 
@@ -52,9 +52,10 @@ pub fn group_matches(user_groups: &[String], required: &str) -> bool {
         // Extract CN=... from DN like "CN=Ferrodrive-Admins,OU=Groups,DC=example,DC=com"
         for part in g_trimmed.split(',') {
             let p = part.trim();
-            if p.len() > 3
-                && p[..3].eq_ignore_ascii_case("cn=")
-                && p[3..].trim().eq_ignore_ascii_case(&req)
+            if p.get(..3)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cn="))
+                && p.get(3..)
+                    .is_some_and(|rest| rest.trim().eq_ignore_ascii_case(&req))
             {
                 return true;
             }
@@ -187,6 +188,13 @@ pub fn hash_password(password: &str) -> AppResult<String> {
     Ok(hash)
 }
 
+/// Offloads Argon2id hashing onto Tokio's blocking thread pool.
+pub async fn hash_password_async(password: String) -> AppResult<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| AppError::internal(format!("Password hashing task failed: {e}")))?
+}
+
 /// Verifies a password against an Argon2id PHC hash (`$argon2...`).
 pub fn verify_password(password: &str, stored_hash: &str) -> bool {
     if !stored_hash.starts_with("$argon2") {
@@ -200,54 +208,91 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
         .is_ok()
 }
 
-/// Extracts a specific cookie value from the `Cookie` request header.
+/// Offloads Argon2id verification onto Tokio's blocking thread pool.
+pub async fn verify_password_async(password: String, stored_hash: String) -> bool {
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored_hash))
+        .await
+        .unwrap_or(false)
+}
+
+fn dummy_argon2_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut bytes = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        let secret = URL_SAFE_NO_PAD.encode(bytes);
+        hash_password(&secret).unwrap_or_default()
+    })
+}
+
+/// Performs a dummy Argon2id verification to reduce timing differences on missing users.
+pub async fn dummy_verify_async(password: String) {
+    let dummy = dummy_argon2_hash().to_string();
+    if !dummy.is_empty() {
+        let _ = verify_password_async(password, dummy).await;
+    }
+}
+
+/// Generates a cryptographically random opaque session token for the browser cookie.
+pub fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// Computes the SHA-256 hex digest of a raw session token for storage in SQLite (`sessions.id`).
+pub fn hash_session_token(raw_token: &str) -> String {
+    let digest = Sha256::digest(raw_token.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// Extracts a specific cookie value from all `Cookie` request headers (supports HTTP/2 split headers).
 pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    for part in raw.split(';') {
-        let mut kv = part.trim().splitn(2, '=');
-        let k = kv.next()?.trim();
-        let v = kv.next()?.trim();
-        if k == name {
-            return Some(v.to_string());
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            let mut kv = part.trim().splitn(2, '=');
+            let Some(k) = kv.next().map(str::trim) else {
+                continue;
+            };
+            let Some(v) = kv.next().map(str::trim) else {
+                continue;
+            };
+            if k == name {
+                return Some(v.to_string());
+            }
         }
     }
     None
 }
 
-/// Builds a `Set-Cookie` header string, honoring `X-Forwarded-Proto: https` only when `trust_proxy` is enabled.
-pub fn build_cookie(
-    name: &str,
-    value: &str,
-    max_age_secs: i64,
-    headers: &HeaderMap,
-    trust_proxy: bool,
-    base_is_https: bool,
-) -> String {
-    let secure = if is_https_request(headers, trust_proxy, base_is_https) {
-        "; Secure"
-    } else {
-        ""
-    };
+/// Builds a `Set-Cookie` header string with `HttpOnly; SameSite=Lax` and optional `Secure`.
+pub fn build_cookie(name: &str, value: &str, max_age_secs: i64, is_https: bool) -> String {
+    let secure = if is_https { "; Secure" } else { "" };
     format!("{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}")
 }
 
 /// Computes the filesystem Home directory for a user (`/data/users/<root_folder>`).
 pub fn user_root_dir(config: &Config, user: &User) -> std::path::PathBuf {
-    let _ = config.user_isolation_mode;
     config
         .data_dir
         .join("users")
         .join(sanitize_dir_segment(&user.root_folder))
 }
 
-/// Resolves the authenticated user from the `ferrodrive_session` cookie.
+/// Resolves the authenticated user from the `ferrodrive_session` cookie (hashed before DB lookup).
 pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> AppResult<User> {
-    let session_id = extract_cookie(headers, SESSION_COOKIE_NAME)
+    let raw_token = extract_cookie(headers, SESSION_COOKIE_NAME)
         .ok_or_else(|| AppError::unauthorized("Authentication required"))?;
+    let session_hash = hash_session_token(&raw_token);
 
     let session = state
         .db
-        .get_session(&session_id)
+        .get_session(&session_hash)
         .await?
         .ok_or_else(|| AppError::unauthorized("Session expired or invalid"))?;
 
@@ -255,7 +300,7 @@ pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> Ap
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now() - chrono::Duration::seconds(1));
     if expires <= Utc::now() {
-        let _ = state.db.delete_session(&session_id).await;
+        let _ = state.db.delete_session(&session_hash).await;
         return Err(AppError::unauthorized("Session expired"));
     }
 
@@ -266,7 +311,7 @@ pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> Ap
         .ok_or_else(|| AppError::unauthorized("User not found"))?;
 
     if user.disabled {
-        let _ = state.db.delete_session(&session_id).await;
+        let _ = state.db.delete_session(&session_hash).await;
         return Err(AppError::forbidden("This account has been disabled"));
     }
 
@@ -283,7 +328,10 @@ pub async fn get_authenticated_user(state: &AppState, headers: &HeaderMap) -> Ap
             .unwrap_or(true)
     };
     if should_touch {
-        let _ = state.db.touch_session(&session_id, &now.to_rfc3339()).await;
+        let _ = state
+            .db
+            .touch_session(&session_hash, &now.to_rfc3339())
+            .await;
     }
 
     Ok(user)
@@ -359,6 +407,9 @@ mod tests {
     fn test_group_matches_dn_and_cn() {
         let groups = vec![
             "CN=Ferrodrive-Admins,OU=Groups,DC=example,DC=com".to_string(),
+            "CN=กลุ่มแอดมิน,OU=Groups,DC=example,DC=com".to_string(),
+            "äöü".to_string(),
+            "แอดมิน".to_string(),
             "engineering".to_string(),
         ];
         assert!(group_matches(&groups, "Ferrodrive-Admins"));
@@ -366,7 +417,31 @@ mod tests {
             &groups,
             "cn=ferrodrive-admins,ou=groups,dc=example,dc=com"
         ));
+        assert!(group_matches(&groups, "กลุ่มแอดมิน"));
+        assert!(group_matches(&groups, "äöü"));
+        assert!(group_matches(&groups, "แอดมิน"));
         assert!(group_matches(&groups, "ENGINEERING"));
         assert!(!group_matches(&groups, "finance"));
+    }
+
+    #[test]
+    fn test_session_token_hashing_and_cookie_extraction() {
+        let raw = generate_session_token();
+        let h1 = hash_session_token(&raw);
+        let h2 = hash_session_token(&raw);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, raw);
+
+        let mut headers = HeaderMap::new();
+        headers.append(header::COOKIE, "foo=bar".parse().unwrap());
+        headers.append(
+            header::COOKIE,
+            "ferrodrive_session=tok123; other=1".parse().unwrap(),
+        );
+        assert_eq!(
+            extract_cookie(&headers, SESSION_COOKIE_NAME).as_deref(),
+            Some("tok123")
+        );
     }
 }

@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-      - dev
-      - release
-      - 'release/**'
     tags:
       - 'v*'
   pull_request:
@@ -15,42 +12,69 @@ on:
       - dev
       - release
       - 'release/**'
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
       extra_tag:
-        description: 'Optional extra Docker image tag to publish (e.g. 0.1.0-alpha.1)'
+        description: 'Optional extra Docker image tag to publish (e.g. 1.0.0-rc.2)'
         required: false
         default: ''
         type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  frontend-lts:
-    name: Frontend LTS Matrix (Node ${{ matrix.node }})
+  frontend:
+    name: Frontend (Node 24 LTS)
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Currently supported Node.js LTS releases:
-        # 22 (Maintenance LTS, EOL Apr 2027), 24 (LTS, EOL Apr 2028), 26 (Active LTS, EOL Apr 2029)
-        node: ['22', '24', '26']
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Node.js ${{ matrix.node }}
+      - name: Setup Node.js 24 LTS
         uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: '24'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
+
+      - name: Verify tag matches package versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_TOML_VER="$(awk -F'"' '/^version *=/{print $2; exit}' backend/Cargo.toml)"
+          CARGO_LOCK_VER="$(awk '/^name = "ferrodrive"/{f=1; next} f && /^version = /{gsub(/"/, "", $3); print $3; exit}' backend/Cargo.lock)"
+          PKG_JSON_VER="$(node -p "require('./frontend/package.json').version")"
+          PKG_LOCK_VER="$(node -p "require('./frontend/package-lock.json').version")"
+          PKG_LOCK_ROOT_VER="$(node -p "require('./frontend/package-lock.json').packages[''].version")"
+
+          echo "Tag version:                  ${TAG_VERSION}"
+          echo "backend/Cargo.toml:           ${CARGO_TOML_VER}"
+          echo "backend/Cargo.lock:           ${CARGO_LOCK_VER}"
+          echo "frontend/package.json:        ${PKG_JSON_VER}"
+          echo "frontend/package-lock.json:   ${PKG_LOCK_VER} (root: ${PKG_LOCK_ROOT_VER})"
+
+          FAILED=0
+          check_match() {
+            local label="$1"
+            local actual="$2"
+            if [ "${actual}" != "${TAG_VERSION}" ]; then
+              echo "::error::Version mismatch in ${label}: expected '${TAG_VERSION}', got '${actual}'"
+              FAILED=1
+            fi
+          }
+
+          check_match "backend/Cargo.toml" "${CARGO_TOML_VER}"
+          check_match "backend/Cargo.lock" "${CARGO_LOCK_VER}"
+          check_match "frontend/package.json" "${PKG_JSON_VER}"
+          check_match "frontend/package-lock.json (.version)" "${PKG_LOCK_VER}"
+          check_match "frontend/package-lock.json (.packages[''].version)" "${PKG_LOCK_ROOT_VER}"
+
+          exit "${FAILED}"
 
       - name: Install frontend dependencies
         working-directory: frontend
@@ -68,22 +92,26 @@ jobs:
         working-directory: frontend
         run: npm run build
 
-  lint:
-    name: Lint (Rust rustfmt + clippy)
+      - name: Upload built frontend artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  backend-and-e2e:
+    name: Backend (Rust) & Playwright E2E
+    needs: [frontend]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup Node.js 24 LTS
-        uses: actions/setup-node@v7
+      - name: Download built frontend assets (required for RustEmbed)
+        uses: actions/download-artifact@v8
         with:
-          node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install & build frontend assets (required for RustEmbed)
-        working-directory: frontend
-        run: npm ci && npm run build
+          name: frontend-dist
+          path: frontend/dist
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -103,11 +131,13 @@ jobs:
         working-directory: backend
         run: cargo clippy --all-targets -- -D warnings
 
-  test:
-    name: Test (Rust API + Playwright E2E)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
+      - name: Run Rust unit & integration tests
+        working-directory: backend
+        run: cargo test --all-targets --locked
+
+      - name: Build backend binary for Playwright E2E
+        working-directory: backend
+        run: cargo build --locked
 
       - name: Setup Node.js 24 LTS
         uses: actions/setup-node@v7
@@ -116,25 +146,9 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Install & build frontend assets (required for RustEmbed)
+      - name: Install frontend dependencies for Playwright
         working-directory: frontend
-        run: npm ci && npm run build
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend -> target
-
-      - name: Run Rust unit & integration tests
-        working-directory: backend
-        run: cargo test --all-targets --locked
-
-      - name: Build backend binary for Playwright E2E
-        working-directory: backend
-        run: cargo build --locked
+        run: npm ci
 
       - name: Install Playwright Chromium
         working-directory: frontend
@@ -154,21 +168,13 @@ jobs:
 
   build:
     name: Build & Smoke Test (${{ matrix.arch }})
-    needs: [frontend-lts, lint, test]
+    needs: [frontend, backend-and-e2e]
     permissions:
-      contents: write
+      contents: read
       packages: write
-    # Run build ONLY on main, dev, release branches, version tags, published releases, or manual dispatch
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'release' ||
-      (github.event_name == 'push' && (
-        github.ref == 'refs/heads/main' ||
-        github.ref == 'refs/heads/dev' ||
-        github.ref == 'refs/heads/release' ||
-        startsWith(github.ref, 'refs/heads/release/') ||
-        startsWith(github.ref, 'refs/tags/v')
-      ))
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
     strategy:
       fail-fast: false
       matrix:
@@ -189,80 +195,6 @@ jobs:
         shell: bash
         run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
-      - name: Setup Node.js 24 LTS
-        uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-          cache: 'npm'
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Build frontend
-        working-directory: frontend
-        run: npm ci && npm run build
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: backend -> target
-          shared-key: release-${{ matrix.arch }}
-
-      - name: Build native release binary
-        working-directory: backend
-        run: cargo build --release --locked
-
-      - name: Package release archive & checksum
-        id: pkg
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          REF_NAME: ${{ github.ref_name }}
-          RELEASE_ARCH: ${{ matrix.release_arch }}
-        run: |
-          mkdir -p dist-release/ferrodrive
-          cp backend/target/release/ferrodrive dist-release/ferrodrive/
-          cp LICENSE README.md .env.example dist-release/ferrodrive/
-          TAG="${REF_NAME}"
-          if [ "${EVENT_NAME}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
-            TAG="${RELEASE_TAG}"
-          fi
-          SAFE_TAG="${TAG//\//-}"
-          ARCHIVE="ferrodrive-${SAFE_TAG}-${RELEASE_ARCH}.tar.gz"
-          CHECKSUM="SHA256SUMS-${RELEASE_ARCH}.txt"
-          tar -czf "dist-release/${ARCHIVE}" -C dist-release ferrodrive
-          (cd dist-release && sha256sum "${ARCHIVE}" > "${CHECKSUM}")
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "archive=dist-release/${ARCHIVE}" >> "$GITHUB_OUTPUT"
-          echo "checksum=dist-release/${CHECKSUM}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload release binary artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ferrodrive-${{ matrix.release_arch }}
-          path: |
-            ${{ steps.pkg.outputs.archive }}
-            ${{ steps.pkg.outputs.checksum }}
-          retention-days: 14
-
-      - name: Attach binary archive to GitHub Release
-        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.pkg.outputs.tag }}
-          ARCHIVE: ${{ steps.pkg.outputs.archive }}
-        run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            PRERELEASE_FLAG=""
-            if [[ "$TAG" == *-* ]] && gh api "repos/${GITHUB_REPOSITORY}/releases/latest" >/dev/null 2>&1; then
-              PRERELEASE_FLAG="--prerelease"
-            fi
-            gh release create "$TAG" $PRERELEASE_FLAG --generate-notes --title "Ferrodrive $TAG" || true
-          fi
-          gh release upload "$TAG" "$ARCHIVE" --clobber
-
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -273,13 +205,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build Docker image for smoke test
+      - name: Build Docker image for smoke test & binary extraction
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
           load: true
           tags: ferrodrive:ci
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
 
@@ -304,12 +239,46 @@ jobs:
           echo ""
           echo "Docker smoke test passed (${{ matrix.platform }})"
 
+      - name: Extract release binary from Docker image & package archive
+        id: pkg
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          RELEASE_ARCH: ${{ matrix.release_arch }}
+        run: |
+          mkdir -p dist-release/ferrodrive
+          cid="$(docker create ferrodrive:ci)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          docker cp "$cid:/usr/local/bin/ferrodrive" dist-release/ferrodrive/ferrodrive
+          chmod +x dist-release/ferrodrive/ferrodrive
+          cp LICENSE README.md .env.example dist-release/ferrodrive/
+          SAFE_TAG="${TAG//\//-}"
+          ARCHIVE="ferrodrive-${SAFE_TAG}-${RELEASE_ARCH}.tar.gz"
+          CHECKSUM="SHA256SUMS-${RELEASE_ARCH}.txt"
+          tar -czf "dist-release/${ARCHIVE}" -C dist-release ferrodrive
+          (cd dist-release && sha256sum "${ARCHIVE}" > "${CHECKSUM}")
+          echo "archive=dist-release/${ARCHIVE}" >> "$GITHUB_OUTPUT"
+          echo "checksum=dist-release/${CHECKSUM}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ferrodrive-${{ matrix.release_arch }}
+          path: |
+            ${{ steps.pkg.outputs.archive }}
+            ${{ steps.pkg.outputs.checksum }}
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Push native image by digest
         id: push
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ github.ref_name }}
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=docker-${{ matrix.arch }}
 
@@ -332,7 +301,7 @@ jobs:
           retention-days: 1
 
   merge-manifest:
-    name: Merge Multi-Arch Manifest & Checksums
+    name: Merge Multi-Arch Manifest & Publish Release
     runs-on: ubuntu-latest
     needs: [build]
     permissions:
@@ -367,11 +336,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=auto
           tags: |
-            type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{major}}
             type=raw,value=${{ inputs.extra_tag || 'noop' }},enable=${{ inputs.extra_tag != '' }}
             type=sha,prefix=sha-
 
@@ -393,26 +363,27 @@ jobs:
           docker buildx imagetools create "${TAG_ARGS[@]}" "${SOURCES[@]}"
           docker buildx imagetools inspect "$(head -n1 <<< "$TAGS")"
 
-      - name: Download release checksums & upload combined SHA256SUMS.txt
-        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+      - name: Download release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/download-artifact@v8
         with:
           path: /tmp/release-artifacts
           pattern: ferrodrive-linux-*
           merge-multiple: true
 
-      - name: Upload combined SHA256SUMS.txt to GitHub Release
-        if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release & upload assets
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ github.ref_name }}
         run: |
-          TAG="${REF_NAME}"
-          if [ "${EVENT_NAME}" = "release" ] && [ -n "${RELEASE_TAG}" ]; then
-            TAG="${RELEASE_TAG}"
-          fi
           cat /tmp/release-artifacts/SHA256SUMS-*.txt | sort -k2 > /tmp/release-artifacts/SHA256SUMS.txt
-          gh release upload "$TAG" /tmp/release-artifacts/SHA256SUMS.txt --clobber
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" $PRERELEASE_FLAG --generate-notes --title "Ferrodrive $TAG"
+          fi
+          gh release upload "$TAG" /tmp/release-artifacts/*.tar.gz /tmp/release-artifacts/SHA256SUMS.txt --clobber

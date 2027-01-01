@@ -139,8 +139,7 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await page.getByRole('button', { name: 'Save System Settings' }).click();
     await expect(page.getByText(/System settings saved/i)).toBeVisible();
 
-    // Close modal & logout -> verify dynamic app name + Pocket ID button appear immediately
-    await page.keyboard.press('Escape');
+    // Logout -> verify dynamic app name + Pocket ID button appear immediately
     await page.getByRole('button', { name: 'User menu' }).click();
     await page.getByRole('button', { name: 'Logout' }).click();
 
@@ -634,5 +633,6 @@ test.describe.serial('Ferrodrive End-to-End Browser Flows', () => {
     await expect(actionSelect.locator('option[value="webdav."]')).toHaveCount(1);
     await page.goto('/@admin/system');
     await expect(page.getByText('Move WebDAV deletes to Trash')).toBeVisible();
+    await expect(page.getByTestId('system-version-info')).toContainText('v1.0.0');
   });
 });

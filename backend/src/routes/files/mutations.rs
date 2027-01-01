@@ -15,9 +15,8 @@ use crate::security::access::{
     ensure_not_reserved_home_name, resolve_virtual_scope, ResolvedScope, SHARED_ROOT_SEGMENT,
 };
 use crate::security::path::{
-    apply_ownership, ensure_root_canon, is_symlink_within_root, parse_safe_segments,
-    resolve_existing, resolve_existing_no_follow, resolve_parent_and_new_name,
-    segments_to_virtual_path,
+    apply_ownership, ensure_root_canon, parse_safe_segments, resolve_existing,
+    resolve_existing_no_follow, resolve_parent_and_new_name, segments_to_virtual_path,
 };
 use crate::security::quota::enforce_user_quota;
 use crate::state::AppState;
@@ -99,6 +98,7 @@ pub async fn create_file(
         }
     };
 
+    let _quota_guard = state.quota_cache.lock_user(&quota_owner.id).await;
     enforce_user_quota(&state, &quota_owner, payload.content.len() as u64).await?;
 
     let (_, target, rel_created) =
@@ -257,7 +257,7 @@ pub async fn rename(
             if src_path == dst_path {
                 return Ok(Json(json!({ "path": dst_virtual })));
             }
-            if dst_path.exists() {
+            if dst_path.exists() && !is_same_file_inode(&src_path, &dst_path) {
                 return Err(AppError::conflict(
                     "An item with the new name already exists",
                 ));
@@ -308,7 +308,7 @@ pub async fn rename(
                     "path": format!("/{SHARED_ROOT_SEGMENT}/{}{dst_rel}", grant.id)
                 })));
             }
-            if dst_path.exists() {
+            if dst_path.exists() && !is_same_file_inode(&src_path, &dst_path) {
                 return Err(AppError::conflict(
                     "An item with the new name already exists",
                 ));
@@ -619,8 +619,20 @@ pub fn unique_numbered_name(dir: &Path, original: &str) -> String {
     format!("{stem}-{}{ext}", uuid::Uuid::new_v4())
 }
 
-fn unique_copy_name(dir: &Path, original: &str) -> String {
-    unique_numbered_name(dir, original)
+fn is_same_file_inode(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 pub async fn copy_items(
@@ -648,6 +660,8 @@ pub async fn copy_items(
         return Err(AppError::bad_request("Destination is not a directory"));
     }
 
+    let _quota_guard = state.quota_cache.lock_user(&user.id).await;
+    let mut running_added: u64 = 0;
     let mut copied = 0usize;
     let mut skipped = 0usize;
     for src_rel in &payload.sources {
@@ -687,6 +701,7 @@ pub async fn copy_items(
         ensure_not_reserved_home_name(&dst_virtual_dir, orig_name)?;
 
         let direct_dst = dst_dir.join(orig_name);
+        let mut overwrite_existing = false;
         let new_name = if std::fs::symlink_metadata(&direct_dst).is_ok() {
             match strategy {
                 ConflictStrategy::Fail => {
@@ -698,7 +713,7 @@ pub async fn copy_items(
                     skipped += 1;
                     continue;
                 }
-                ConflictStrategy::KeepBoth => unique_copy_name(&dst_dir, orig_name),
+                ConflictStrategy::KeepBoth => unique_numbered_name(&dst_dir, orig_name),
                 ConflictStrategy::Overwrite => {
                     if src_path == direct_dst {
                         skipped += 1;
@@ -711,17 +726,47 @@ pub async fn copy_items(
                             "Cannot overwrite \"{orig_name}\": type mismatch between file and folder"
                         )));
                     }
-                    delete_no_follow(&direct_dst).await?;
+                    overwrite_existing = true;
                     orig_name.to_string()
                 }
             }
         } else {
             orig_name.to_string()
         };
-        let dst_path = dst_dir.join(new_name);
-        let add_bytes = crate::routes::trash::entry_disk_size(&src_path);
-        enforce_user_quota(&state, &user, add_bytes).await?;
 
+        let src_for_size = src_path.clone();
+        let add_bytes = tokio::task::spawn_blocking(move || {
+            crate::routes::trash::entry_disk_size(&src_for_size)
+        })
+        .await
+        .unwrap_or(0);
+        let replacing_bytes = if overwrite_existing {
+            let dst_for_size = direct_dst.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::routes::trash::entry_disk_size(&dst_for_size)
+            })
+            .await
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        // Check cumulative quota BEFORE deleting any existing destination on Overwrite
+        let net_delta = add_bytes.saturating_sub(replacing_bytes);
+        if let Err(err) =
+            enforce_user_quota(&state, &user, running_added.saturating_add(net_delta)).await
+        {
+            if copied > 0 {
+                state.quota_cache.invalidate_user(&user.id);
+            }
+            return Err(err);
+        }
+
+        if overwrite_existing {
+            delete_no_follow(&direct_dst).await?;
+        }
+
+        let dst_path = dst_dir.join(new_name);
         copy_recursive_safe(
             &src_path,
             &dst_path,
@@ -730,6 +775,7 @@ pub async fn copy_items(
             state.config.pgid,
         )
         .await?;
+        running_added = running_added.saturating_add(net_delta);
         copied += 1;
     }
     if copied > 0 {
@@ -742,23 +788,19 @@ pub async fn copy_items(
 pub(crate) async fn copy_recursive_safe(
     src: &Path,
     dst: &Path,
-    root_canon: &Path,
+    _root_canon: &Path,
     puid: Option<u32>,
     pgid: Option<u32>,
 ) -> AppResult<()> {
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), dst.to_path_buf())];
     while let Some((cur_src, cur_dst)) = stack.pop() {
         let sym_meta = tokio::fs::symlink_metadata(&cur_src).await?;
-        let meta = if sym_meta.file_type().is_symlink() {
-            if !is_symlink_within_root(root_canon, &cur_src) {
-                continue;
-            }
-            tokio::fs::metadata(&cur_src).await?
-        } else {
-            sym_meta
-        };
+        // Never follow symlinks when copying to prevent infinite directory loops and quota multiplication
+        if sym_meta.file_type().is_symlink() {
+            continue;
+        }
 
-        if meta.is_dir() {
+        if sym_meta.is_dir() {
             tokio::fs::create_dir_all(&cur_dst).await?;
             apply_ownership(&cur_dst, puid, pgid);
             let mut rd = tokio::fs::read_dir(&cur_src).await?;
@@ -770,12 +812,12 @@ pub(crate) async fn copy_recursive_safe(
                     .await
                     .map(|t| t.is_symlink())
                     .unwrap_or(false);
-                if is_symlink && !is_symlink_within_root(root_canon, &child_src) {
+                if is_symlink {
                     continue;
                 }
                 stack.push((child_src, child_dst));
             }
-        } else if meta.is_file() {
+        } else if sym_meta.is_file() {
             tokio::fs::copy(&cur_src, &cur_dst).await?;
             apply_ownership(&cur_dst, puid, pgid);
         }

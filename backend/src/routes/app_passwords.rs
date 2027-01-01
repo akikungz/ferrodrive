@@ -100,6 +100,12 @@ impl AppPasswordCache {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, v| v.user.id != user_id);
     }
+
+    pub fn cleanup(&self) {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| now.duration_since(v.cached_at) < CACHE_TTL);
+    }
 }
 
 fn generate_app_password() -> (String, String) {
@@ -108,12 +114,12 @@ fn generate_app_password() -> (String, String) {
     let prefix_hex: String = prefix_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let token_prefix = format!("fdap_{prefix_hex}");
 
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut secret_bytes = [0u8; 26];
-    rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
-    let secret: String = secret_bytes
-        .iter()
-        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+    use rand::distributions::Alphanumeric;
+    use rand::Rng;
+    let secret: String = rand::rngs::OsRng
+        .sample_iter(&Alphanumeric)
+        .take(26)
+        .map(char::from)
         .collect();
 
     let full_token = format!("{token_prefix}_{secret}");

@@ -279,74 +279,80 @@ pub async fn list_recent_files(
         .into_iter()
         .collect();
 
-    let mut stack = vec![(root_canon.clone(), "/".to_string())];
-    let mut items = Vec::new();
-    let mut visited = 0usize;
+    let root_for_walk = root_canon.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        let mut stack = vec![(root_for_walk.clone(), "/".to_string())];
+        let mut items = Vec::new();
+        let mut visited = 0usize;
 
-    'walk: while let Some((cur_dir, cur_virtual)) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&cur_dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            visited += 1;
-            if visited > MAX_WALK_ENTRIES {
-                break 'walk;
-            }
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".ferrodrive-tmp-") {
-                continue;
-            }
-            let entry_path = entry.path();
-            let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+        'walk: while let Some((cur_dir, cur_virtual)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&cur_dir) else {
                 continue;
             };
-            let is_symlink = sym_meta.file_type().is_symlink();
-            let meta = if is_symlink {
-                if !is_symlink_within_root(&root_canon, &entry_path) {
+            for entry in rd.flatten() {
+                visited += 1;
+                if visited > MAX_WALK_ENTRIES {
+                    break 'walk;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with(".ferrodrive-tmp-") || name.starts_with(".ferrodrive-dav-") {
                     continue;
                 }
-                match std::fs::metadata(&entry_path) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                }
-            } else {
-                sym_meta
-            };
-            let is_dir = meta.is_dir();
-            let vpath = if cur_virtual == "/" {
-                format!("/{name}")
-            } else {
-                format!("{cur_virtual}/{name}")
-            };
+                let entry_path = entry.path();
+                let Ok(sym_meta) = std::fs::symlink_metadata(&entry_path) else {
+                    continue;
+                };
+                let is_symlink = sym_meta.file_type().is_symlink();
+                let meta = if is_symlink {
+                    if !is_symlink_within_root(&root_for_walk, &entry_path) {
+                        continue;
+                    }
+                    match std::fs::metadata(&entry_path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    }
+                } else {
+                    sym_meta
+                };
+                let is_dir = meta.is_dir();
+                let vpath = if cur_virtual == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{cur_virtual}/{name}")
+                };
 
-            if is_dir {
-                if !is_symlink {
-                    stack.push((entry_path, vpath));
+                if is_dir {
+                    if !is_symlink {
+                        stack.push((entry_path, vpath));
+                    }
+                } else {
+                    let (mime_type, extension, category) = classify_file(&name, false);
+                    items.push(FileEntryDto {
+                        name,
+                        starred: Some(stars.contains(&vpath)),
+                        path: vpath,
+                        is_dir: false,
+                        size: meta.len(),
+                        modified_at: format_system_time(meta.modified()),
+                        mime_type,
+                        extension,
+                        category,
+                        permission: None,
+                        shared_by: None,
+                        grant_id: None,
+                        snippet: None,
+                        match_line: None,
+                    });
                 }
-            } else {
-                let (mime_type, extension, category) = classify_file(&name, false);
-                items.push(FileEntryDto {
-                    name,
-                    starred: Some(stars.contains(&vpath)),
-                    path: vpath,
-                    is_dir: false,
-                    size: meta.len(),
-                    modified_at: format_system_time(meta.modified()),
-                    mime_type,
-                    extension,
-                    category,
-                    permission: None,
-                    shared_by: None,
-                    grant_id: None,
-                    snippet: None,
-                    match_line: None,
-                });
             }
         }
-    }
 
-    items.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
-    items.truncate(limit);
+        items.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+        items.truncate(limit);
+        items
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("Recent files task failed: {e}")))?;
 
     Ok(Json(json!({
         "path": "/@recent",
@@ -504,6 +510,7 @@ pub async fn save_file_content(
         return Err(AppError::bad_request("Target path is not a regular file"));
     }
 
+    let _quota_guard = state.quota_cache.lock_user(&quota_owner.id).await;
     let delta = (payload.content.len() as u64).saturating_sub(meta.len());
     enforce_user_quota(&state, &quota_owner, delta).await?;
 

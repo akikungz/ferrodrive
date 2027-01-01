@@ -6,20 +6,24 @@ import type { ConflictChoice } from '../components/ConflictModal';
 interface UseUploadQueueParams {
   canWrite: boolean;
   currentPath: string;
+  currentPathRef: React.MutableRefObject<string>;
   askConflictChoice: (
     operation: 'upload' | 'move' | 'copy',
     destination: string,
     conflicts: ConflictEntry[]
   ) => Promise<ConflictChoice | null>;
   loadFiles: (path: string) => Promise<void>;
+  onRefreshStorage?: () => void;
   notify: (type: ToastMessage['type'], msg: string) => void;
 }
 
 export function useUploadQueue({
   canWrite,
   currentPath,
+  currentPathRef,
   askConflictChoice,
   loadFiles,
+  onRefreshStorage,
   notify,
 }: UseUploadQueueParams) {
   const [uploads, setUploads] = useState<UploadTask[]>([]);
@@ -124,17 +128,16 @@ export function useUploadQueue({
                 )
               );
             }
-          } catch (err: any) {
-            if (err?.name === 'AbortError') {
+          } catch (err: unknown) {
+            if (err instanceof DOMException && err.name === 'AbortError') {
               setUploads((prev) =>
                 prev.map((t) => (t.id === task.id ? { ...t, status: 'cancelled' } : t))
               );
             } else {
+              const msg = err instanceof Error ? err.message : 'Failed';
               setUploads((prev) =>
                 prev.map((t) =>
-                  t.id === task.id
-                    ? { ...t, status: 'error', error: err?.message || 'Failed' }
-                    : t
+                  t.id === task.id ? { ...t, status: 'error', error: msg } : t
                 )
               );
             }
@@ -144,10 +147,14 @@ export function useUploadQueue({
 
       await Promise.all([worker(), worker()]);
       if (completedAny) {
-        loadFiles(targetDir);
+        if (currentPathRef.current === targetDir) {
+          void loadFiles(targetDir);
+        } else {
+          onRefreshStorage?.();
+        }
       }
     },
-    [askConflictChoice, canWrite, currentPath, loadFiles, notify]
+    [askConflictChoice, canWrite, currentPath, currentPathRef, loadFiles, notify, onRefreshStorage]
   );
 
   const handleCancelUpload = useCallback((taskId: string) => {
@@ -163,7 +170,23 @@ export function useUploadQueue({
     });
   }, []);
 
-  const clearUploads = useCallback(() => setUploads([]), []);
+  const clearUploads = useCallback(() => {
+    setUploads((prev) => {
+      for (const task of prev) {
+        if (
+          task.status === 'queued' ||
+          task.status === 'uploading' ||
+          task.status === 'assembling'
+        ) {
+          task.abortController.abort();
+          if (task.uploadId) {
+            api.cancelUpload(task.uploadId).catch(() => {});
+          }
+        }
+      }
+      return [];
+    });
+  }, []);
 
   return { uploads, enqueueUploads, handleCancelUpload, clearUploads };
 }

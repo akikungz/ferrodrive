@@ -39,6 +39,14 @@ export function TextPromptModal({
     }
   }, [initialValue]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = value.trim();
@@ -51,8 +59,8 @@ export function TextPromptModal({
     try {
       await onSubmit(trimmed);
       onClose();
-    } catch (err: any) {
-      setError(err?.message || 'Operation failed');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Operation failed');
     } finally {
       setSubmitting(false);
     }
@@ -64,6 +72,8 @@ export function TextPromptModal({
       onClick={onClose}
     >
       <form
+        role="dialog"
+        aria-modal="true"
         onSubmit={handleSubmit}
         className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
@@ -159,12 +169,24 @@ export function ConfirmDeleteModal({
   onClose,
 }: ConfirmDeleteModalProps) {
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, submitting]);
 
   const handleConfirm = async () => {
     setSubmitting(true);
+    setError(null);
     try {
       await onConfirm();
       onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Operation failed');
     } finally {
       setSubmitting(false);
     }
@@ -199,6 +221,8 @@ export function ConfirmDeleteModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
@@ -219,12 +243,15 @@ export function ConfirmDeleteModal({
             </p>
             {names.length > 1 && (
               <ul className="mt-2 max-h-28 overflow-y-auto text-xs text-zinc-600 dark:text-zinc-300 space-y-0.5 list-disc pl-4">
-                {names.map((n) => (
-                  <li key={n} className="truncate">
+                {names.map((n, idx) => (
+                  <li key={`${idx}-${n}`} className="truncate">
                     {n}
                   </li>
                 ))}
               </ul>
+            )}
+            {error && (
+              <div className="mt-2 text-xs text-red-600 dark:text-red-400">{error}</div>
             )}
           </div>
         </div>

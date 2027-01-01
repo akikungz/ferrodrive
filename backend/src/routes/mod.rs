@@ -18,8 +18,31 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use rust_embed::RustEmbed;
 use serde_json::json;
+use tower_http::compression::predicate::{DefaultPredicate, Predicate};
+use tower_http::compression::CompressionLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
+
+#[derive(Clone, Default)]
+struct ApiCompressionPredicate {
+    inner: DefaultPredicate,
+}
+
+impl Predicate for ApiCompressionPredicate {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        if response.status() == StatusCode::PARTIAL_CONTENT {
+            return false;
+        }
+        let h = response.headers();
+        if h.contains_key(header::ACCEPT_RANGES) || h.contains_key(header::CONTENT_DISPOSITION) {
+            return false;
+        }
+        self.inner.should_compress(response)
+    }
+}
 
 use crate::security::csrf::csrf_middleware;
 use crate::security::rate_limit::{client_ip_middleware, rate_limit_middleware};
@@ -209,9 +232,12 @@ pub fn build_router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::disable());
 
     Router::new()
-        .merge(api)
+        .merge(api.layer(CompressionLayer::new().compress_when(ApiCompressionPredicate::default())))
         .merge(webdav_routes)
-        .fallback(static_handler)
+        .fallback(
+            axum::routing::get(static_handler)
+                .layer(CompressionLayer::new().compress_when(ApiCompressionPredicate::default())),
+        )
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             header::HeaderValue::from_static("nosniff"),
@@ -233,7 +259,10 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 async fn health() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn static_handler(uri: Uri) -> Response {
