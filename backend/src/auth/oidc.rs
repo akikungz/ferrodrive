@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -57,6 +58,8 @@ pub struct DiscoveryDocument {
 pub struct Jwk {
     #[serde(default)]
     kid: Option<String>,
+    #[serde(rename = "use", default)]
+    key_use: Option<String>,
     kty: String,
     #[serde(default)]
     n: Option<String>,
@@ -84,10 +87,12 @@ struct TokenResponse {
     id_token: Option<String>,
 }
 
+const OIDC_CACHE_TTL: Duration = Duration::from_secs(3600);
+
 #[derive(Clone, Default)]
 pub struct OidcCache {
-    discovery: Arc<RwLock<HashMap<String, DiscoveryDocument>>>,
-    jwks: Arc<RwLock<HashMap<String, Jwks>>>,
+    discovery: Arc<RwLock<HashMap<String, (DiscoveryDocument, Instant)>>>,
+    jwks: Arc<RwLock<HashMap<String, (Jwks, Instant)>>>,
 }
 
 impl OidcCache {
@@ -97,9 +102,21 @@ impl OidcCache {
 
     pub async fn invalidate(&self, issuer_url: &str) {
         let key = issuer_url.trim_end_matches('/').to_string();
-        if let Some(doc) = self.discovery.write().await.remove(&key) {
+        if let Some((doc, _)) = self.discovery.write().await.remove(&key) {
             self.jwks.write().await.remove(&doc.jwks_uri);
         }
+    }
+
+    pub async fn cleanup(&self) {
+        let now = Instant::now();
+        self.discovery
+            .write()
+            .await
+            .retain(|_, (_, ts)| now.duration_since(*ts) < OIDC_CACHE_TTL);
+        self.jwks
+            .write()
+            .await
+            .retain(|_, (_, ts)| now.duration_since(*ts) < OIDC_CACHE_TTL);
     }
 
     pub async fn get_discovery(
@@ -110,12 +127,17 @@ impl OidcCache {
     ) -> AppResult<DiscoveryDocument> {
         let key = issuer_url.trim_end_matches('/').to_string();
         if !force_refresh {
-            if let Some(doc) = self.discovery.read().await.get(&key).cloned() {
-                return Ok(doc);
+            if let Some((doc, ts)) = self.discovery.read().await.get(&key) {
+                if ts.elapsed() < OIDC_CACHE_TTL {
+                    return Ok(doc.clone());
+                }
             }
         }
         let doc = fetch_discovery(http, &key).await?;
-        self.discovery.write().await.insert(key, doc.clone());
+        self.discovery
+            .write()
+            .await
+            .insert(key, (doc.clone(), Instant::now()));
         Ok(doc)
     }
 
@@ -126,15 +148,17 @@ impl OidcCache {
         force_refresh: bool,
     ) -> AppResult<Jwks> {
         if !force_refresh {
-            if let Some(j) = self.jwks.read().await.get(jwks_uri).cloned() {
-                return Ok(j);
+            if let Some((j, ts)) = self.jwks.read().await.get(jwks_uri) {
+                if ts.elapsed() < OIDC_CACHE_TTL {
+                    return Ok(j.clone());
+                }
             }
         }
         let j = fetch_jwks(http, jwks_uri).await?;
         self.jwks
             .write()
             .await
-            .insert(jwks_uri.to_string(), j.clone());
+            .insert(jwks_uri.to_string(), (j.clone(), Instant::now()));
         Ok(j)
     }
 }
@@ -438,10 +462,17 @@ async fn verify_id_token(
     let mut jwk_opt = None;
     for refresh in [false, true] {
         let jwks = cache.get_jwks(http, jwks_uri, refresh).await?;
-        jwk_opt = jwks.keys.into_iter().find(|k| match (&header.kid, &k.kid) {
-            (Some(hk), Some(jk)) => hk == jk,
-            (None, _) => true,
-            _ => false,
+        jwk_opt = jwks.keys.into_iter().find(|k| {
+            let is_sig = k
+                .key_use
+                .as_deref()
+                .map(|u| u.eq_ignore_ascii_case("sig"))
+                .unwrap_or(true);
+            match (&header.kid, &k.kid) {
+                (Some(hk), Some(jk)) => is_sig && hk == jk,
+                (None, _) => is_sig,
+                _ => false,
+            }
         });
         if jwk_opt.is_some() {
             break;
@@ -455,7 +486,9 @@ async fn verify_id_token(
 
     let mut validation = Validation::new(alg);
     validation.set_audience(&[&cfg.client_id]);
-    validation.set_issuer(&[cfg.issuer_url.trim_end_matches('/')]);
+    let trimmed_issuer = cfg.issuer_url.trim_end_matches('/');
+    let slash_issuer = format!("{trimmed_issuer}/");
+    validation.set_issuer(&[trimmed_issuer, slash_issuer.as_str()]);
 
     let token_data = decode::<serde_json::Value>(id_token, &decoding_key, &validation)
         .map_err(|e| AppError::unauthorized(format!("Invalid id_token signature/claims: {e}")))?;
@@ -481,8 +514,23 @@ fn jwk_to_decoding_key(jwk: &Jwk, header_alg: Algorithm) -> AppResult<(DecodingK
             let alg = match header_alg {
                 Algorithm::RS384 => Algorithm::RS384,
                 Algorithm::RS512 => Algorithm::RS512,
-                _ => Algorithm::RS256,
+                Algorithm::RS256 => Algorithm::RS256,
+                _ => {
+                    return Err(AppError::unauthorized(
+                        "Unsupported RSA signing algorithm in id_token",
+                    ));
+                }
             };
+            if let Some(jwk_alg) = jwk.alg.as_deref() {
+                let expected = match alg {
+                    Algorithm::RS384 => "RS384",
+                    Algorithm::RS512 => "RS512",
+                    _ => "RS256",
+                };
+                if !jwk_alg.eq_ignore_ascii_case(expected) {
+                    return Err(AppError::unauthorized("JWK algorithm mismatch"));
+                }
+            }
             Ok((key, alg))
         }
         "EC" => {
@@ -496,11 +544,16 @@ fn jwk_to_decoding_key(jwk: &Jwk, header_alg: Algorithm) -> AppResult<(DecodingK
                 .ok_or_else(|| AppError::unauthorized("EC JWK missing y"))?;
             let key = DecodingKey::from_ec_components(x, y)
                 .map_err(|err| AppError::unauthorized(format!("Invalid EC JWK: {err}")))?;
-            let alg = match (jwk.crv.as_deref(), jwk.alg.as_deref(), header_alg) {
-                (Some("P-384"), _, _) | (_, Some("ES384"), _) | (_, _, Algorithm::ES384) => {
-                    Algorithm::ES384
+            let alg = match (jwk.crv.as_deref(), header_alg) {
+                (Some("P-256"), Algorithm::ES256) => Algorithm::ES256,
+                (Some("P-384"), Algorithm::ES384) => Algorithm::ES384,
+                (None, Algorithm::ES256) => Algorithm::ES256,
+                (None, Algorithm::ES384) => Algorithm::ES384,
+                _ => {
+                    return Err(AppError::unauthorized(
+                        "EC JWK curve does not match id_token algorithm",
+                    ));
                 }
-                _ => Algorithm::ES256,
             };
             Ok((key, alg))
         }
@@ -555,6 +608,7 @@ mod tests {
         // RFC 8037 Appendix A.2 Ed25519 public key vector
         let jwk = Jwk {
             kid: Some("ed-1".to_string()),
+            key_use: Some("sig".to_string()),
             kty: "OKP".to_string(),
             n: None,
             e: None,
@@ -571,6 +625,7 @@ mod tests {
     fn test_jwk_okp_unsupported_curve_rejected() {
         let jwk = Jwk {
             kid: None,
+            key_use: None,
             kty: "OKP".to_string(),
             n: None,
             e: None,
@@ -587,6 +642,7 @@ mod tests {
     fn test_jwk_okp_missing_x_rejected() {
         let jwk = Jwk {
             kid: None,
+            key_use: None,
             kty: "OKP".to_string(),
             n: None,
             e: None,

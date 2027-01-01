@@ -4,14 +4,29 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserIsolationMode {
-    PerUser,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TrustProxyMode {
+    #[default]
+    Disabled,
+    Standard,
+    Cloudflare,
 }
 
-impl UserIsolationMode {
-    pub fn as_str(&self) -> &'static str {
-        "per_user"
+impl TrustProxyMode {
+    pub fn from_env_str(val: &str) -> Self {
+        match val.trim().to_lowercase().as_str() {
+            "cloudflare" | "cf" => Self::Cloudflare,
+            "1" | "true" | "yes" | "on" => Self::Standard,
+            _ => Self::Disabled,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub fn trust_cloudflare(self) -> bool {
+        matches!(self, Self::Cloudflare)
     }
 }
 
@@ -69,18 +84,16 @@ pub struct Config {
     pub app_base_host: Option<String>,
     pub app_base_is_https: bool,
     pub env_session_secret: Option<String>,
-    pub session_secret: Vec<u8>,
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub temp_dir: PathBuf,
     pub puid: Option<u32>,
     pub pgid: Option<u32>,
-    pub user_isolation_mode: UserIsolationMode,
     pub admin_username: String,
     pub session_ttl_hours: i64,
     pub rate_limit_max_requests: usize,
     pub rate_limit_window_secs: u64,
-    pub trust_proxy: bool,
+    pub trust_proxy: TrustProxyMode,
 }
 
 impl Config {
@@ -139,8 +152,6 @@ impl Config {
             }
         });
 
-        let user_isolation_mode = UserIsolationMode::PerUser;
-
         let admin_username = env::var("ADMIN_USERNAME")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -164,7 +175,8 @@ impl Config {
             .filter(|&v| v > 0)
             .unwrap_or(60);
 
-        let trust_proxy = parse_bool(&env::var("TRUST_PROXY").unwrap_or_default());
+        let trust_proxy =
+            TrustProxyMode::from_env_str(&env::var("TRUST_PROXY").unwrap_or_default());
 
         Self {
             app_port,
@@ -172,13 +184,11 @@ impl Config {
             app_base_host,
             app_base_is_https,
             env_session_secret,
-            session_secret: Vec::new(),
             data_dir,
             db_path,
             temp_dir,
             puid,
             pgid,
-            user_isolation_mode,
             admin_username,
             session_ttl_hours,
             rate_limit_max_requests,
@@ -186,11 +196,4 @@ impl Config {
             trust_proxy,
         }
     }
-}
-
-fn parse_bool(val: &str) -> bool {
-    matches!(
-        val.trim().to_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
 }

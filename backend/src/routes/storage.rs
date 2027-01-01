@@ -13,7 +13,7 @@ use crate::auth::{get_authenticated_user, user_root_dir};
 use crate::error::{AppError, AppResult};
 use crate::routes::files::{classify_file, format_system_time};
 use crate::security::path::{disk_space_info, ensure_root_canon, resolve_existing};
-use crate::security::quota::{compute_user_storage_breakdown_async, effective_user_quota};
+use crate::security::quota::{effective_user_quota, get_or_compute_user_breakdown};
 use crate::state::AppState;
 
 const MAX_SCAN_ENTRIES: usize = 20_000;
@@ -63,8 +63,8 @@ pub struct LargestFileItem {
     pub name: String,
     pub path: String,
     pub size: u64,
-    pub modified: String,
-    pub mime: String,
+    pub modified_at: String,
+    pub mime_type: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,7 +97,7 @@ pub struct StorageMapResponse {
 pub struct DuplicateFileItem {
     pub name: String,
     pub path: String,
-    pub modified: String,
+    pub modified_at: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,8 +216,8 @@ impl ScanState {
             name: name.to_string(),
             path: vpath,
             size,
-            modified,
-            mime,
+            modified_at: modified,
+            mime_type: mime,
         });
         if self.largest_files.len() > MAX_LARGEST_FILES * 2 {
             self.largest_files.sort_by_key(|f| Reverse(f.size));
@@ -395,8 +395,7 @@ pub async fn get_storage_map(
         .collect();
 
     let (disk_total, disk_free) = disk_space_info(&root_canon);
-    let (home_bytes, trash_bytes) =
-        compute_user_storage_breakdown_async(state.config.clone(), user.clone()).await;
+    let (home_bytes, trash_bytes) = get_or_compute_user_breakdown(&state, &user).await;
     let used_bytes = home_bytes.saturating_add(trash_bytes);
     let quota_bytes = {
         let settings = state.runtime_settings.read().await;
@@ -538,7 +537,7 @@ pub async fn get_duplicates(
                         .push(DuplicateFileItem {
                             name: f.name,
                             path: f.vpath,
-                            modified: f.modified,
+                            modified_at: f.modified,
                         });
                 }
             }

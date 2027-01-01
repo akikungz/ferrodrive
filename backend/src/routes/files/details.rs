@@ -428,6 +428,23 @@ pub async fn get_file_details(
             .list_shares_by_owner(&user.id, Some(&virtual_path))
             .await
             .unwrap_or_default();
+        let now_utc = chrono::Utc::now();
+        let active_share_count = shares
+            .iter()
+            .filter(|s| {
+                let expired = s
+                    .expires_at
+                    .as_deref()
+                    .and_then(|exp| chrono::DateTime::parse_from_rfc3339(exp).ok())
+                    .map(|dt| dt.with_timezone(&chrono::Utc) <= now_utc)
+                    .unwrap_or(false);
+                let exhausted = s
+                    .max_downloads
+                    .map(|max| s.download_count >= max)
+                    .unwrap_or(false);
+                !expired && !exhausted
+            })
+            .count();
         let grants = state
             .db
             .list_grants_by_owner(&user.id, Some(&virtual_path))
@@ -441,7 +458,7 @@ pub async fn get_file_details(
                 permission: g.grant.permission,
             })
             .collect();
-        (Some(is_starred), Some(shares.len()), shared_list)
+        (Some(is_starred), Some(active_share_count), shared_list)
     } else {
         (None, None, Vec::new())
     };

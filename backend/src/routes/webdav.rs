@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::auth::user_root_dir;
 use crate::error::{AppError, AppResult};
 use crate::routes::app_passwords::{authenticate_basic_app_password, WebDavAuthError};
-use crate::routes::files::{copy_recursive_safe, delete_no_follow, stream_file_with_range};
+use crate::routes::files::{
+    copy_recursive_safe, delete_no_follow, move_path_safe, stream_file_with_range,
+};
 use crate::routes::trash::entry_disk_size;
 use crate::security::access::ensure_not_reserved_home_name;
 use crate::security::path::{
@@ -23,7 +25,7 @@ use crate::security::path::{
     validate_entry_name,
 };
 use crate::security::quota::{
-    compute_user_used_bytes_async, effective_user_quota, enforce_user_quota,
+    effective_user_quota, enforce_user_quota, get_or_compute_user_breakdown,
 };
 use crate::state::AppState;
 
@@ -171,13 +173,13 @@ fn format_rfc3339(t: std::io::Result<SystemTime>) -> String {
 }
 
 fn make_etag(meta: &std::fs::Metadata) -> String {
-    let secs = meta
+    let nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("\"{secs:x}-{:x}\"", meta.len())
+    format!("\"{nanos:x}-{:x}\"", meta.len())
 }
 
 fn render_propfind_response(
@@ -226,7 +228,10 @@ fn render_propfind_response(
     )
 }
 
-fn parse_destination_segments(headers: &HeaderMap) -> Result<Vec<String>, Response> {
+fn parse_destination_segments(
+    headers: &HeaderMap,
+    trust_proxy: crate::config::TrustProxyMode,
+) -> Result<Vec<String>, Response> {
     let raw = headers
         .get("destination")
         .and_then(|v| v.to_str().ok())
@@ -235,6 +240,21 @@ fn parse_destination_segments(headers: &HeaderMap) -> Result<Vec<String>, Respon
         .trim()
         .parse()
         .map_err(|_| dav_status(StatusCode::BAD_REQUEST, "Invalid Destination URI"))?;
+    if let Some(dst_auth) = uri.authority() {
+        let dst_host = dst_auth.host().to_ascii_lowercase();
+        let req_host = crate::security::csrf::request_host(headers, trust_proxy).map(|h| {
+            h.trim_matches(|c| c == '[' || c == ']')
+                .to_ascii_lowercase()
+        });
+        if let Some(rh) = req_host {
+            if dst_host != rh {
+                return Err(dav_status(
+                    StatusCode::BAD_GATEWAY,
+                    "Destination host does not match request Host",
+                ));
+            }
+        }
+    }
     let path = uri.path();
     if path != "/dav" && !path.starts_with("/dav/") {
         return Err(dav_status(
@@ -262,48 +282,6 @@ pub fn is_os_ephemeral_name(name: &str) -> bool {
         || lower.ends_with(".tmp")
         || lower.ends_with(".swp")
         || lower.ends_with(".part")
-}
-
-fn is_cross_device(err: &std::io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        err.raw_os_error() == Some(libc::EXDEV)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = err;
-        false
-    }
-}
-
-async fn move_file_cross_device(src: &Path, dst: &Path) -> AppResult<()> {
-    match tokio::fs::rename(src, dst).await {
-        Ok(()) => Ok(()),
-        Err(e) if is_cross_device(&e) => {
-            tokio::fs::copy(src, dst).await?;
-            let _ = tokio::fs::remove_file(src).await;
-            Ok(())
-        }
-        Err(e) => Err(AppError::from(e)),
-    }
-}
-
-async fn move_entry_cross_device(
-    src: &Path,
-    dst: &Path,
-    root_canon: &Path,
-    puid: Option<u32>,
-    pgid: Option<u32>,
-) -> AppResult<()> {
-    match tokio::fs::rename(src, dst).await {
-        Ok(()) => Ok(()),
-        Err(e) if is_cross_device(&e) => {
-            copy_recursive_safe(src, dst, root_canon, puid, pgid).await?;
-            delete_no_follow(src).await?;
-            Ok(())
-        }
-        Err(e) => Err(AppError::from(e)),
-    }
 }
 
 pub async fn handle_webdav(State(state): State<AppState>, req: Request) -> Response {
@@ -621,7 +599,8 @@ async fn handle_put(
         effective_user_quota(user, &settings)
     };
     let current_used = if quota_limit.is_some() {
-        compute_user_used_bytes_async(state.config.clone(), user.clone()).await
+        let (home_b, trash_b) = get_or_compute_user_breakdown(state, user).await;
+        home_b.saturating_add(trash_b)
     } else {
         0
     };
@@ -639,12 +618,9 @@ async fn handle_put(
         }
     }
 
-    let temp_canon =
-        match ensure_root_canon(&state.config.temp_dir, state.config.puid, state.config.pgid) {
-            Ok(p) => p,
-            Err(e) => return app_err_to_dav(e),
-        };
-    let tmp_path = temp_canon.join(format!(".ferrodrive-dav-{}.tmp", Uuid::new_v4()));
+    // Stage directly inside parent_canon so the final commit is an O(1) atomic rename
+    // even when TEMP_DIR and DATA_DIR reside on different filesystems.
+    let tmp_path = parent_canon.join(format!(".ferrodrive-tmp-dav-{}.tmp", Uuid::new_v4()));
 
     let req_headers = req.headers().clone();
     let mut body = req.into_body();
@@ -706,11 +682,20 @@ async fn handle_put(
     }
     drop(file);
 
-    if let Err(e) = move_file_cross_device(&tmp_path, &dest_path).await {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        return app_err_to_dav(e);
+    let _quota_guard = state.quota_cache.lock_user(&user.id).await;
+    if quota_limit.is_some() {
+        let delta = written_bytes.saturating_sub(old_size);
+        if let Err(e) = enforce_user_quota(state, user, delta).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return app_err_to_dav(e);
+        }
     }
-    apply_ownership(&dest_path, state.config.puid, state.config.pgid);
+
+    apply_ownership(&tmp_path, state.config.puid, state.config.pgid);
+    if let Err(e) = tokio::fs::rename(&tmp_path, &dest_path).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return app_err_to_dav(AppError::from(e));
+    }
     state.quota_cache.invalidate_user(&user.id);
 
     state
@@ -900,7 +885,7 @@ async fn handle_copy_move(
         );
     }
 
-    let dst_segments = match parse_destination_segments(headers) {
+    let dst_segments = match parse_destination_segments(headers, state.config.trust_proxy) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -943,10 +928,17 @@ async fn handle_copy_move(
         );
     }
 
+    let _quota_guard = state.quota_cache.lock_user(&user.id).await;
     if !is_move {
-        let add_bytes = entry_disk_size(&src_path);
+        let src_for_size = src_path.clone();
+        let add_bytes = tokio::task::spawn_blocking(move || entry_disk_size(&src_for_size))
+            .await
+            .unwrap_or(0);
         let old_dst_bytes = if dst_existed {
-            entry_disk_size(&dst_path)
+            let dst_for_size = dst_path.clone();
+            tokio::task::spawn_blocking(move || entry_disk_size(&dst_for_size))
+                .await
+                .unwrap_or(0)
         } else {
             0
         };
@@ -975,7 +967,7 @@ async fn handle_copy_move(
     }
 
     if is_move {
-        if let Err(e) = move_entry_cross_device(
+        if let Err(e) = move_path_safe(
             &src_path,
             &dst_path,
             root_canon,

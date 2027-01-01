@@ -99,6 +99,22 @@ export function PreviewModal({
   const isMarkdown = item.extension.toLowerCase() === 'md' || item.extension.toLowerCase() === 'markdown';
   const isDirty = editing && textContent !== null && draft !== textContent;
 
+  const confirmDiscard = useCallback(() => {
+    if (!isDirty) return true;
+    return window.confirm('Discard unsaved changes?');
+  }, [isDirty]);
+
+  const requestClose = useCallback(() => {
+    if (confirmDiscard()) onClose();
+  }, [confirmDiscard, onClose]);
+
+  const requestNavigate = useCallback(
+    (fn: () => void) => {
+      if (confirmDiscard()) fn();
+    },
+    [confirmDiscard]
+  );
+
   const handleSave = useCallback(async () => {
     if (!onSave || saving) return;
     setSaving(true);
@@ -162,21 +178,29 @@ export function PreviewModal({
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
           e.preventDefault();
           void handleSave();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          if (confirmDiscard()) {
+            setEditing(false);
+            setSaveError(null);
+          }
         }
         return;
       }
-      if (e.key === 'Escape') onClose();
-      else if (e.key === 'ArrowLeft' && onPrev) onPrev();
-      else if (e.key === 'ArrowRight' && onNext) onNext();
+      if (e.key === 'Escape') requestClose();
+      else if (e.key === 'ArrowLeft' && onPrev) requestNavigate(onPrev);
+      else if (e.key === 'ArrowRight' && onNext) requestNavigate(onNext);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing, handleSave, onClose, onPrev, onNext]);
+  }, [editing, handleSave, confirmDiscard, requestClose, requestNavigate, onPrev, onNext]);
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex flex-col"
-      onClick={onClose}
+      onClick={requestClose}
     >
       {/* Top Bar */}
       <div
@@ -285,7 +309,7 @@ export function PreviewModal({
           </a>
 
           <button
-            onClick={onClose}
+            onClick={requestClose}
             className="p-2 rounded-lg hover:bg-zinc-800 text-zinc-300"
             title="Close (Esc)"
           >
@@ -300,7 +324,7 @@ export function PreviewModal({
           <button
             onClick={(e) => {
               e.stopPropagation();
-              onPrev();
+              requestNavigate(onPrev);
             }}
             className="fixed left-3 top-1/2 -translate-y-1/2 z-10 w-10 h-10 rounded-full bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-700 text-white flex items-center justify-center shadow-lg"
             aria-label="Previous file"
@@ -313,7 +337,7 @@ export function PreviewModal({
           <button
             onClick={(e) => {
               e.stopPropagation();
-              onNext();
+              requestNavigate(onNext);
             }}
             className="fixed right-3 top-1/2 -translate-y-1/2 z-10 w-10 h-10 rounded-full bg-zinc-900/80 hover:bg-zinc-800 border border-zinc-700 text-white flex items-center justify-center shadow-lg"
             aria-label="Next file"

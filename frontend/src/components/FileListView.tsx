@@ -33,6 +33,7 @@ interface FileListViewProps {
   onContextMenu: (e: React.MouseEvent, item: FileItem) => void;
   showParentPath?: boolean;
   readOnly?: boolean;
+  canShare?: boolean;
   canMove?: boolean;
   onDropMove?: (sources: string[], targetDir: string) => void;
 }
@@ -52,6 +53,7 @@ export function FileListView({
   onContextMenu,
   showParentPath = false,
   readOnly = false,
+  canShare = true,
   canMove = false,
   onDropMove,
 }: FileListViewProps) {
@@ -209,8 +211,9 @@ export function FileListView({
                       <span
                         className="block truncate font-medium text-zinc-900 dark:text-zinc-100"
                         onClick={(e) => {
-                          if (!readOnly && (window.innerWidth < 768 || item.isDir) && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
-                            // Allow single click on folder name or mobile tap to open quickly
+                          if (!readOnly && window.innerWidth < 768 && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+                            e.stopPropagation();
+                            onOpenItem(item);
                           }
                         }}
                         title={item.name}
@@ -277,13 +280,15 @@ export function FileListView({
                             />
                           </button>
                         )}
-                        <button
-                          onClick={() => onShareItem(item)}
-                          className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
-                          title="Share"
-                        >
-                          <Link2 className="w-4 h-4" />
-                        </button>
+                        {canShare && (
+                          <button
+                            onClick={() => onShareItem(item)}
+                            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"
+                            title="Share"
+                          >
+                            <Link2 className="w-4 h-4" />
+                          </button>
+                        )}
                         <button
                           onClick={(e) => onContextMenu(e, item)}
                           className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-800"

@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { AlertTriangle, CopyPlus, FileX2, RefreshCw, X } from 'lucide-react';
 import { formatBytes, formatDate } from '../api';
 import type { ConflictEntry } from '../types';
@@ -19,6 +20,14 @@ export function ConflictModal({
   onResolve,
   onCancel,
 }: ConflictModalProps) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onCancel]);
+
   const heading =
     conflicts.length === 1
       ? `"${conflicts[0].name}" already exists`
@@ -33,6 +42,8 @@ export function ConflictModal({
       onClick={onCancel}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >

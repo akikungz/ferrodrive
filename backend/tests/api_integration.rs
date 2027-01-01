@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 use ferrodrive::auth::hash_password;
 use ferrodrive::auth::oidc::OidcCache;
 use ferrodrive::bootstrap_local_admin;
-use ferrodrive::config::{Config, RuntimeSettings, UserIsolationMode};
+use ferrodrive::config::{Config, RuntimeSettings, TrustProxyMode};
 use ferrodrive::db::sqlite::SqliteRepository;
 use ferrodrive::db::MetadataRepository;
 use ferrodrive::routes;
@@ -51,18 +51,16 @@ async fn spawn_test_server(rate_limit_max: usize) -> (String, TempDir) {
         app_base_host: None,
         app_base_is_https: false,
         env_session_secret: None,
-        session_secret: master_key.to_vec(),
         data_dir,
         db_path: db_path.clone(),
         temp_dir,
         puid: None,
         pgid: None,
-        user_isolation_mode: UserIsolationMode::PerUser,
         admin_username: "admin".to_string(),
         session_ttl_hours: 24,
         rate_limit_max_requests: rate_limit_max,
         rate_limit_window_secs: 60,
-        trust_proxy: false,
+        trust_proxy: TrustProxyMode::Disabled,
     });
 
     let repo = SqliteRepository::connect(&db_path).await.expect("sqlite");
@@ -145,6 +143,7 @@ async fn test_health_and_spa_routes() {
     assert_eq!(health.status(), StatusCode::OK);
     let body: Value = health.json().await.unwrap();
     assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
 
     for spa_path in ["/", "/s/some-token"] {
         let resp = client
@@ -1912,7 +1911,7 @@ async fn test_per_user_storage_quota_enforcement() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::CREATED
     );
 
     // Admin sets bob's quota to 0 (unlimited) -> 200-byte create succeeds
@@ -2046,7 +2045,7 @@ async fn test_admin_audit_logs_and_session_revocation() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::CREATED
     );
 
     let bob = new_client();
@@ -2569,7 +2568,7 @@ async fn test_admin_sqlite_backup_download() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::CREATED
     );
     let bob = new_client();
     login(&bob, &base, "bob", &bob_pw).await;
@@ -3349,7 +3348,7 @@ async fn test_v1_rc_self_service_sessions_and_password_revocation() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::CREATED
     );
 
     let dev1 = new_client();
@@ -3542,4 +3541,384 @@ async fn test_v1_rc_webdav_trash_ephemeral_and_streaming_backup() {
     std::fs::write(&restore_path, &backup_bytes).unwrap();
     let restored = SqliteRepository::connect(&restore_path).await.unwrap();
     assert!(restored.current_schema_version().await.unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn test_v1_security_and_contract_regressions() {
+    let (base, tmp) = spawn_test_server(100).await;
+    let admin = new_client();
+    login(&admin, &base, "admin", admin_pass()).await;
+
+    // 1. Admin settings exposes version & schemaVersion
+    let settings: Value = admin
+        .get(format!("{base}/api/admin/settings"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["version"], env!("CARGO_PKG_VERSION"));
+    assert!(settings["schemaVersion"].as_i64().unwrap() >= 2);
+
+    // 2. Cross-port CSRF is rejected on mutating requests
+    let csrf_res = admin
+        .post(format!("{base}/api/files/mkdir"))
+        .header("Origin", "http://127.0.0.1:3000")
+        .json(&json!({ "path": "/", "name": "evil" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Session token stored in DB is hashed (raw cookie != sessions.id)
+    let login_resp = {
+        let c = new_client();
+        let r = c
+            .post(format!("{base}/api/auth/password/login"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "providerId": "local", "username": "admin", "password": admin_pass() }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let cookie_val = r
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("ferrodrive_session=")
+            .unwrap()
+            .to_string();
+        let sess_json: Value = c
+            .get(format!("{base}/api/auth/sessions"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let current_id = sess_json["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["isCurrent"] == true)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (cookie_val, current_id)
+    };
+    assert_ne!(login_resp.0, login_resp.1);
+    assert_eq!(login_resp.1.len(), 64);
+
+    // 4. Chunked upload temp-disk DoS rejection
+    let bad_init = admin
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/",
+            "filename": "dos.bin",
+            "totalSize": 1,
+            "totalChunks": 100
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_init.status(), StatusCode::BAD_REQUEST);
+
+    let ok_init = admin
+        .post(format!("{base}/api/uploads/init"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "targetDir": "/",
+            "filename": "small.bin",
+            "totalSize": 5,
+            "totalChunks": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_init.status(), StatusCode::CREATED);
+    let ok_init_json: Value = ok_init.json().await.unwrap();
+    let up_id = ok_init_json["uploadId"].as_str().unwrap();
+    let oversized_chunk = admin
+        .put(format!("{base}/api/uploads/{up_id}/chunk/0"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .body(vec![b'A'; 64])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized_chunk.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Public share kill-switch, disabled owner, and max_downloads bypass protection
+    let alice_pw = random_test_secret();
+    let alice_res = admin
+        .post(format!("{base}/api/admin/users"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "username": "alice_v1",
+            "password": alice_pw,
+            "role": "user",
+            "quotaBytes": 100
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_res.status(), StatusCode::CREATED);
+    let alice_id = alice_res.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let alice = new_client();
+    login(&alice, &base, "alice_v1", &alice_pw).await;
+    assert_eq!(
+        alice
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "secret.txt", "content": "0123456789" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let share_resp = alice
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/secret.txt", "maxDownloads": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_resp.status(), StatusCode::CREATED);
+    let token = share_resp.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let anon = new_client();
+    // ?inline=1 counts against max_downloads
+    let dl1 = anon
+        .get(format!("{base}/api/public/s/{token}/download?inline=1"))
+        .header("Range", "bytes= 0-")
+        .send()
+        .await
+        .unwrap();
+    assert!(dl1.status().is_success());
+    let dl2 = anon
+        .get(format!("{base}/api/public/s/{token}/download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl2.status(), StatusCode::GONE);
+
+    // Create another share without limit, verify allow_public_shares=false blocks it immediately
+    let token2 = alice
+        .post(format!("{base}/api/shares"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "path": "/secret.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        admin
+            .put(format!("{base}/api/admin/settings"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "appName": "Ferrodrive",
+                "appBaseUrl": "",
+                "localAuthEnabled": true,
+                "allowPublicShares": false,
+                "trashRetentionDays": 30,
+                "defaultQuotaBytes": null,
+                "webdavDeleteToTrash": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        anon.get(format!("{base}/api/public/s/{token2}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Re-enable public shares, then disable owner -> share must return 404
+    admin
+        .put(format!("{base}/api/admin/settings"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "appName": "Ferrodrive",
+            "appBaseUrl": "",
+            "localAuthEnabled": true,
+            "allowPublicShares": true,
+            "trashRetentionDays": 30,
+            "defaultQuotaBytes": null,
+            "webdavDeleteToTrash": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    admin
+        .put(format!("{base}/api/admin/users/{alice_id}"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "disabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        anon.get(format!("{base}/api/public/s/{token2}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // 6. copy_items Overwrite preserves target on 507 + multi-item cumulative quota
+    admin
+        .put(format!("{base}/api/admin/users/{alice_id}"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({ "disabled": false, "quotaBytes": 100 }))
+        .send()
+        .await
+        .unwrap();
+    let alice2 = new_client();
+    login(&alice2, &base, "alice_v1", &alice_pw).await;
+    let big = "X".repeat(60);
+    assert_eq!(
+        alice2
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "big.txt", "content": big }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        alice2
+            .post(format!("{base}/api/files/mkdir"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/", "name": "dest" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        alice2
+            .post(format!("{base}/api/files/create"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({ "path": "/dest", "name": "big.txt", "content": "KEEP" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    // Current used: 10 (secret) + 60 (big) + 4 (dest/big) = 74 / 100.
+    // Overwriting dest/big (4 bytes) with big (60 bytes) needs +56 -> 130 > 100 -> 507!
+    let copy_res = alice2
+        .post(format!("{base}/api/files/copy"))
+        .header("X-Requested-With", "XMLHttpRequest")
+        .json(&json!({
+            "sources": ["/big.txt"],
+            "destination": "/dest",
+            "conflict": "overwrite"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(copy_res.status(), StatusCode::INSUFFICIENT_STORAGE);
+    // Original /dest/big.txt MUST still exist with "KEEP"
+    let preserved = alice2
+        .get(format!("{base}/api/files/preview?path=/dest/big.txt"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(preserved, "KEEP");
+
+    // 7. Storage map & duplicates expose modifiedAt / mimeType
+    let smap: Value = admin
+        .get(format!("{base}/api/files/storage-map?path=/&depth=2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(smap["largestFiles"].is_array());
+    if let Some(first) = smap["largestFiles"].as_array().unwrap().first() {
+        assert!(first.get("modifiedAt").is_some());
+        assert!(first.get("mimeType").is_some());
+        assert!(first.get("modified").is_none());
+        assert!(first.get("mime").is_none());
+    }
+
+    // 8. Internal directory symlink loop does not crash/recurse in copy_items
+    #[cfg(unix)]
+    {
+        let loop_dir = tmp
+            .path()
+            .join("data")
+            .join("users")
+            .join("admin")
+            .join("loopsrc");
+        std::fs::create_dir_all(&loop_dir).unwrap();
+        std::fs::write(loop_dir.join("ok.txt"), b"hi").unwrap();
+        std::os::unix::fs::symlink(&loop_dir, loop_dir.join("self_loop")).unwrap();
+        let copy_loop = admin
+            .post(format!("{base}/api/files/copy"))
+            .header("X-Requested-With", "XMLHttpRequest")
+            .json(&json!({
+                "sources": ["/loopsrc"],
+                "destination": "/",
+                "conflict": "keep_both"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(copy_loop.status(), StatusCode::OK);
+    }
+
+    // 9. Schema downgrade guard rejects newer schema version
+    let future_db = tmp.path().join("future.db");
+    {
+        let repo = SqliteRepository::connect(&future_db).await.unwrap();
+        let pool_url = format!("sqlite://{}", future_db.to_string_lossy());
+        repo.close().await;
+        let conn = sqlx::SqlitePool::connect(&pool_url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'future', '2027-01-01T00:00:00Z')",
+        )
+        .execute(&conn)
+        .await
+        .unwrap();
+        conn.close().await;
+    }
+    let err = SqliteRepository::connect(&future_db).await;
+    assert!(err.is_err(), "Expected schema downgrade guard error");
 }

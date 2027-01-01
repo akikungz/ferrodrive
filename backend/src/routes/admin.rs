@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::Utc;
@@ -12,13 +12,14 @@ use uuid::Uuid;
 use crate::auth::ldap::{test_ldap_connection, LdapProviderConfig};
 use crate::auth::oidc::{test_oidc_connection, OidcProviderConfig};
 use crate::auth::{
-    extract_cookie, hash_password, require_admin_user, user_root_dir, SESSION_COOKIE_NAME,
+    allocate_unique_root_folder, extract_cookie, hash_password_async, hash_session_token,
+    require_admin_user, user_root_dir, SESSION_COOKIE_NAME,
 };
 use crate::config::RuntimeSettings;
 use crate::db::{IdentityProviderRecord, User};
 use crate::error::{AppError, AppResult};
 use crate::security::crypto::{decrypt_secret, encrypt_secret};
-use crate::security::path::{ensure_root_canon, sanitize_dir_segment};
+use crate::security::path::ensure_root_canon;
 use crate::security::quota::{effective_user_quota, get_or_compute_user_breakdown};
 use crate::state::AppState;
 
@@ -75,7 +76,14 @@ pub async fn get_settings(
 ) -> AppResult<impl IntoResponse> {
     let _admin = require_admin_user(&state, &headers).await?;
     let settings = state.runtime_settings.read().await.clone();
-    Ok(Json(settings))
+    let schema_version = state.db.current_schema_version().await.unwrap_or(0);
+    let mut val = serde_json::to_value(settings)
+        .map_err(|e| AppError::internal(format!("Settings serialize error: {e}")))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("version".to_string(), json!(env!("CARGO_PKG_VERSION")));
+        obj.insert("schemaVersion".to_string(), json!(schema_version));
+    }
+    Ok(Json(val))
 }
 
 pub async fn update_settings(
@@ -426,7 +434,7 @@ pub async fn create_idp(
             &headers,
         )
         .await;
-    Ok(Json(idp_to_json(&rec)))
+    Ok((StatusCode::CREATED, Json(idp_to_json(&rec))))
 }
 
 pub async fn update_idp(
@@ -494,7 +502,7 @@ pub async fn update_idp(
             &headers,
         )
         .await;
-    Ok(Json(idp_to_json(&rec)))
+    Ok((StatusCode::CREATED, Json(idp_to_json(&rec))))
 }
 
 pub async fn delete_idp(
@@ -694,25 +702,8 @@ pub async fn create_local_user(
         )));
     }
 
-    let base_folder = sanitize_dir_segment(username);
-    let users_dir = state.config.data_dir.join("users");
-    let mut candidate = base_folder.clone();
-    loop {
-        let db_free = state
-            .db
-            .find_user_by_root_folder(&candidate)
-            .await?
-            .is_none();
-        let fs_free = std::fs::symlink_metadata(users_dir.join(&candidate)).is_err();
-        if db_free && fs_free {
-            break;
-        }
-        candidate = sanitize_dir_segment(&format!(
-            "local_{base_folder}_{}",
-            &Uuid::new_v4().to_string()[..6]
-        ));
-    }
-    let root_folder = candidate;
+    let root_folder =
+        allocate_unique_root_folder(&state.config, &state.db, username, Some("local")).await?;
 
     let role = match payload.role.as_deref() {
         Some("admin") => "admin".to_string(),
@@ -723,7 +714,7 @@ pub async fn create_local_user(
             return Err(AppError::bad_request("quotaBytes must be non-negative"));
         }
     }
-    let password_hash = hash_password(&payload.password)?;
+    let password_hash = hash_password_async(payload.password.clone()).await?;
     let user = User {
         id: Uuid::new_v4().to_string(),
         subject,
@@ -760,7 +751,7 @@ pub async fn create_local_user(
         )
         .await;
 
-    Ok(Json(admin_user_json(&user, 0, eff)))
+    Ok((StatusCode::CREATED, Json(admin_user_json(&user, 0, eff))))
 }
 
 #[derive(Deserialize)]
@@ -823,7 +814,7 @@ pub async fn update_user(
                     "Password must be at least 8 characters",
                 ));
             }
-            let hash = hash_password(pw)?;
+            let hash = hash_password_async(pw.clone()).await?;
             state.db.update_user_password(&id, &hash).await?;
             let _ = state.db.delete_user_sessions(&id).await;
             if payload.revoke_app_passwords {
@@ -968,7 +959,9 @@ pub async fn list_sessions(
     headers: HeaderMap,
 ) -> AppResult<impl IntoResponse> {
     let _admin = require_admin_user(&state, &headers).await?;
-    let current_id = extract_cookie(&headers, SESSION_COOKIE_NAME).unwrap_or_default();
+    let current_id_hash = extract_cookie(&headers, SESSION_COOKIE_NAME)
+        .map(|raw| hash_session_token(&raw))
+        .unwrap_or_default();
     let now_iso = Utc::now().to_rfc3339();
     let rows = state.db.list_active_sessions(&now_iso).await?;
     let sessions: Vec<serde_json::Value> = rows
@@ -985,7 +978,7 @@ pub async fn list_sessions(
                 "createdAt": s.created_at,
                 "lastSeenAt": s.last_seen_at,
                 "expiresAt": s.expires_at,
-                "isCurrent": !current_id.is_empty() && s.id == current_id,
+                "isCurrent": !current_id_hash.is_empty() && s.id == current_id_hash,
             })
         })
         .collect();

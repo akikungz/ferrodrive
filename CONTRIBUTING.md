@@ -36,7 +36,7 @@ For hot-reloading frontend work, run `npm run dev` inside `frontend/` (Vite prox
 
 ## Branching & Pull Request Workflow
 
-- **`main`**: Production-ready branch. Protected by CI (`lint` + `test`). Pushes to `main` trigger the full release binary + Docker image build.
+- **`main`**: Production-ready branch. Protected by CI (`Frontend (Node 24 LTS)` and `Backend (Rust) & Playwright E2E`). Tagging `v*` triggers the full multi-arch release binary + Docker image build.
 - **`dev`**: Integration branch for upcoming features. Pushes trigger CI + build verification.
 - **`release` / `release/*`**: Release stabilization branches.
 - **`feat/<topic>`**, **`fix/<topic>`**, **`docs/<topic>`**, **`chore/<topic>`**: Short-lived topic branches opened as Pull Requests into `main` or `dev`.
@@ -64,13 +64,13 @@ Ferrodrive uses [Semantic Versioning 2.0.0](https://semver.org/):
 | Release Candidate | `v0.1.0-rc.1` | Final verification before stable release |
 | Stable | `v0.1.0` → `v1.0.0` | Stable release (`MAJOR.MINOR.PATCH`) |
 
-Keep `backend/Cargo.toml` and `frontend/package.json` versions synchronized with the Git tag (without the leading `v`).
+Keep `backend/Cargo.toml`, `backend/Cargo.lock`, `frontend/package.json`, and `frontend/package-lock.json` versions synchronized with the Git tag (without the leading `v`). CI enforces this automatically on `v*` tags.
 
 ---
 
 ## Required Checks Before Opening a PR
 
-All Pull Requests must pass our GitHub Actions CI (`lint` and `test`). Run these locally before pushing:
+All Pull Requests must pass our GitHub Actions CI (`Frontend (Node 24 LTS)` and `Backend (Rust) & Playwright E2E`). Run these locally before pushing:
 
 ```bash
 # Frontend lint, type-check, unit tests, and build

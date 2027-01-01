@@ -116,18 +116,22 @@ export function StorageView({
   const treemapRef = useRef<HTMLDivElement | null>(null);
   const [boxSize, setBoxSize] = useState({ width: 720, height: 320 });
 
+  const mapSeqRef = useRef(0);
   const loadStorageMap = useCallback(async (path: string) => {
+    const seq = ++mapSeqRef.current;
     setLoadingMap(true);
     setMapError(null);
     try {
       const res = await api.getStorageMap(path, 3);
+      if (seq !== mapSeqRef.current) return;
       setMapData(res);
       setScanPath(res.rootPath);
     } catch (err: unknown) {
+      if (seq !== mapSeqRef.current) return;
       const msg = err instanceof Error ? err.message : 'Failed to analyze storage';
       setMapError(msg);
     } finally {
-      setLoadingMap(false);
+      if (seq === mapSeqRef.current) setLoadingMap(false);
     }
   }, []);
 
@@ -548,7 +552,7 @@ export function StorageView({
                         {formatBytes(file.size)}
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap text-zinc-500 hidden sm:table-cell">
-                        {formatDate(file.modified)}
+                        {formatDate(file.modifiedAt)}
                       </td>
                       <td className="py-2 px-4 whitespace-nowrap text-right">
                         <div className="inline-flex items-center gap-1">

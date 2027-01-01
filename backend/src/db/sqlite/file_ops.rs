@@ -47,17 +47,41 @@ impl SqliteRepository {
         }))
     }
 
-    pub(super) async fn update_upload_chunks_impl(
+    pub(super) async fn claim_upload_session_impl(
         &self,
         id: &str,
-        received_chunks_json: &str,
-    ) -> AppResult<()> {
-        sqlx::query("UPDATE upload_sessions SET received_chunks_json = ? WHERE id = ?")
-            .bind(received_chunks_json)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        expected_user_id: Option<&str>,
+        expected_target_dir: Option<&str>,
+        exclude_filedrop: bool,
+    ) -> AppResult<Option<UploadSession>> {
+        let row = sqlx::query(
+            "DELETE FROM upload_sessions
+             WHERE id = ?
+               AND (? IS NULL OR user_id = ?)
+               AND (? IS NULL OR target_dir = ?)
+               AND (? = 0 OR target_dir NOT LIKE '@filedrop:%')
+             RETURNING id, user_id, target_dir, relative_path, filename, total_size, total_chunks, received_chunks_json, conflict_policy, expires_at",
+        )
+        .bind(id)
+        .bind(expected_user_id)
+        .bind(expected_user_id)
+        .bind(expected_target_dir)
+        .bind(expected_target_dir)
+        .bind(if exclude_filedrop { 1i64 } else { 0i64 })
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| UploadSession {
+            id: r.get("id"),
+            user_id: r.get("user_id"),
+            target_dir: r.get("target_dir"),
+            relative_path: r.get("relative_path"),
+            filename: r.get("filename"),
+            total_size: r.get("total_size"),
+            total_chunks: r.get("total_chunks"),
+            received_chunks_json: r.get("received_chunks_json"),
+            conflict_policy: r.get("conflict_policy"),
+            expires_at: r.get("expires_at"),
+        }))
     }
 
     pub(super) async fn delete_upload_session_impl(&self, id: &str) -> AppResult<()> {

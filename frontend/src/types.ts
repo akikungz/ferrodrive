@@ -55,7 +55,6 @@ export interface AuthMode {
   oidcEnabled: boolean;
   localEnabled: boolean;
   allowPublicShares?: boolean;
-  userIsolationMode: 'per_user' | 'shared';
 }
 
 export interface AuthMeResponse {
@@ -75,7 +74,6 @@ export interface AuthProvidersResponse {
   passwordProviders: AuthProviderOption[];
   ssoProviders: AuthProviderOption[];
   allowPublicShares: boolean;
-  userIsolationMode: string;
 }
 
 export interface BreadcrumbItem {
@@ -129,8 +127,8 @@ export interface LargestFileItem {
   name: string;
   path: string;
   size: number;
-  modified: string;
-  mime: string;
+  modifiedAt: string;
+  mimeType: string;
 }
 
 export interface StorageMapResponse {
@@ -148,7 +146,7 @@ export interface StorageMapResponse {
 export interface DuplicateFileItem {
   name: string;
   path: string;
-  modified: string;
+  modifiedAt: string;
 }
 
 export interface DuplicateGroup {
@@ -265,6 +263,8 @@ export interface RuntimeSettingsDto {
   trashRetentionDays?: number;
   defaultQuotaBytes?: number | null;
   webdavDeleteToTrash?: boolean;
+  version?: string;
+  schemaVersion?: number;
 }
 
 export interface OidcConfigDto {

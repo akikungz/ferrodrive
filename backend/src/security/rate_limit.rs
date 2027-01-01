@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 
+use crate::config::TrustProxyMode;
 use crate::error::AppError;
 use crate::state::AppState;
 
@@ -108,8 +109,8 @@ impl RateLimiter {
 }
 
 /// Returns the client IP stamped by `client_ip_middleware` if present,
-/// falling back to proxy headers only when `trust_proxy` is enabled.
-pub fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
+/// falling back to proxy headers only according to `trust_proxy`.
+pub fn extract_client_ip(headers: &HeaderMap, trust_proxy: TrustProxyMode) -> String {
     if let Some(verified) = headers
         .get(VERIFIED_IP_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -124,9 +125,9 @@ pub fn extract_client_ip(headers: &HeaderMap, trust_proxy: bool) -> String {
 fn client_ip(
     headers: &HeaderMap,
     connect_info: Option<&ConnectInfo<SocketAddr>>,
-    trust_proxy: bool,
+    trust_proxy: TrustProxyMode,
 ) -> String {
-    if trust_proxy {
+    if trust_proxy.trust_cloudflare() {
         if let Some(cf) = headers
             .get("cf-connecting-ip")
             .and_then(|v| v.to_str().ok())
@@ -136,12 +137,12 @@ fn client_ip(
                 return ip.to_string();
             }
         }
+    }
+    if trust_proxy.is_enabled() {
         if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            if let Some(first) = xff.split(',').next() {
-                let ip = first.trim();
-                if !ip.is_empty() {
-                    return ip.to_string();
-                }
+            // Use the rightmost non-empty IP appended by our trusted reverse proxy
+            if let Some(last) = xff.split(',').rev().map(str::trim).find(|s| !s.is_empty()) {
+                return last.to_string();
             }
         }
     }
@@ -240,5 +241,31 @@ mod tests {
         assert_eq!(limiter.len(), 3);
         assert!(limiter.check("k4").is_ok());
         assert_eq!(limiter.len(), 3);
+    }
+
+    #[test]
+    fn test_client_ip_trust_proxy_modes() {
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-connecting-ip", "203.0.113.5".parse().unwrap());
+        headers.insert(
+            "x-forwarded-for",
+            "198.51.100.99, 198.51.100.2".parse().unwrap(),
+        );
+        let peer = ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap());
+
+        assert_eq!(
+            client_ip(&headers, Some(&peer), TrustProxyMode::Disabled),
+            "127.0.0.1"
+        );
+        // Standard proxy mode ignores spoofed CF-Connecting-IP and takes rightmost XFF
+        assert_eq!(
+            client_ip(&headers, Some(&peer), TrustProxyMode::Standard),
+            "198.51.100.2"
+        );
+        // Cloudflare mode trusts CF-Connecting-IP
+        assert_eq!(
+            client_ip(&headers, Some(&peer), TrustProxyMode::Cloudflare),
+            "203.0.113.5"
+        );
     }
 }

@@ -27,6 +27,24 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Returns true if the request uses HTTPS (via trusted proxy header, live UI `app_base_url`,
+    /// or static `APP_BASE_URL` env var).
+    pub async fn is_https_request(&self, headers: &HeaderMap) -> bool {
+        let runtime_is_https = self
+            .runtime_settings
+            .read()
+            .await
+            .app_base_url
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("https://");
+        is_https_request(
+            headers,
+            self.config.trust_proxy,
+            self.config.app_base_is_https || runtime_is_https,
+        )
+    }
+
     /// Derives the effective external base URL: prefers `runtime_settings.app_base_url`
     /// if configured in UI/env, otherwise constructs it dynamically from reverse-proxy headers.
     pub async fn effective_base_url(&self, headers: &HeaderMap) -> String {
@@ -39,16 +57,12 @@ impl AppState {
             return self.config.app_base_url.clone();
         }
 
-        let scheme = if is_https_request(
-            headers,
-            self.config.trust_proxy,
-            self.config.app_base_is_https,
-        ) {
+        let scheme = if self.is_https_request(headers).await {
             "https"
         } else {
             "http"
         };
-        let raw_host = if self.config.trust_proxy {
+        let raw_host = if self.config.trust_proxy.is_enabled() {
             headers
                 .get("x-forwarded-host")
                 .or_else(|| headers.get(header::HOST))

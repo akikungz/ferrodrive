@@ -28,7 +28,7 @@ async fn main() {
         )
         .init();
 
-    let mut raw_config = Config::from_env();
+    let raw_config = Config::from_env();
 
     // Ensure runtime directories exist
     for dir in [&raw_config.data_dir, &raw_config.temp_dir] {
@@ -43,7 +43,6 @@ async fn main() {
         &raw_config.db_path,
     )
     .expect("Failed to initialize master key");
-    raw_config.session_secret = master_key.to_vec();
     let config = Arc::new(raw_config);
 
     let db_repo = SqliteRepository::connect(&config.db_path)
@@ -51,7 +50,11 @@ async fn main() {
         .expect("Failed to initialize SQLite database");
     let db: Arc<dyn MetadataRepository> = Arc::new(db_repo);
     let schema_ver = db.current_schema_version().await.unwrap_or(0);
-    tracing::info!(schema_version = schema_ver, "SQLite database ready");
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        schema_version = schema_ver,
+        "SQLite database ready"
+    );
 
     // Bootstrap local fallback admin if no admin exists yet
     let _ = bootstrap_local_admin(&config, &db)
@@ -94,6 +97,8 @@ async fn main() {
 
     let http_client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("Ferrodrive/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Failed to initialize HTTP client");
 
@@ -102,22 +107,26 @@ async fn main() {
         config.rate_limit_window_secs,
     );
 
+    let oidc_cache = OidcCache::new();
+    let app_password_cache = AppPasswordCache::new();
     let quota_cache = QuotaCache::new();
     let state = AppState {
         config: config.clone(),
         master_key,
         runtime_settings,
         http_client,
-        oidc_cache: OidcCache::new(),
-        app_password_cache: AppPasswordCache::new(),
+        oidc_cache: oidc_cache.clone(),
+        app_password_cache: app_password_cache.clone(),
         quota_cache: quota_cache.clone(),
         db: db.clone(),
         rate_limiter: rate_limiter.clone(),
     };
 
-    // Spawn periodic cleanup task (expired sessions, OIDC states, abandoned chunk uploads)
+    // Spawn periodic cleanup task (expired sessions, OIDC states, abandoned chunk uploads, temp files, caches)
     let cleanup_config = config.clone();
     let cleanup_db = db.clone();
+    let cleanup_oidc_cache = oidc_cache.clone();
+    let cleanup_app_pw_cache = app_password_cache.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
         loop {
@@ -153,6 +162,51 @@ async fn main() {
                     }
                 }
             }
+            // Sweep orphaned SQLite backup snapshots older than 1 hour
+            let backups_root = cleanup_config.temp_dir.join("backups");
+            if let Ok(mut rd) = tokio::fs::read_dir(&backups_root).await {
+                let cutoff = std::time::SystemTime::now()
+                    .checked_sub(std::time::Duration::from_secs(60 * 60));
+                if let Some(cutoff_time) = cutoff {
+                    while let Ok(Some(entry)) = rd.next_entry().await {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !name.starts_with("backup-") || !name.ends_with(".db") {
+                            continue;
+                        }
+                        if let Ok(meta) = entry.metadata().await {
+                            if meta.is_file() {
+                                if let Ok(modified) = meta.modified() {
+                                    if modified < cutoff_time {
+                                        let _ = tokio::fs::remove_file(entry.path()).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Sweep orphaned WebDAV temp files older than 24 hours
+            if let Ok(mut rd) = tokio::fs::read_dir(&cleanup_config.temp_dir).await {
+                let cutoff = std::time::SystemTime::now()
+                    .checked_sub(std::time::Duration::from_secs(24 * 60 * 60));
+                if let Some(cutoff_time) = cutoff {
+                    while let Ok(Some(entry)) = rd.next_entry().await {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if !name.starts_with(".ferrodrive-dav-") {
+                            continue;
+                        }
+                        if let Ok(meta) = entry.metadata().await {
+                            if meta.is_file() {
+                                if let Ok(modified) = meta.modified() {
+                                    if modified < cutoff_time {
+                                        let _ = tokio::fs::remove_file(entry.path()).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Ok(expired_trash) = cleanup_db.list_expired_trash_items(&now_iso).await {
                 for item in expired_trash {
                     if let Ok(Some(owner)) = cleanup_db.find_user_by_id(&item.user_id).await {
@@ -177,6 +231,8 @@ async fn main() {
             let _ = cleanup_db.prune_old_audit_logs(&audit_cutoff).await;
             routes::thumbnails::cleanup_stale_thumbnails(&cleanup_config.temp_dir, 30 * 24 * 3600)
                 .await;
+            cleanup_oidc_cache.cleanup().await;
+            cleanup_app_pw_cache.cleanup();
             quota_cache.cleanup();
             rate_limiter.cleanup();
         }
@@ -185,9 +241,9 @@ async fn main() {
     let app = routes::build_router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], config.app_port));
     tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
         addr = %addr,
         base_url = %config.app_base_url,
-        isolation = config.user_isolation_mode.as_str(),
         data_dir = ?config.data_dir,
         "Ferrodrive server listening"
     );
@@ -202,6 +258,9 @@ async fn main() {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .expect("Server exited with error");
+
+    db.close().await;
+    tracing::info!("SQLite database pool closed cleanly");
 }
 
 async fn shutdown_signal() {

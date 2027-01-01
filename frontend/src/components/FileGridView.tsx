@@ -122,20 +122,28 @@ export function FileGridView({
                 : 'border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:border-zinc-300 dark:hover:border-zinc-700 hover:shadow-sm'
             }`}
           >
-            {/* Selection indicator */}
-            <div
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleSelect(item.path, e);
-              }}
-              className={`absolute top-2 left-2 z-10 w-5 h-5 rounded-md border flex items-center justify-center transition-opacity ${
+            {/* Selection indicator (real checkbox enables additive multi-select) */}
+            <label
+              onClick={(e) => e.stopPropagation()}
+              className={`absolute top-2 left-2 z-10 w-5 h-5 rounded-md border flex items-center justify-center transition-opacity cursor-pointer ${
                 isSelected
                   ? 'bg-blue-600 border-blue-600 text-white opacity-100'
                   : 'bg-white/90 dark:bg-zinc-900/90 border-zinc-300 dark:border-zinc-600 opacity-0 group-hover:opacity-100'
               }`}
             >
-              {isSelected && <Check className="w-3.5 h-3.5" />}
-            </div>
+              <input
+                type="checkbox"
+                checked={isSelected}
+                onChange={() => {}}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSelect(item.path, e);
+                }}
+                aria-label={`Select ${item.name}`}
+                className="sr-only"
+              />
+              {isSelected && <Check className="w-3.5 h-3.5 pointer-events-none" />}
+            </label>
 
             {/* More button */}
             <button

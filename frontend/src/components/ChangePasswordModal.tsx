@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { KeyRound, Loader2, X } from 'lucide-react';
 import { api } from '../api';
 
@@ -13,6 +13,14 @@ export function ChangePasswordModal({ onClose, onNotify }: ChangePasswordModalPr
   const [confirmPassword, setConfirmPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, submitting]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -43,6 +51,8 @@ export function ChangePasswordModal({ onClose, onNotify }: ChangePasswordModalPr
       onClick={onClose}
     >
       <form
+        role="dialog"
+        aria-modal="true"
         onSubmit={handleSubmit}
         className="w-full max-w-sm rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
         onClick={(e) => e.stopPropagation()}

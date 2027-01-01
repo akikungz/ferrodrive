@@ -416,7 +416,11 @@ async fn write_file_entry<W: AsyncWrite + Unpin>(
         8
     };
     let local_offset = *offset;
-    let use_zip64 = force_zip64 || expected_size >= ZIP64_LIMIT || local_offset >= ZIP64_LIMIT;
+    // Include 64 MiB safety headroom below 4 GiB so incompressible DEFLATE expansion or slight file
+    // growth still emits a ZIP64 Local File Header matching the 24-byte ZIP64 Data Descriptor.
+    const ZIP64_PRE_STREAM_THRESHOLD: u64 = ZIP64_LIMIT.saturating_sub(64 * 1024 * 1024);
+    let use_zip64 =
+        force_zip64 || expected_size >= ZIP64_PRE_STREAM_THRESHOLD || local_offset >= ZIP64_LIMIT;
     let version = if use_zip64 {
         VERSION_ZIP64
     } else {

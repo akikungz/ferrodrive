@@ -28,16 +28,33 @@ export function FolderPickerModal({
   const sourceSet = new Set(sourcePaths);
 
   useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, submitting]);
+
+  useEffect(() => {
+    let cancelled = false;
     setLoading(true);
     setError(null);
     api
       .listFolders(currentPath)
       .then((res) => {
+        if (cancelled) return;
         setParent(res.parent);
         setFolders(res.folders);
       })
-      .catch((err) => setError(err?.message || 'Failed to load folders'))
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!cancelled) setError(err?.message || 'Failed to load folders');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [currentPath]);
 
   const handleConfirm = async () => {
@@ -61,6 +78,8 @@ export function FolderPickerModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden flex flex-col max-h-[80vh]"
         onClick={(e) => e.stopPropagation()}
       >

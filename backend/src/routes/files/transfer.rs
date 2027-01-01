@@ -150,7 +150,7 @@ pub async fn stream_file_with_range(
     Ok(resp)
 }
 
-fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
     let spec = header_val.trim().strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
     let (start_str, end_str) = first.split_once('-')?;

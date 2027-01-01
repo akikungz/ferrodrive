@@ -1,5 +1,6 @@
 services:
   ferrodrive:
+    image: ghcr.io/akikungz/ferrodrive:latest
     build:
       context: .
       dockerfile: Dockerfile

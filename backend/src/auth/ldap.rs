@@ -56,10 +56,11 @@ fn default_attr_groups() -> String {
 /// Escapes special characters in an LDAP DN value (RFC 4514).
 pub fn escape_dn_value(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let total_chars = input.chars().count();
     for (i, ch) in input.chars().enumerate() {
         let needs_escape = matches!(ch, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=' | '\0')
             || (i == 0 && (ch == ' ' || ch == '#'))
-            || (i == input.len().saturating_sub(1) && ch == ' ');
+            || (i == total_chars.saturating_sub(1) && ch == ' ');
         if needs_escape {
             out.push('\\');
         }
@@ -203,6 +204,12 @@ pub async fn authenticate_ldap(
             .success()
             .map_err(|e| AppError::internal(format!("LDAP search error: {e}")))?;
 
+        if rs.len() > 1 {
+            let _ = ldap.unbind().await;
+            return Err(AppError::unauthorized(
+                "Ambiguous LDAP user match; contact your administrator",
+            ));
+        }
         let Some(raw_entry) = rs.into_iter().next() else {
             let _ = ldap.unbind().await;
             return Err(AppError::unauthorized("Invalid LDAP username or password"));
@@ -273,8 +280,15 @@ pub async fn test_ldap_connection(
     ldap3::drive!(conn);
 
     if !cfg.bind_dn.trim().is_empty() {
+        let pw = bind_password.unwrap_or("");
+        if pw.is_empty() {
+            let _ = ldap.unbind().await;
+            return Err(AppError::bad_request(
+                "Service Bind DN requires a bind password",
+            ));
+        }
         let res = ldap
-            .simple_bind(cfg.bind_dn.trim(), bind_password.unwrap_or(""))
+            .simple_bind(cfg.bind_dn.trim(), pw)
             .await
             .map_err(|e| AppError::bad_request(format!("LDAP bind failed: {e}")))?;
         if res.rc != 0 {
@@ -327,5 +341,7 @@ mod tests {
         assert_eq!(escape_dn_value("alice"), "alice");
         assert_eq!(escape_dn_value("a,b=c"), "a\\,b\\=c");
         assert_eq!(escape_dn_value("#admin"), "\\#admin");
+        assert_eq!(escape_dn_value("ไทย "), "ไทย\\ ");
+        assert_eq!(escape_dn_value(" äöü "), "\\ äöü\\ ");
     }
 }
